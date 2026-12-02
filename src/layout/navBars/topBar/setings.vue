@@ -934,9 +934,11 @@ const setLocalThemeConfigStyle = () => {
 const onCopyConfigClick = () => {
   let copyThemeConfig = Local.get("themeConfig");
   copyThemeConfig.isDrawer = false;
-  copyText(JSON.stringify(copyThemeConfig)).then(() => {
-    getThemeConfig.value.isDrawer = false;
-  });
+  copyText(JSON.stringify(copyThemeConfig))
+    .then(() => {
+      getThemeConfig.value.isDrawer = false;
+    })
+    .catch(() => {});
 };
 // 一键恢复默认
 const onResetConfigClick = () => {

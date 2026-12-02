@@ -39,20 +39,16 @@ export default function () {
 		return Number.parseFloat(value).toFixed(2);
 	};
 	// 点击复制文本
-	const copyText = (text: string) => {
-		return new Promise((resolve, reject) => {
-			try {
-				//复制
-				toClipboard(text);
-				//下面可以设置复制成功的提示框等操作
-				ElMessage.success(t('message.layout.copyTextSuccess'));
-				resolve(text);
-			} catch (e) {
-				//复制失败
-				ElMessage.error(t('message.layout.copyTextError'));
-				reject(e);
-			}
-		});
+	const copyText = async (text: string) => {
+		try {
+			// 等待剪贴板写入真实结果，失败时不再误报成功
+			await toClipboard(text);
+			ElMessage.success(t('message.layout.copyTextSuccess'));
+			return text;
+		} catch (e) {
+			ElMessage.error(t('message.layout.copyTextError'));
+			throw e;
+		}
 	};
 
 	return {
