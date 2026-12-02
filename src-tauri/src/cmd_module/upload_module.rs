@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::Emitter;
@@ -21,6 +21,9 @@ pub const UPLOAD_CANCELLED_MSG: &str = "上传已取消";
 
 /// 兼容未传 tab_id 调用方的全局取消标志
 static GLOBAL_UPLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// 当前活跃中的上传任务数量，用于判断最后一个任务退出时重置全局取消标志
+static ACTIVE_UPLOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// 按 tab_id 隔离的取消注册表（避免本地手动发布与并行定时发布互相干扰）
 static CANCELLED_TABS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -40,7 +43,7 @@ pub fn cancel_sync_upload(tab_id: Option<String>) {
             }
             map.insert(id, Instant::now());
         }
-    } else {
+    } else if ACTIVE_UPLOAD_COUNT.load(Ordering::SeqCst) > 0 {
         GLOBAL_UPLOAD_CANCELLED.store(true, Ordering::SeqCst);
     }
 }
@@ -62,13 +65,21 @@ struct CancelScopeGuard {
     tab_id: Option<String>,
 }
 
+impl CancelScopeGuard {
+    fn new(tab_id: Option<String>) -> Self {
+        ACTIVE_UPLOAD_COUNT.fetch_add(1, Ordering::SeqCst);
+        Self { tab_id }
+    }
+}
+
 impl Drop for CancelScopeGuard {
     fn drop(&mut self) {
         if let Some(id) = self.tab_id.as_deref() {
             if let Ok(mut map) = cancelled_tabs().lock() {
                 map.remove(id);
             }
-        } else {
+        }
+        if ACTIVE_UPLOAD_COUNT.fetch_sub(1, Ordering::SeqCst) == 1 {
             GLOBAL_UPLOAD_CANCELLED.store(false, Ordering::SeqCst);
         }
     }
@@ -148,12 +159,7 @@ fn exec_sync_dir_to_server(
     force: bool,
 ) -> Result<UploadSyncResult, String> {
     let normalized_tab_id = tab_id.filter(|s| !s.is_empty());
-    let _cancel_guard = CancelScopeGuard {
-        tab_id: normalized_tab_id.map(str::to_string),
-    };
-    if normalized_tab_id.is_none() {
-        GLOBAL_UPLOAD_CANCELLED.store(false, Ordering::SeqCst);
-    }
+    let _cancel_guard = CancelScopeGuard::new(normalized_tab_id.map(str::to_string));
 
     let local_root = Path::new(local_dir);
     if !local_root.is_dir() {
@@ -584,18 +590,34 @@ mod tests {
         );
     }
 
+    static TEST_CANCEL_MUTEX: Mutex<()> = Mutex::new(());
+
     #[test]
     fn cancel_is_isolated_per_tab_id() {
+        let _lock = TEST_CANCEL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tab_a = "test_cancel_tab_a";
         let tab_b = "test_cancel_tab_b";
         {
-            let _guard_a = CancelScopeGuard {
-                tab_id: Some(tab_a.to_string()),
-            };
+            let _guard_a = CancelScopeGuard::new(Some(tab_a.to_string()));
             cancel_sync_upload(Some(tab_a.to_string()));
             assert!(is_upload_cancelled(Some(tab_a)));
             assert!(!is_upload_cancelled(Some(tab_b)));
         }
         assert!(!is_upload_cancelled(Some(tab_a)));
+    }
+
+    #[test]
+    fn global_cancel_does_not_stick_after_tab_scoped_upload_exits() {
+        let _lock = TEST_CANCEL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        cancel_sync_upload(None);
+        {
+            let _guard_first = CancelScopeGuard::new(Some("test_global_tab_1".to_string()));
+            assert!(!is_upload_cancelled(Some("test_global_tab_1")));
+
+            cancel_sync_upload(None);
+            assert!(is_upload_cancelled(Some("test_global_tab_1")));
+        }
+        let _guard_next = CancelScopeGuard::new(Some("test_global_tab_2".to_string()));
+        assert!(!is_upload_cancelled(Some("test_global_tab_2")));
     }
 }
