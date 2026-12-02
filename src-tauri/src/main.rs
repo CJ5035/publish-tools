@@ -7,6 +7,7 @@ use SmomPublish::cmd_module::auto_start_module;
 use SmomPublish::cmd_module::file_module;
 use SmomPublish::cmd_module::parse_sln_module;
 use SmomPublish::cmd_module::tfs_module;
+use SmomPublish::cmd_module::upload_module;
 use SmomPublish::cmd_module::wpf_upgrade_module;
 use SmomPublish::cmd_module::wpf_release_module;
 
@@ -136,6 +137,8 @@ fn main() {
             file_module::copy_dll_files_by_names,
             file_module::read_dlls_by_name,
             file_module::invalidate_ssh_session,
+            upload_module::sync_dir_to_server,
+            upload_module::cancel_sync_upload,
             file_module::scan_server_directories,
             file_module::scan_server_services,
             file_module::scan_wpf_publish_dirs,
