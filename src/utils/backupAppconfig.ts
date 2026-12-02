@@ -4,6 +4,10 @@ import { formatDate } from "@/utils/formatTime";
 import { useServerDb } from "@/database/servers/index";
 import { cmdInvoke } from "@/utils/command";
 import { displayOs, removeSlash } from "@/utils/other";
+import {
+  buildRemoteBackupCopyCommand,
+  parseRemoteBackupCopyResult,
+} from "@/utils/remoteBackupCopy";
 import { useTfsDb } from "@/database/teamFoundationServer/index";
 import { useGitDb } from "@/database/git/index";
 import { getDllFilesByChangedItems, getTfsChangedPath } from "@/utils/outPublishInfo";
@@ -918,15 +922,17 @@ export async function backupRemoteServer(
   callback: Function | null = null,
   isNewVision: boolean = false
 ) {
-  let execResult: DataResultType<boolean> = {
+  // data 回传「远程不存在被跳过」的文件清单，供调用方展示跳过摘要
+  let execResult: DataResultType<string[]> = {
     code: 0,
     msg: "",
-    data: true,
+    data: [],
   };
   if (!backupServers || backupServers.length < 1) {
     execResult.msg = "没有可备份的服务！";
     return execResult;
   }
+  const skippedFiles = new Array<string>();
   let uploadFileNumber = getUploadFileNumber(backupServers);
   uploadFileNumber.prefix = "已备份：";
   for (let i = 0; i < backupServers.length; i++) {
@@ -963,17 +969,15 @@ export async function backupRemoteServer(
       for (let bk = 0; bk < backupPathItem.backFiles.length; bk++) {
         const backFile = backupPathItem.backFiles[bk];
         if (typeof backFile === "string") {
-          let command;
           const pPath = `${publishPath}/${backFile}`;
           const bPath = `${backupPath}/${backFile}`;
-          if (osName === "Windows") {
-            // 仅转换路径中的斜杠，保留 xcopy 的 /Y /K 参数不被误伤
-            const winPPath = pPath.replace(/\//g, "\\");
-            const winBackupPath = backupPath.replace(/\//g, "\\");
-            command = `if exist "${winPPath}" xcopy /Y /K "${winPPath}" "${winBackupPath}\\"`;
-          } else {
-            command = `[ -e "${pPath}" ] && cp -p "${pPath}" "${bPath}"`;
-          }
+          // 远程文件不存在时输出跳过标记，避免非零退出码被判为备份失败
+          const command = buildRemoteBackupCopyCommand(
+            osName,
+            pPath,
+            bPath,
+            backupPath
+          );
           const execRemoteCmdResult = await cmdInvoke(
             "execute_remote_command",
             {
@@ -988,6 +992,13 @@ export async function backupRemoteServer(
             execResult.msg = `服务[${serverName}]备份失败：${execRemoteCmdResult.data}`;
             return execResult;
           }
+          const copyResult = parseRemoteBackupCopyResult(execRemoteCmdResult.data);
+          if (copyResult === "failed") {
+            execResult.code = 1;
+            execResult.msg = `服务[${serverName}]备份失败：${backFile}`;
+            return execResult;
+          }
+          if (copyResult === "skipped") skippedFiles.push(backFile);
           uploadFileNumber.currNumber++;
           if (callback) callback(uploadFileNumber);
         } else {
@@ -1072,18 +1083,12 @@ export async function backupRemoteServer(
                 pPath = `${cacheDir}/${bfFiles[bf]}`;
               }
               const bPath = `${backupPath}/${bfDir}/${bfFiles[bf]}`;
-              let command;
-              if (osName === "Windows") {
-                // 仅转换路径中的斜杠，保留 xcopy 的 /Y /K 参数不被误伤
-                const winPPath = pPath.replace(/\//g, "\\");
-                const winBackupDir = `${backupPath}/${bfDir}/`.replace(
-                  /\//g,
-                  "\\"
-                );
-                command = `xcopy /Y /K "${winPPath}" "${winBackupDir}"`;
-              } else {
-                command = `cp -p ${pPath} ${bPath}`;
-              }
+              const command = buildRemoteBackupCopyCommand(
+                osName,
+                pPath,
+                bPath,
+                `${backupPath}/${bfDir}`
+              );
               const execRemoteCmdResult = await cmdInvoke(
                 "execute_remote_command",
                 {
@@ -1098,6 +1103,13 @@ export async function backupRemoteServer(
                 execResult.msg = `服务[${serverName}]备份失败，请检查！`;
                 return execResult;
               }
+              const copyResult = parseRemoteBackupCopyResult(execRemoteCmdResult.data);
+              if (copyResult === "failed") {
+                execResult.code = 1;
+                execResult.msg = `服务[${serverName}]备份失败：${bfFiles[bf]}`;
+                return execResult;
+              }
+              if (copyResult === "skipped") skippedFiles.push(bfFiles[bf]);
               uploadFileNumber.currNumber++;
               if (callback) callback(uploadFileNumber);
             }
@@ -1121,6 +1133,11 @@ export async function backupRemoteServer(
       });
     }
   }
-  execResult.msg = `服务[${serverName}]备份成功！`;
+  execResult.data = skippedFiles;
+  execResult.msg = `服务[${serverName}]备份成功！${
+    skippedFiles.length > 0
+      ? `（跳过 ${skippedFiles.length} 个远程不存在的文件）`
+      : ""
+  }`;
   return execResult;
 }

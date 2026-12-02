@@ -23,6 +23,7 @@ import {
 } from "@/utils/wpfReleaseArtifacts";
 import type { RunInfo } from "@/types/wpfRelease";
 import { loadBackupItems, backupRemoteServer } from "@/utils/backupAppconfig";
+import { formatSkippedFileLines } from "@/utils/remoteBackupCopy";
 import { safeJsonParse } from "@/utils/safeJsonParse";
 import { collectActivePublishTargets, isTypeActive, APP_TYPE_ORDER, type PublishServerTarget } from "@/views/home/publishSections";
 import { decideSkipByFileCounts, type ServiceFileCount } from "@/views/home/publishSections";
@@ -367,6 +368,9 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
       return false;
     }
     ctx.logger.print(`备份 ${webApiHostName} 成功.`, "log-success");
+    formatSkippedFileLines(backupWebApiHostResult.data, "远程不存在").forEach((line) => {
+      ctx.logger.print(line, "log-warning");
+    });
   }
 
   // 备份[ScheduleServer]
@@ -394,6 +398,9 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
       return false;
     }
     ctx.logger.print(`备份 ${scheduleServerName} 成功.`, "log-success");
+    formatSkippedFileLines(backupScheduleServerResult.data, "远程不存在").forEach((line) => {
+      ctx.logger.print(line, "log-warning");
+    });
   }
 
   // 备份[WebClient]
@@ -418,6 +425,9 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
       return false;
     }
     ctx.logger.print(`备份 ${webClientName} 成功.`, "log-success");
+    formatSkippedFileLines(backupWebClientResult.data, "远程不存在").forEach((line) => {
+      ctx.logger.print(line, "log-warning");
+    });
   }
 
   // 备份[WpfClient]
@@ -443,6 +453,9 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
       return false;
     }
     ctx.logger.print(`备份 ${wpfClientName} 成功.`, "log-success");
+    formatSkippedFileLines(backupWpfClientResult.data, "远程不存在").forEach((line) => {
+      ctx.logger.print(line, "log-warning");
+    });
   }
 
   // 备份[SpcMonitor]
@@ -463,6 +476,9 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
       return false;
     }
     ctx.logger.print(`备份 ${spcMonitorName} 成功.`, "log-success");
+    formatSkippedFileLines(backupSpcMonitorResult.data, "远程不存在").forEach((line) => {
+      ctx.logger.print(line, "log-warning");
+    });
   }
 
   let insertResult = await backupDb.insertBackup(backupData);

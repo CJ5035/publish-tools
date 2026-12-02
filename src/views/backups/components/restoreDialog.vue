@@ -92,6 +92,11 @@ import { formatDate } from "@/utils/formatTime";
 import { ElMessage } from "element-plus";
 import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
 import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
+import {
+  buildRemoteBackupCopyCommand,
+  parseRemoteBackupCopyResult,
+  formatSkippedFileLines,
+} from "@/utils/remoteBackupCopy";
 
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh"]);
@@ -210,6 +215,7 @@ const restoreRemoteServer = async (
       const rPath = removeSlash(restorePath.backupPath);
       const logPrefix = formatServiceLog(serverDetail.name, serverDetail.ip, serviceName, serviceIdentity);
       let copyBackFileCommands = new Array<string>();
+      let copyBackFileNames = new Array<string>();
       let closeServiceResult = true;
       printInfoLog(`${logPrefix} 正在关闭...`);
       if (osName === "Windows") {
@@ -220,16 +226,6 @@ const restoreRemoteServer = async (
           serviceIdentity,
           "stop"
         );
-        for (let bf = 0; bf < restorePath.backFiles.length; bf++) {
-          const dllFile = restorePath.backFiles[bf];
-          const copyFile = `${rPath}\\${dllFile}`;
-          copyBackFileCommands.push(
-            `if exist "${copyFile}" copy "${copyFile}" "${pPath}\\${dllFile}"`.replace(
-              /\//g,
-              "\\"
-            ) + " /Y"
-          );
-        }
       } else {
         closeServiceResult = await switchDockerService(
           username,
@@ -238,21 +234,28 @@ const restoreRemoteServer = async (
           serviceIdentity,
           "stop"
         );
-        for (let bf = 0; bf < restorePath.backFiles.length; bf++) {
-          const dllFile = restorePath.backFiles[bf];
-          const copyFile = `${rPath}/${dllFile}`;
-          copyBackFileCommands.push(
-            `[ -e "${copyFile}" ] && cp ${copyFile} ${pPath}/${dllFile}`
-          );
-        }
       }
       if (!closeServiceResult) {
         printInfoLog(`${logPrefix} 关闭失败.`, "log-error");
         state.dialog.submitTxt = "还 原";
         return false;
       }
+      for (let bf = 0; bf < restorePath.backFiles.length; bf++) {
+        const dllFile = restorePath.backFiles[bf];
+        copyBackFileCommands.push(
+          buildRemoteBackupCopyCommand(
+            osName,
+            `${rPath}/${dllFile}`,
+            `${pPath}/${dllFile}`,
+            null,
+            false
+          )
+        );
+        copyBackFileNames.push(dllFile);
+      }
       printInfoLog(`${logPrefix} 已关闭.`, "log-success");
       printInfoLog(`${logPrefix} 正在还原...`);
+      const skippedFiles = new Array<string>();
       for (let cp = 0; cp < copyBackFileCommands.length; cp++) {
         const copyCommand = copyBackFileCommands[cp];
         const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
@@ -270,9 +273,22 @@ const restoreRemoteServer = async (
           state.dialog.submitTxt = "还 原";
           return false;
         }
+        const copyResult = parseRemoteBackupCopyResult(execRemoteCmdResult.data);
+        if (copyResult === "failed") {
+          printInfoLog(
+            `${logPrefix} 还原失败：${copyBackFileNames[cp]}`,
+            "log-error"
+          );
+          state.dialog.submitTxt = "还 原";
+          return false;
+        }
+        if (copyResult === "skipped") skippedFiles.push(copyBackFileNames[cp]);
       }
+      formatSkippedFileLines(skippedFiles, "备份中不存在").forEach((line) => {
+        printInfoLog(line, "log-warning");
+      });
       printInfoLog(
-        `${logPrefix} 已成功将 ${copyBackFileCommands.length}个备份文件还原到部署路径.`,
+        `${logPrefix} 已成功将 ${copyBackFileCommands.length - skippedFiles.length}个备份文件还原到部署路径.`,
         "log-success"
       );
       printInfoLog(`${logPrefix} 正在启动.`);
@@ -356,7 +372,6 @@ const restoreRemoteWpfServer = async (
       for (let bk = 0; bk < backupPathItem.backFiles.length; bk++) {
         const backFile = backupPathItem.backFiles[bk];
         for (let bfDir in backFile) {
-          restoreFileMsg.push(`${bfDir}：${backFile[bfDir].length}个`);
           // 创建目录
           let createBkDirCmd, zipFileName, tempRestoreDirPath, zipCmd;
           if (bfDir == "Domain" || bfDir == "UI") {
@@ -408,6 +423,7 @@ const restoreRemoteWpfServer = async (
 
           let unZipCmd;
           let copyCmds = new Array<string>();
+          let copyFileNames = new Array<string>();
           if (osName === "Windows") {
             // tar (bsdtar) 在部分 Windows 旧版本不支持 zip，改用 PowerShell 原生解压
             const winZipPath = `${pPath}/${zipFileName}`.replace(/\//g, "\\");
@@ -421,8 +437,16 @@ const restoreRemoteWpfServer = async (
                 bfDirVal = "";
               }
 
-              let copyCmd = `if exist "${copyFile}" copy "${copyFile}" "${tempRestoreDirPath}${bfDirVal}/${backFile[bfDir][m]}"`;
-              copyCmds.push(copyCmd.replace(/\//g, "\\") + " /Y");
+              copyCmds.push(
+                buildRemoteBackupCopyCommand(
+                  osName,
+                  copyFile,
+                  `${tempRestoreDirPath}${bfDirVal}/${backFile[bfDir][m]}`,
+                  null,
+                  false
+                )
+              );
+              copyFileNames.push(backFile[bfDir][m]);
             }
           } else {
             unZipCmd = `unzip -o ${pPath}/${zipFileName} -d ${tempRestoreDirPath}`;
@@ -434,8 +458,16 @@ const restoreRemoteWpfServer = async (
                 bfDirVal = "";
               }
 
-              let copyCmd = `[ -e "${copyFile}" ] && cp ${copyFile} ${tempRestoreDirPath}${bfDirVal}/${backFile[bfDir][m]}`;
-              copyCmds.push(copyCmd);
+              copyCmds.push(
+                buildRemoteBackupCopyCommand(
+                  osName,
+                  copyFile,
+                  `${tempRestoreDirPath}${bfDirVal}/${backFile[bfDir][m]}`,
+                  null,
+                  false
+                )
+              );
+              copyFileNames.push(backFile[bfDir][m]);
             }
           }
 
@@ -455,6 +487,7 @@ const restoreRemoteWpfServer = async (
           }
 
           // 还原文件
+          const skippedFiles = new Array<string>();
           for (let cp = 0; cp < copyCmds.length; cp++) {
             const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
               username,
@@ -469,7 +502,20 @@ const restoreRemoteWpfServer = async (
               );
               return false;
             }
+            const copyResult = parseRemoteBackupCopyResult(execRemoteCmdResult.data);
+            if (copyResult === "failed") {
+              printInfoLog(
+                `${logPrefix} 还原失败：${copyFileNames[cp]}`,
+                "log-error"
+              );
+              return false;
+            }
+            if (copyResult === "skipped") skippedFiles.push(copyFileNames[cp]);
           }
+          formatSkippedFileLines(skippedFiles, "备份中不存在").forEach((line) => {
+            printInfoLog(line, "log-warning");
+          });
+          restoreFileMsg.push(`${bfDir}：${copyCmds.length - skippedFiles.length}个`);
         }
       }
 

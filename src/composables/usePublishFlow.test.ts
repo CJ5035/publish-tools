@@ -107,7 +107,7 @@ beforeEach(() => {
   mocks.cmdInvoke.mockResolvedValue({ code: 0, msg: "", data: [] });
   mocks.createDeployRecorder.mockResolvedValue({ step: vi.fn(), done: vi.fn(), finish: vi.fn() });
   mocks.getServerById.mockImplementation(async (id: number) => successServer(id));
-  mocks.backupRemoteServer.mockResolvedValue({ code: 0, msg: "" });
+  mocks.backupRemoteServer.mockResolvedValue({ code: 0, msg: "", data: [] });
   mocks.insertBackup.mockResolvedValue({ code: 0, msg: "" });
   mocks.uploadServerFilesWithRetry.mockResolvedValue({ code: 0, msg: "", data: true });
   mocks.prepareWpfReleaseArchive.mockResolvedValue({
@@ -357,6 +357,38 @@ describe("发布前定向备份", () => {
     expect(mocks.backupRemoteServer).not.toHaveBeenCalled();
     expect(mocks.insertBackup).not.toHaveBeenCalled();
     expect(ctx.logger.print).toHaveBeenCalledWith(expect.stringContaining("D:/wpf-live"), "log-error");
+  });
+
+  it("远程备份返回跳过文件清单时以警告日志输出明细", async () => {
+    const ctx = makeContext();
+    const target = { key: "wpfClient", id: 9, name: "Wpf服务器", paths: ["D:/wpf-live"] };
+    const wpfBackup = {
+      serverId: 9,
+      serverName: "Wpf服务器",
+      backupPaths: [{ identity: "WpfClient", publishPath: "D:/wpf-live", backupPath: "D:/backup/wpf", backFiles: ["NewFeature.dll"] }],
+    };
+    const backupData = {
+      id: 0,
+      projectId: 1,
+      projectName: "测试项目",
+      environment: 1,
+      backupDate: "2026-09-22",
+      remark: "发布前备份",
+      backupItemsJson: "",
+      backupItems: { dllMode: null, dllModeValue: null, webApiHost: null, scheduleServer: null, webClient: null, wpfClient: [wpfBackup], spcMonitor: null, isNewVersion: false },
+    };
+    backupData.backupItemsJson = JSON.stringify(backupData.backupItems);
+    mocks.loadBackupItems.mockResolvedValue(backupData);
+    mocks.backupRemoteServer.mockResolvedValue({
+      code: 0,
+      msg: "服务[WpfClient]备份成功！（跳过 1 个远程不存在的文件）",
+      data: ["NewFeature.dll"],
+    });
+
+    await expect(publishBeforeBackup(ctx, [target] as any)).resolves.toBe(true);
+
+    expect(ctx.logger.print).toHaveBeenCalledWith("跳过 1 个远程不存在的文件：", "log-warning");
+    expect(ctx.logger.print).toHaveBeenCalledWith("　　- NewFeature.dll", "log-warning");
   });
 });
 

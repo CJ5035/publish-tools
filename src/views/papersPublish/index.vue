@@ -146,6 +146,11 @@ import { cmdInvoke } from "@/utils/command";
 import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
 import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
 import { removeSlash, displayEnvironment, displayOs, aesDecrypt } from "@/utils/other";
+import {
+  buildRemoteBackupCopyCommand,
+  parseRemoteBackupCopyResult,
+  formatSkippedFileLines,
+} from "@/utils/remoteBackupCopy";
 import { createDeployRecorder } from "@/utils/deployTaskRecorder";
 import type { DeployRecorder } from "@/utils/deployTaskRecorder";
 
@@ -2095,6 +2100,7 @@ const remotePublishWpfBackup = async (
   const backupPath = getBackupPath(publishServer.publishPath, currentDate, backupBasePath);
   let cacheDir = `${removeSlash(publishServer.publishPath)}/cacheDir`;
   let uploadFileNumber = rPublishWpfBackupFilesCount(publishServer);
+  const skippedFiles = new Array<string>();
   for (let i = 0; i < publishServer.publishFiles.length; i++) {
     const pFile = publishServer.publishFiles[i];
 
@@ -2172,13 +2178,7 @@ const remotePublishWpfBackup = async (
     for (let bf = 0; bf < pFile.files.length; bf++) {
       const pPath = `${createDirPath}/${pFile.dirName}/${pFile.files[bf]}`;
       const bPath = `${backupPath}/${pFile.dirName}/${pFile.files[bf]}`;
-      let command;
-      if (osName === "Windows") {
-        command = `if exist "${pPath}" copy "${pPath}" "${bPath}"`;
-        command = command.replace(/\//g, "\\") + " /Y";
-      } else {
-        command = `[ -e "${pPath}" ] && cp "${pPath}" "${bPath}"`;
-      }
+      const command = buildRemoteBackupCopyCommand(osName, pPath, bPath);
       const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
         username,
         password,
@@ -2190,6 +2190,13 @@ const remotePublishWpfBackup = async (
         execResult.msg = `服务 ${serverName} 备份失败：${execRemoteCmdResult.data}`;
         return execResult;
       }
+      const copyResult = parseRemoteBackupCopyResult(execRemoteCmdResult.data);
+      if (copyResult === "failed") {
+        execResult.code = 1;
+        execResult.msg = `服务 ${serverName} 备份失败：${pFile.files[bf]}`;
+        return execResult;
+      }
+      if (copyResult === "skipped") skippedFiles.push(pFile.files[bf]);
       uploadFileNumber.currNumber++;
       logPrintInfo.value[currLogIndex].content.uploadFile.prefix =
         uploadFileNumber.prefix;
@@ -2217,6 +2224,9 @@ const remotePublishWpfBackup = async (
   }
   execResult.msg = `服务 ${serverName} 备份成功！`;
   printInfoLog(execResult.msg, "log-success");
+  formatSkippedFileLines(skippedFiles, "远程不存在").forEach((line) => {
+    printInfoLog(line, "log-warning");
+  });
   printInfoLog("");
   return execResult;
 };
@@ -2234,6 +2244,7 @@ const remotePublishServerBackup = async (
     data: null,
   };
   printInfoLog(`正在备份 ${serverName} 服务.`);
+  const skippedFiles = new Array<string>();
   for (let i = 0; i < publishServers.length; i++) {
     const publishServer = publishServers[i];
     printInfoLog(`${publishServer.serverName}[${publishServer.serverIp}].`);
@@ -2274,15 +2285,9 @@ const remotePublishServerBackup = async (
       uploadFileNumber.totalNumber = serverConfig.publishFiles.length;
       for (let bk = 0; bk < serverConfig.publishFiles.length; bk++) {
         const backFile = serverConfig.publishFiles[bk];
-        let command;
         const pPath = `${removeSlash(serverConfig.publishPath)}/${backFile}`;
         const bPath = `${removeSlash(backupPath)}/${backFile}`;
-        if (osName === "Windows") {
-          command = `if exist "${pPath}" copy "${pPath}" "${bPath}"`;
-          command = command.replace(/\//g, "\\") + " /Y";
-        } else {
-          command = `[ -e "${pPath}" ] && cp "${pPath}" "${bPath}"`;
-        }
+        const command = buildRemoteBackupCopyCommand(osName, pPath, bPath);
         const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
           username,
           password,
@@ -2294,6 +2299,13 @@ const remotePublishServerBackup = async (
           execResult.msg = `服务 ${serverName} 备份失败：${execRemoteCmdResult.data}`;
           return execResult;
         }
+        const copyResult = parseRemoteBackupCopyResult(execRemoteCmdResult.data);
+        if (copyResult === "failed") {
+          execResult.code = 1;
+          execResult.msg = `服务 ${serverName} 备份失败：${backFile}`;
+          return execResult;
+        }
+        if (copyResult === "skipped") skippedFiles.push(backFile);
         uploadFileNumber.currNumber++;
         logPrintInfo.value[currLogIndex].content.uploadFile.prefix =
           uploadFileNumber.prefix;
@@ -2307,6 +2319,9 @@ const remotePublishServerBackup = async (
 
   execResult.msg = `服务 ${serverName} 备份成功！`;
   printInfoLog(execResult.msg, "log-success");
+  formatSkippedFileLines(skippedFiles, "远程不存在").forEach((line) => {
+    printInfoLog(line, "log-warning");
+  });
   printInfoLog("");
   return execResult;
 };
