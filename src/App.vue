@@ -30,6 +30,7 @@ import {
 } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { cmdInvoke } from "@/utils/command";
 import { setPendingMcpAction } from "@/utils/mcpPending";
 import { useI18n } from "vue-i18n";
 import { storeToRefs } from "pinia";
@@ -147,6 +148,7 @@ onMounted(async () => {
     unlisten();
   } else {
     unlistenMcp = unlisten;
+    void cmdInvoke("mcp_frontend_ready");
   }
   nextTick(() => {
     // 初始化窗口标题（启动时 route watch 尚未触发，标题默认不含版本号）

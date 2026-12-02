@@ -67,7 +67,7 @@
         <el-table-column prop="errorMessage" label="错误信息" min-width="200" show-overflow-tooltip />
       </el-table>
     </el-drawer>
-    <restore-dialog ref="restoreDialogRef" @restored="onRestored" />
+    <restore-dialog ref="restoreDialogRef" @restored="onRestored" @closed="pendingRollback = null" />
   </div>
 </template>
 

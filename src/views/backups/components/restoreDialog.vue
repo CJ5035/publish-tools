@@ -8,6 +8,7 @@
       modal-class="restore-dialog"
       draggable
       width="680px"
+      @closed="emit('closed')"
     >
       <template #header> </template>
       <div class="restore-item-box">
@@ -100,7 +101,7 @@ import {
 } from "@/utils/remoteBackupCopy";
 
 // 定义子组件向父组件传值/事件
-const emit = defineEmits(["refresh", "restored"]);
+const emit = defineEmits(["refresh", "restored", "closed"]);
 
 // 引入项目管理数据库
 const restoreDb = useRestoreDb();

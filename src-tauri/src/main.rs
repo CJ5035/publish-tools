@@ -65,6 +65,12 @@ fn mcp_action_progress(request_id: String) -> bool {
     SmomPublish::mcp::bridge::progress(&request_id)
 }
 
+/// 前端通知后端已完成 `"mcp-action"` 事件监听注册
+#[tauri::command]
+fn mcp_frontend_ready() {
+    SmomPublish::mcp::queue::mark_frontend_ready();
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
@@ -124,6 +130,7 @@ fn main() {
             get_mcp_status,
             mcp_action_result,
             mcp_action_progress,
+            mcp_frontend_ready,
             file_module::exists,
             file_module::create_dir,
             file_module::open_dir,

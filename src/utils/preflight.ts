@@ -40,6 +40,15 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   const checkMsBuild = options.checkMsBuild ?? true;
   const configItems = appconfig.configItems;
   const items: PreflightItem[] = [];
+  if (!configItems) {
+    items.push({
+      id: "config",
+      title: "发布配置",
+      level: "error",
+      detail: "应用配置内容为空或格式无效，请检查应用配置。",
+    });
+    return { items, errorCount: 1, warnCount: 0, passed: false, durationMs: Date.now() - startedAt };
+  }
 
   const enabledServices = collectServices(configItems, statusMap);
   if (enabledServices.length === 0) {

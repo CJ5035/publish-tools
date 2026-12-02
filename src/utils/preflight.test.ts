@@ -126,4 +126,16 @@ describe("runPreflight", () => {
     // 严格只读：不能污染入参的 serverArr
     expect(cfg.configItems.wpfClient.serverArr).toHaveLength(0);
   });
+
+  it("configItems 为空时返回结构化预检错误而不是抛异常", async () => {
+    const report = await runPreflight({
+      appconfig: makeAppconfig({ configItems: null as unknown as ConfigItemsType }),
+      resolveServer: async () => null,
+      checkRemoteService: false,
+      checkMsBuild: true,
+    });
+    expect(report.passed).toBe(false);
+    expect(report.errorCount).toBe(1);
+    expect(report.items[0].id).toBe("config");
+  });
 });

@@ -1,6 +1,7 @@
 use crate::mcp::{bridge, db};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
@@ -28,6 +29,8 @@ pub struct EnqueueRequest {
 
 static QUEUE_STATE: OnceLock<Mutex<QueueState>> = OnceLock::new();
 static QUEUE_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
+static READY_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 static STARTED: OnceLock<()> = OnceLock::new();
 
 fn state() -> &'static Mutex<QueueState> {
@@ -36,6 +39,26 @@ fn state() -> &'static Mutex<QueueState> {
 
 fn notifier() -> &'static Arc<Notify> {
     QUEUE_NOTIFY.get_or_init(|| Arc::new(Notify::new()))
+}
+
+fn ready_notifier() -> &'static Arc<Notify> {
+    READY_NOTIFY.get_or_init(|| Arc::new(Notify::new()))
+}
+
+/// 标记前端已完成 `"mcp-action"` 事件监听注册，允许队列开始派发任务
+pub fn mark_frontend_ready() {
+    FRONTEND_READY.store(true, Ordering::Release);
+    ready_notifier().notify_waiters();
+}
+
+async fn wait_frontend_ready() {
+    while !FRONTEND_READY.load(Ordering::Acquire) {
+        let notified = ready_notifier().notified();
+        if FRONTEND_READY.load(Ordering::Acquire) {
+            break;
+        }
+        notified.await;
+    }
 }
 
 /// 启动 MCP 发布队列单 worker（应用启动时调用一次）
@@ -176,6 +199,7 @@ pub fn cancel(app_handle: &tauri::AppHandle, job_id: i64) -> Result<Value, Strin
 }
 
 async fn worker_loop(app_handle: tauri::AppHandle, notify: Arc<Notify>) {
+    wait_frontend_ready().await;
     loop {
         let next_id = {
             state()
@@ -321,4 +345,22 @@ async fn run_job(app_handle: &tauri::AppHandle, job_id: i64) -> bool {
         let _ = db::update_job_status(&conn, job_id, final_status, Some(&res.message));
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_frontend_ready_unblocks_after_mark_frontend_ready() {
+        let handle = tokio::spawn(async {
+            wait_frontend_ready().await;
+        });
+        tokio::task::yield_now().await;
+        mark_frontend_ready();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("wait_frontend_ready timed out")
+            .expect("task panicked");
+    }
 }
