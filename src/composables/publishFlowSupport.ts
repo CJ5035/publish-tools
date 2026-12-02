@@ -4,6 +4,7 @@ import { ref, type Ref } from "vue";
 import { formatDate } from "@/utils/formatTime";
 import type { AppTypeKey, PublishStatusMap } from "@/views/home/publishSections";
 import type { LogStore } from "@/views/home/publishLogStore";
+import type { RunInfo } from "@/types/wpfRelease";
 
 // 调度器等外部模块统一从本模块取 LogStore 类型（纯类型再导出，类型本体源自 views/home/publishLogStore.ts）
 export type { LogStore };
@@ -110,7 +111,7 @@ export interface PublishFileItem {
 }
 export interface PublishFileSummary {
   items: PublishFileItem[];
-  /** 扫描失败的服务名（降级为仅提示，不阻断发布） */
+  /** 扫描失败的服务名；WpfClient 扫描失败会阻止发布 */
   scanFailed: string[];
 }
 
@@ -136,6 +137,10 @@ export interface PublishContext {
   deployRecorder: import("@/utils/deployTaskRecorder").DeployRecorder | null;
   /** 发布前确认回调（获取程序集成功后、备份/上传前调用；返回 false 中止发布）。手动/一键链路传入，定时链路不传（无人值守） */
   confirmBeforeUpload?: (summary: PublishFileSummary) => Promise<boolean>;
+  /** 获取程序集时生成一次，供发布门禁、日志和确认弹窗复用 */
+  fileSummary?: PublishFileSummary;
+  /** 手动页面接收 WpfClient 归档进度；定时发布不传 */
+  onWpfArchiveReady?: (info: RunInfo) => void;
 }
 
 // 便捷工厂：页面/调度器各自填充业务字段

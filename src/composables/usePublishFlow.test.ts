@@ -7,6 +7,16 @@ const mocks = vi.hoisted(() => ({
   getServerById: vi.fn(),
   loadBackupItems: vi.fn(),
   backupRemoteServer: vi.fn(),
+  insertBackup: vi.fn(),
+  safeJsonParse: vi.fn(),
+  uploadServerFilesWithRetry: vi.fn(),
+  prepareWpfReleaseArchive: vi.fn(),
+  notifyWpfArchiveReady: vi.fn(),
+  commitWpfRelease: vi.fn(),
+  wpfArchiveFile: vi.fn(),
+  wpfFinishArchiveRun: vi.fn(),
+  wpfListArchiveRuns: vi.fn(),
+  wpfPruneArchive: vi.fn(),
   sendNotification: vi.fn(),
 }));
 
@@ -30,19 +40,35 @@ vi.mock("@/utils/outPublishInfo", () => ({
 vi.mock("@/utils/deployTaskRecorder", () => ({ createDeployRecorder: mocks.createDeployRecorder }));
 vi.mock("@/utils/wpfDllClassify", () => ({ classifyWpfDlls: vi.fn() }));
 vi.mock("@/utils/publishSettings", () => ({ getRetryArgs: () => ({}) }));
-vi.mock("@/utils/uploadServerFilesWithRetry", () => ({ uploadServerFilesWithRetry: vi.fn() }));
+vi.mock("@/utils/uploadServerFilesWithRetry", () => ({ uploadServerFilesWithRetry: mocks.uploadServerFilesWithRetry }));
 vi.mock("@/utils/backupAppconfig", () => ({
   loadBackupItems: mocks.loadBackupItems,
   backupRemoteServer: mocks.backupRemoteServer,
 }));
-vi.mock("@/utils/safeJsonParse", () => ({ safeJsonParse: vi.fn() }));
+vi.mock("@/utils/safeJsonParse", () => ({ safeJsonParse: mocks.safeJsonParse }));
+vi.mock("@/utils/wpfReleaseArtifacts", () => ({
+  prepareWpfReleaseArchive: mocks.prepareWpfReleaseArchive,
+  notifyWpfArchiveReady: mocks.notifyWpfArchiveReady,
+  commitWpfRelease: mocks.commitWpfRelease,
+  wpfArchiveFile: mocks.wpfArchiveFile,
+  wpfFinishArchiveRun: mocks.wpfFinishArchiveRun,
+  wpfListArchiveRuns: mocks.wpfListArchiveRuns,
+  wpfPruneArchive: mocks.wpfPruneArchive,
+}));
 vi.mock("@/database/project/index", () => ({ useProjectDb: () => ({}) }));
 vi.mock("@/database/servers/index", () => ({ useServerDb: () => ({ getServerById: mocks.getServerById }) }));
 vi.mock("@/database/teamFoundationServer/index", () => ({ useTfsDb: () => ({}) }));
 vi.mock("@/database/git/index", () => ({ useGitDb: () => ({}) }));
-vi.mock("@/database/backups/index", () => ({ useBackupDb: () => ({}) }));
+vi.mock("@/database/backups/index", () => ({ useBackupDb: () => ({ insertBackup: mocks.insertBackup }) }));
 
-import { getServerDetail, projectPublish } from "./usePublishFlow";
+import {
+  collectServiceFileSummary,
+  getServerDetail,
+  newPublishWpfClient,
+  projectPublish,
+  publishBeforeBackup,
+  publishWpfClient,
+} from "./usePublishFlow";
 
 const makeConfigItems = () => ({
   webApiHost: { clientPath: "D:/api", serverIds: [1], serverArr: [{ id: 1, name: "Api", serverPathArr: [] }] },
@@ -81,6 +107,34 @@ beforeEach(() => {
   mocks.cmdInvoke.mockResolvedValue({ code: 0, msg: "", data: [] });
   mocks.createDeployRecorder.mockResolvedValue({ step: vi.fn(), done: vi.fn(), finish: vi.fn() });
   mocks.getServerById.mockImplementation(async (id: number) => successServer(id));
+  mocks.backupRemoteServer.mockResolvedValue({ code: 0, msg: "" });
+  mocks.insertBackup.mockResolvedValue({ code: 0, msg: "" });
+  mocks.uploadServerFilesWithRetry.mockResolvedValue({ code: 0, msg: "", data: true });
+  mocks.prepareWpfReleaseArchive.mockResolvedValue({
+    runId: "run_test",
+    projectName: "测试项目",
+    environment: 1,
+    serverId: 9,
+    remotePath: "/srv/wpf",
+    archiveDir: "D:/out/release-archive/WpfClient/9/run_test",
+    status: "inProgress",
+    pinned: false,
+    files: [
+      { path: "D:/out/release-archive/WpfClient/9/run_test/previous/Plugins.zip", fileName: "Plugins.zip", role: "previous", remotePath: "/srv/wpf/Plugins.zip", sha256: "old-hash", size: 12 },
+      { path: "D:/out/release-archive/WpfClient/9/run_test/previous/Manifest.xml", fileName: "Manifest.xml", role: "previous", remotePath: "/srv/wpf/Manifest.xml", sha256: "old-manifest-hash", size: 12 },
+    ],
+    recoveryPaths: [],
+    updatedAt: 0,
+    finishedAt: null,
+  });
+  mocks.commitWpfRelease.mockResolvedValue({ status: "success", message: "success", lockPath: "", livePaths: [], stagedPaths: [], rollbackPaths: [], failedPaths: [], recoveryPaths: [], warnings: [] });
+  mocks.wpfArchiveFile.mockResolvedValue({ code: 0, msg: "", data: { path: "D:/out/archive/candidate/Plugins.zip", fileName: "Plugins.zip", role: "candidate", remotePath: "/srv/wpf/Plugins.zip", sha256: "new-hash", size: 12 } });
+  mocks.wpfFinishArchiveRun.mockResolvedValue({ code: 0, msg: "", data: {} });
+  mocks.wpfListArchiveRuns.mockResolvedValue({ code: 0, msg: "", data: [] });
+  mocks.wpfPruneArchive.mockResolvedValue({ code: 0, msg: "", data: { removedRuns: [], warnings: [] } });
+  mocks.safeJsonParse.mockImplementation((value: string, fallback: unknown) => {
+    try { return JSON.parse(value); } catch { return fallback; }
+  });
 });
 
 describe("projectPublish 发布前服务器校验", () => {
@@ -185,5 +239,557 @@ describe("getServerDetail", () => {
 
     await expect(getServerDetail(ctx, 1)).resolves.toBeNull();
     expect(ctx.logger.print).toHaveBeenCalledWith("查询失败", "log-error");
+  });
+});
+
+describe("发布前定向备份", () => {
+  it("只生成 WpfClient 备份时跳过损坏的其他服务配置，并按旧字段目标生成路径", async () => {
+    const { loadBackupItems: loadActualBackupItems } = await vi.importActual<typeof import("@/utils/backupAppconfig")>("@/utils/backupAppconfig");
+    const ctx = makeContext();
+    ctx.appconfig.configItems.webApiHost.serverArr = null;
+    ctx.appconfig.configItems.wpfClient = {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Plugins"]',
+      serverId: 9,
+      serverName: "旧字段服务器",
+      serverPath: "D:/wpf-live/",
+      serverArr: [{ id: 88, name: "过期数组服务器", serverPathArr: [{ label: "", value: [{ identity: "wrong", path: "D:/wrong" }] }] }],
+    };
+    const targets = [{ key: "wpfClient", id: 9, name: "旧字段服务器", paths: ["D:/wpf-live"] }];
+    const snapshotBefore = JSON.stringify(ctx.appconfig);
+
+    const result = await loadActualBackupItems(ctx.appconfig.id, "发布前备份", false, { snapshot: ctx.appconfig, targets } as any);
+
+    expect(result).not.toBe(false);
+    expect((result as any).backupItems.webApiHost).toEqual([]);
+    expect((result as any).backupItems.wpfClient).toMatchObject([
+      { serverId: 9, serverName: "旧字段服务器", backupPaths: [{ publishPath: "D:/wpf-live" }] },
+    ]);
+    expect(mocks.cmdInvoke.mock.calls.some(([name, args]) => name === "read_all_dlls" && args?.dir === "D:/api")).toBe(false);
+    expect(JSON.stringify(ctx.appconfig)).toBe(snapshotBefore);
+  });
+
+  it("两服务发布时仅生成并保留两个参与服务的备份项", async () => {
+    const { loadBackupItems: loadActualBackupItems } = await vi.importActual<typeof import("@/utils/backupAppconfig")>("@/utils/backupAppconfig");
+    const ctx = makeContext();
+    ctx.appconfig.configItems.wpfClient = {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Plugins"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/wpf-live",
+      serverArr: [],
+    };
+    ctx.appconfig.configItems.webApiHost.serverArr = [
+      { id: 1, name: "Api服务器", serverPathArr: [{ label: "", value: [{ identity: "Api", path: "D:/api-live" }] }] },
+    ];
+    const targets = [
+      { key: "webApiHost", id: 1, name: "Api服务器", paths: ["D:/api-live"] },
+      { key: "wpfClient", id: 9, name: "Wpf服务器", paths: ["D:/wpf-live"] },
+    ];
+
+    const result = await loadActualBackupItems(ctx.appconfig.id, "发布前备份", false, { snapshot: ctx.appconfig, targets } as any);
+
+    expect((result as any).backupItems.webApiHost).toMatchObject([
+      { serverId: 1, backupPaths: [{ publishPath: "D:/api-live" }] },
+    ]);
+    expect((result as any).backupItems.wpfClient).toMatchObject([
+      { serverId: 9, backupPaths: [{ publishPath: "D:/wpf-live" }] },
+    ]);
+    expect((result as any).backupItems.webClient).toEqual([]);
+    expect((result as any).backupItems.scheduleServer).toEqual([]);
+    expect((result as any).backupItems.spcMonitor).toEqual([]);
+  });
+
+  it("只把目标备份传给远程备份并将筛选后的 JSON 落库", async () => {
+    const ctx = makeContext();
+    const target = { key: "wpfClient", id: 9, name: "Wpf服务器", paths: ["D:/wpf-live"] };
+    const wpfBackup = {
+      serverId: 9,
+      serverName: "Wpf服务器",
+      backupPaths: [{ identity: "WpfClient", publishPath: "D:/wpf-live", backupPath: "D:/backup/wpf", backFiles: ["Plugins.zip"] }],
+    };
+    const backupData = {
+      id: 0,
+      projectId: 1,
+      projectName: "测试项目",
+      environment: 1,
+      backupDate: "2026-09-22",
+      remark: "发布前备份",
+      backupItemsJson: "",
+      backupItems: { dllMode: null, dllModeValue: null, webApiHost: null, scheduleServer: null, webClient: null, wpfClient: [wpfBackup], spcMonitor: null, isNewVersion: false },
+    };
+    backupData.backupItemsJson = JSON.stringify(backupData.backupItems);
+    mocks.loadBackupItems.mockResolvedValue(backupData);
+
+    await expect(publishBeforeBackup(ctx, [target] as any)).resolves.toBe(true);
+
+    expect(mocks.loadBackupItems).toHaveBeenCalledWith(ctx.appconfig.id, "发布前备份", false, {
+      snapshot: ctx.appconfig,
+      targets: [target],
+    });
+    expect(mocks.backupRemoteServer).toHaveBeenCalledTimes(1);
+    expect(mocks.backupRemoteServer.mock.calls[0][0]).toBe("WpfClient");
+    expect(mocks.backupRemoteServer.mock.calls[0][1]).toEqual([wpfBackup]);
+    expect(mocks.insertBackup).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(mocks.insertBackup.mock.calls[0][0].backupItemsJson)).toMatchObject({
+      webApiHost: null,
+      scheduleServer: null,
+      webClient: null,
+      wpfClient: [wpfBackup],
+      spcMonitor: null,
+    });
+  });
+
+  it("目标路径没有备份项时在任何远程备份前阻断", async () => {
+    const ctx = makeContext();
+    mocks.loadBackupItems.mockResolvedValue({
+      backupItems: { dllMode: null, dllModeValue: null, webApiHost: null, scheduleServer: null, webClient: null, wpfClient: [], spcMonitor: null, isNewVersion: false },
+      backupItemsJson: "{}",
+    });
+
+    await expect(publishBeforeBackup(ctx, [{ key: "wpfClient", id: 9, name: "Wpf服务器", paths: ["D:/wpf-live"] }] as any)).resolves.toBe(false);
+
+    expect(mocks.backupRemoteServer).not.toHaveBeenCalled();
+    expect(mocks.insertBackup).not.toHaveBeenCalled();
+    expect(ctx.logger.print).toHaveBeenCalledWith(expect.stringContaining("D:/wpf-live"), "log-error");
+  });
+});
+
+describe("WpfClient 发布文件清单", () => {
+  it("递归获取 Domain/UI 文件并从程序集数和时间范围排除根级 ZIP", async () => {
+    const ctx = makeContext();
+    ctx.status.map = { webApiHost: "removed", scheduleServer: "removed", webClient: "removed", wpfClient: "pending", spcMonitor: "removed" };
+    Object.assign(ctx.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+    });
+    const files = Array.from({ length: 10 }, (_, index) => ({
+      name: `Domain/SIE.Domain${index}.dll`,
+      modifiedTime: index === 0 ? "2026-09-22 09:00:00" : "2026-09-22 09:30:00",
+      size: 100,
+    }));
+    files.push({ name: "UI/SIE.Wpf.UI.dll", modifiedTime: "2026-09-22 10:00:00", size: 200 });
+    files.push({ name: "Plugins.zip", modifiedTime: "1900-01-01 00:00:00", size: 300 });
+    mocks.cmdInvoke.mockImplementation(async (name: string) => name === "list_files_with_meta"
+      ? { code: 0, msg: "", data: files }
+      : { code: 0, msg: "", data: [] });
+
+    const summary = await collectServiceFileSummary(ctx);
+
+    expect(summary.items).toHaveLength(1);
+    expect(summary.items[0]).toMatchObject({
+      service: "WpfClient",
+      count: 11,
+      timeRange: "2026-09-22 09:00:00 ~ 2026-09-22 10:00:00",
+    });
+    expect(summary.items[0].files).toHaveLength(11);
+    expect(summary.items[0].files.some((file) => file.name === "Plugins.zip")).toBe(false);
+    expect(mocks.cmdInvoke).toHaveBeenCalledWith("list_files_with_meta", {
+      path: "D:/out/WpfClient",
+      recursive: true,
+    });
+  });
+
+  it("其他服务仍使用平铺枚举", async () => {
+    const ctx = makeContext();
+    ctx.status.map = { webApiHost: "pending", scheduleServer: "removed", webClient: "removed", wpfClient: "removed", spcMonitor: "removed" };
+    mocks.cmdInvoke.mockImplementation(async (name: string) => name === "list_files_with_meta"
+      ? { code: 0, msg: "", data: [{ name: "Api.dll", modifiedTime: "2026-09-22 09:00:00", size: 10 }] }
+      : { code: 0, msg: "", data: [] });
+
+    const summary = await collectServiceFileSummary(ctx);
+
+    expect(summary.items[0].count).toBe(1);
+    expect(mocks.cmdInvoke).toHaveBeenCalledWith("list_files_with_meta", {
+      path: "D:/out/WebApiHost",
+      recursive: false,
+    });
+  });
+
+  it.each([false, true])("WpfClient 扫描失败时记录目录并阻断发布（isScheduled=%s）", async (isScheduled) => {
+    const confirmBeforeUpload = vi.fn().mockResolvedValue(false);
+    const ctx = makeContext({ isScheduled, confirmBeforeUpload });
+    ctx.status.map = { webApiHost: "removed", scheduleServer: "removed", webClient: "removed", wpfClient: "pending", spcMonitor: "removed" };
+    Object.assign(ctx.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/wpf-live",
+    });
+    ctx.appconfig.configItems.isBackup = 0;
+    mocks.cmdInvoke.mockImplementation(async (name: string) => name === "list_files_with_meta"
+      ? { code: 1, msg: "", data: "access denied" }
+      : { code: 0, msg: "", data: [] });
+
+    await expect(projectPublish(ctx)).resolves.toBe(false);
+
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      expect.stringContaining("D:/out/WpfClient"),
+      "log-error"
+    );
+    expect(mocks.loadBackupItems).not.toHaveBeenCalled();
+    expect(confirmBeforeUpload).not.toHaveBeenCalled();
+  });
+
+  it("WpfClient 空输出阻断定时发布，并把手动空输出交给确认回调", async () => {
+    const scheduled = makeContext({ isScheduled: true });
+    scheduled.status.map = { webApiHost: "removed", scheduleServer: "removed", webClient: "removed", wpfClient: "pending", spcMonitor: "removed" };
+    Object.assign(scheduled.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/wpf-live",
+    });
+    scheduled.appconfig.configItems.isBackup = 0;
+    mocks.cmdInvoke.mockImplementation(async (name: string) => name === "list_files_with_meta"
+      ? { code: 0, msg: "", data: [{ name: "Plugins.zip", modifiedTime: "2026-09-22 09:00:00", size: 10 }] }
+      : { code: 0, msg: "", data: [] });
+
+    await expect(projectPublish(scheduled)).resolves.toBe(false);
+    expect(scheduled.logger.print).toHaveBeenCalledWith(
+      expect.stringContaining("没有可发布文件"),
+      "log-error"
+    );
+
+    const confirmBeforeUpload = vi.fn(async (summary: any) => {
+      expect(summary.items.find((item: any) => item.service === "WpfClient")?.count).toBe(0);
+      manual.signal.stopped = true;
+      return true;
+    });
+    const manual = makeContext({ confirmBeforeUpload });
+    manual.status.map = { webApiHost: "removed", scheduleServer: "removed", webClient: "removed", wpfClient: "pending", spcMonitor: "removed" };
+    Object.assign(manual.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/wpf-live",
+    });
+    manual.appconfig.configItems.isBackup = 0;
+
+    await expect(projectPublish(manual)).rejects.toThrow("PUBLISH_STOPPED");
+    expect(confirmBeforeUpload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("WpfClient 批次归档和安全提交接入", () => {
+  it("旧版下载旧包后先归档，再构造候选；提交失败时保留 previous/candidate", async () => {
+    const ctx = makeContext();
+    const events: string[] = [];
+    Object.assign(ctx.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/remote",
+      isCompress: 1,
+      compressFileJson: '["Plugins.zip"]',
+    });
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      events.push(name);
+      if (name === "exists") return { code: 0, msg: "", data: true };
+      return { code: 0, msg: "", data: [] };
+    });
+    mocks.prepareWpfReleaseArchive.mockImplementation(async (_ctx: any, _serverId: number, _temp: string, _remote: string, zipNames: string[]) => {
+      events.push("prepare-previous");
+      expect(zipNames).toEqual(["Plugins.zip"]);
+      return {
+        runId: "run_test",
+        projectName: "测试项目",
+        environment: 1,
+        serverId: 9,
+        remotePath: "D:/remote",
+        archiveDir: "D:/out/release-archive/WpfClient/9/run_test",
+        status: "inProgress",
+        pinned: false,
+        files: [{ path: "previous/Plugins.zip", fileName: "Plugins.zip", role: "previous", remotePath: "D:/remote/Plugins.zip", sha256: "old-hash", size: 12 }],
+        recoveryPaths: [],
+        updatedAt: 0,
+        finishedAt: null,
+      };
+    });
+    mocks.wpfArchiveFile.mockImplementation(async (args: any) => {
+      events.push(`archive-${args.role}-${args.fileName}`);
+      return { code: 0, msg: "", data: { path: `${args.archiveRoot}/${args.role}/${args.fileName}`, fileName: args.fileName, role: args.role, remotePath: args.remotePath, sha256: `${args.role}-hash`, size: 12 } };
+    });
+    mocks.commitWpfRelease.mockImplementation(async () => {
+      events.push("commit");
+      return { status: "unchanged", message: "暂存文件校验失败", lockPath: "", livePaths: [], stagedPaths: [], rollbackPaths: [], failedPaths: [], recoveryPaths: [], warnings: [] };
+    });
+
+    await expect(publishWpfClient(ctx)).resolves.toBe(false);
+
+    expect(events.indexOf("download_server_files")).toBeLessThan(events.indexOf("prepare-previous"));
+    expect(events.indexOf("prepare-previous")).toBeLessThan(events.indexOf("un_zip"));
+    expect(mocks.wpfArchiveFile.mock.calls.map(([args]) => [args.role, args.fileName])).toContainEqual(["candidate", "Plugins.zip"]);
+    expect(mocks.wpfArchiveFile.mock.calls.map(([args]) => [args.role, args.fileName])).toContainEqual(["candidate", "Manifest.xml"]);
+    expect(mocks.cmdInvoke).toHaveBeenCalledWith("copy_path", expect.objectContaining({ source: "D:/out/WpfClient/Domain" }));
+    expect(mocks.cmdInvoke).toHaveBeenCalledWith("copy_path", expect.objectContaining({ source: "D:/out/WpfClient/UI" }));
+    expect(mocks.cmdInvoke).not.toHaveBeenCalledWith("delete_paths", { paths: ["D:/out/WpfClient/tempPublish/merged/Plugins/Domain"] });
+    expect(mocks.uploadServerFilesWithRetry).not.toHaveBeenCalled();
+  });
+
+  it("旧版 Plugins 候选只叠加筛选输出并保留未选中的旧 DLL", async () => {
+    const ctx = makeContext();
+    const virtualFiles = new Map<string, string>();
+    const directories = new Set<string>();
+    const zipEntries = new Map<string, Map<string, string>>();
+    Object.assign(ctx.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/remote",
+      isCompress: 1,
+      compressFileJson: '["Plugins.zip"]',
+    });
+    for (let index = 0; index < 30; index++) {
+      virtualFiles.set(`D:/wpf/Domain/Raw${index}.dll`, `raw-${index}`);
+    }
+    for (let index = 0; index < 20; index++) {
+      virtualFiles.set(`D:/out/WpfClient/previous/Plugins/Domain/D${String(index).padStart(2, "0")}.dll`, `old-${index}`);
+    }
+    virtualFiles.set("D:/out/WpfClient/previous/Plugins/UI/SIE.Wpf.UI.dll", "old-ui");
+    for (let index = 0; index < 10; index++) {
+      virtualFiles.set(`D:/out/WpfClient/Domain/D${String(index).padStart(2, "0")}.dll`, `selected-${index}`);
+    }
+    virtualFiles.set("D:/out/WpfClient/UI/SIE.Wpf.UI.dll", "selected-ui");
+
+    const under = (filePath: string, directory: string) => filePath.startsWith(`${directory}/`);
+    mocks.cmdInvoke.mockImplementation(async (name: string, args: any) => {
+      if (name === "exists") {
+        const found = directories.has(args.path) || [...virtualFiles.keys()].some((filePath) => under(filePath, args.path));
+        return found ? { code: 0, msg: "", data: true } : { code: -1, msg: "missing", data: false };
+      }
+      if (name === "create_dir") {
+        directories.add(args.path);
+        return { code: 0, msg: "", data: true };
+      }
+      if (name === "delete_paths") {
+        for (const target of args.paths as string[]) {
+          for (const filePath of [...virtualFiles.keys()]) if (under(filePath, target)) virtualFiles.delete(filePath);
+          for (const directory of [...directories]) if (directory === target || under(directory, target)) directories.delete(directory);
+        }
+        return { code: 0, msg: "", data: true };
+      }
+      if (name === "un_zip") {
+        const destination = args.destination as string;
+        directories.add(destination);
+        for (let index = 0; index < 20; index++) {
+          virtualFiles.set(`${destination}/Domain/D${String(index).padStart(2, "0")}.dll`, `old-${index}`);
+        }
+        virtualFiles.set(`${destination}/UI/SIE.Wpf.UI.dll`, "old-ui");
+        return { code: 0, msg: "", data: true };
+      }
+      if (name === "copy_path") {
+        const source = args.source as string;
+        const destination = args.destination as string;
+        directories.add(destination);
+        for (const [filePath, content] of [...virtualFiles.entries()]) {
+          if (under(filePath, source)) {
+            virtualFiles.set(`${destination}/${filePath.slice(source.length + 1)}`, content);
+          }
+        }
+        return { code: 0, msg: "", data: true };
+      }
+      if (name === "compress_zip") {
+        const entries = new Map<string, string>();
+        for (const directory of args.filePaths as string[]) {
+          const prefix = directory.substring(directory.lastIndexOf("/") + 1);
+          for (const [filePath, content] of virtualFiles) {
+            if (under(filePath, directory)) entries.set(`${prefix}/${filePath.slice(directory.length + 1)}`, content);
+          }
+        }
+        zipEntries.set(args.dstFile, entries);
+        virtualFiles.set(args.dstFile, "candidate zip");
+        return { code: 0, msg: "", data: true };
+      }
+      return { code: 0, msg: "", data: [] };
+    });
+    mocks.wpfArchiveFile.mockImplementation(async (args: any) => {
+      if (args.role === "candidate" && args.fileName === "Plugins.zip") {
+        const entries = zipEntries.get(args.sourcePath)!;
+        expect(entries.size).toBe(21);
+        expect(entries.get("Domain/D00.dll")).toBe("selected-0");
+        expect(entries.get("Domain/D19.dll")).toBe("old-19");
+        expect(entries.get("UI/SIE.Wpf.UI.dll")).toBe("selected-ui");
+      }
+      return { code: 0, msg: "", data: { path: args.sourcePath, fileName: args.fileName, role: args.role, remotePath: args.remotePath, sha256: "hash", size: 1 } };
+    });
+
+    await expect(publishWpfClient(ctx)).resolves.toBe(true);
+
+    expect(mocks.cmdInvoke).not.toHaveBeenCalledWith("copy_path", expect.objectContaining({ source: "D:/wpf/Domain" }));
+    expect(mocks.uploadServerFilesWithRetry).not.toHaveBeenCalled();
+  });
+
+  it("Manifest 版本升级失败时不提交 ZIP 或 Manifest", async () => {
+    const ctx = makeContext();
+    Object.assign(ctx.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/remote",
+      isCompress: 1,
+      compressFileJson: '["Plugins.zip"]',
+    });
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      if (name === "upgrade_module_version") return { code: 1, msg: "", data: "manifest update failed" };
+      if (name === "exists") return { code: 0, msg: "", data: true };
+      return { code: 0, msg: "", data: [] };
+    });
+
+    await expect(publishWpfClient(ctx)).resolves.toBe(false);
+
+    expect(mocks.uploadServerFilesWithRetry).not.toHaveBeenCalled();
+    expect(mocks.commitWpfRelease).not.toHaveBeenCalled();
+  });
+
+  it("旧版和新版 WpfClient 都经过同一个提交函数", async () => {
+    const oldContext = makeContext();
+    Object.assign(oldContext.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf",
+      generateDirJson: '["Domain","UI"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/remote",
+      isCompress: 1,
+      compressFileJson: '["Plugins.zip"]',
+    });
+    const newContext = makeContext();
+    newContext.appconfig.configItems.isNewVersion = true;
+    Object.assign(newContext.appconfig.configItems.wpfClient, {
+      clientPath: "D:/wpf-new",
+      generateDirJson: '["Plugins"]',
+      serverId: 9,
+      serverName: "Wpf服务器",
+      serverPath: "D:/remote",
+      isCompress: 1,
+      compressFileJson: '["Plugins.zip"]',
+    });
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      if (name === "exists") return { code: 0, msg: "", data: true };
+      return { code: 0, msg: "", data: [] };
+    });
+
+    await expect(publishWpfClient(oldContext)).resolves.toBe(true);
+    await expect(newPublishWpfClient(newContext)).resolves.toBe(true);
+
+    expect(mocks.prepareWpfReleaseArchive).toHaveBeenCalledTimes(2);
+    expect(mocks.commitWpfRelease).toHaveBeenCalledTimes(2);
+    expect(mocks.cmdInvoke).toHaveBeenCalledWith("copy_path", expect.objectContaining({ source: "D:/out/WpfClient/Plugins" }));
+    expect(mocks.cmdInvoke).not.toHaveBeenCalledWith("copy_path", expect.objectContaining({ source: "D:/wpf-new/Plugins" }));
+    expect(mocks.uploadServerFilesWithRetry).not.toHaveBeenCalled();
+  });
+
+  it("准备归档时先留存 Manifest 和所有旧 ZIP，并把批次绑定到远程目录", async () => {
+    const { prepareWpfReleaseArchive: prepareActual } = await vi.importActual<typeof import("@/utils/wpfReleaseArtifacts")>("@/utils/wpfReleaseArtifacts");
+    const ctx = makeContext({ deployRecorder: { runId: "run_prepare" } });
+    const archived: any[] = [];
+    let listCalls = 0;
+    mocks.cmdInvoke.mockImplementation(async (name: string, args: any) => {
+      if (name === "wpf_list_archive_runs") {
+        listCalls++;
+        if (listCalls === 1) return { code: 0, msg: "", data: [] };
+        return {
+          code: 0,
+          msg: "",
+          data: [{
+            runId: "run_prepare",
+            projectName: ctx.projectName,
+            environment: ctx.environment,
+            serverId: 9,
+            remotePath: "/srv/wpf",
+            archiveDir: "D:/out/release-archive/WpfClient/9/run_prepare",
+            status: "inProgress",
+            pinned: false,
+            files: archived,
+            recoveryPaths: [],
+            updatedAt: 1,
+            finishedAt: null,
+          }],
+        };
+      }
+      if (name === "wpf_archive_file") {
+        const item = { ...args, path: `${args.archiveRoot}/9/${args.runId}/${args.role}/${args.fileName}`, sha256: `hash-${args.fileName}`, size: 12 };
+        archived.push(item);
+        return { code: 0, msg: "", data: item };
+      }
+      if (name === "wpf_prune_archive") return { code: 0, msg: "", data: { removedRuns: [], warnings: [] } };
+      return { code: 0, msg: "", data: [] };
+    });
+
+    const runInfo = await prepareActual(ctx, 9, "D:/out/WpfClient/tempPublish", "/srv/wpf", ["Plugins.zip", "Lib.zip"]);
+
+    expect(archived.map((file) => [file.role, file.fileName, file.remotePath])).toEqual([
+      ["previous", "Manifest.xml", "/srv/wpf/Manifest.xml"],
+      ["previous", "Plugins.zip", "/srv/wpf/Plugins.zip"],
+      ["previous", "Lib.zip", "/srv/wpf/Lib.zip"],
+    ]);
+    expect(runInfo.remotePath).toBe("/srv/wpf");
+    expect(runInfo.files).toHaveLength(3);
+  });
+
+  it("提交时只上传归档候选到 uploading 路径，并用旧包哈希调用验证切换", async () => {
+    const { commitWpfRelease: commitActual } = await vi.importActual<typeof import("@/utils/wpfReleaseArtifacts")>("@/utils/wpfReleaseArtifacts");
+    const ctx = makeContext();
+    const file = (role: "previous" | "candidate", fileName: string, sha256: string) => ({
+      path: `D:/out/release-archive/WpfClient/9/run_commit/${role}/${fileName}`,
+      fileName,
+      role,
+      remotePath: `/srv/wpf/${fileName}`,
+      sha256,
+      size: 12,
+    });
+    const runInfo = {
+      runId: "run_commit",
+      projectName: ctx.projectName,
+      environment: ctx.environment,
+      serverId: 9,
+      remotePath: "/srv/wpf",
+      archiveDir: "D:/out/release-archive/WpfClient/9/run_commit",
+      status: "inProgress",
+      pinned: false,
+      files: [
+        file("previous", "Plugins.zip", "previous-zip"),
+        file("previous", "Manifest.xml", "previous-manifest"),
+        file("candidate", "Plugins.zip", "candidate-zip"),
+        file("candidate", "Manifest.xml", "candidate-manifest"),
+      ],
+      recoveryPaths: [],
+      updatedAt: 1,
+      finishedAt: null,
+    };
+    mocks.uploadServerFilesWithRetry.mockResolvedValue({ code: 0, msg: "", data: true });
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      if (name === "wpf_list_archive_runs") return { code: 0, msg: "", data: [runInfo] };
+      if (name === "wpf_verify_promote") return {
+        code: 0,
+        msg: "",
+        data: { status: "success", message: "ok", lockPath: "/srv/wpf/.wpf-release.lock", livePaths: [], stagedPaths: [], rollbackPaths: [], failedPaths: [], recoveryPaths: [], warnings: [] },
+      };
+      if (name === "wpf_finish_archive_run") return { code: 0, msg: "", data: { ...runInfo, status: "success" } };
+      if (name === "wpf_prune_archive") return { code: 0, msg: "", data: { removedRuns: [], warnings: [] } };
+      return { code: 0, msg: "", data: [] };
+    });
+
+    const result = await commitActual(ctx, runInfo as any, { server: "srv:22", username: "user", password: "secret" });
+
+    expect(result.status).toBe("success");
+    expect(mocks.uploadServerFilesWithRetry).toHaveBeenCalledTimes(2);
+    expect(mocks.uploadServerFilesWithRetry.mock.calls.map(([args]) => args.remotePaths[0])).toEqual([
+      "/srv/wpf/Plugins.zip.uploading.run_commit",
+      "/srv/wpf/Manifest.xml.uploading.run_commit",
+    ]);
+    const promoteCall = mocks.cmdInvoke.mock.calls.find(([name]) => name === "wpf_verify_promote")!;
+    expect(promoteCall[1].files).toEqual([
+      { stagedPath: "/srv/wpf/Plugins.zip.uploading.run_commit", remotePath: "/srv/wpf/Plugins.zip", sha256: "candidate-zip", previousSha256: "previous-zip", isManifest: false },
+      { stagedPath: "/srv/wpf/Manifest.xml.uploading.run_commit", remotePath: "/srv/wpf/Manifest.xml", sha256: "candidate-manifest", previousSha256: "previous-manifest", isManifest: true },
+    ]);
+    expect(mocks.cmdInvoke).toHaveBeenCalledWith("wpf_finish_archive_run", expect.objectContaining({ status: "success" }));
   });
 });

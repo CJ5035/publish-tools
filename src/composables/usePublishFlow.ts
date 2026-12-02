@@ -14,9 +14,17 @@ import { classifyWpfDlls } from "@/utils/wpfDllClassify";
 import { sendNotification } from "@tauri-apps/plugin-notification";
 import { getRetryArgs } from "@/utils/publishSettings";
 import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
+import {
+  commitWpfRelease,
+  notifyWpfArchiveReady,
+  prepareWpfReleaseArchive,
+  wpfArchiveFile,
+  wpfFinishArchiveRun,
+} from "@/utils/wpfReleaseArtifacts";
+import type { RunInfo } from "@/types/wpfRelease";
 import { loadBackupItems, backupRemoteServer } from "@/utils/backupAppconfig";
 import { safeJsonParse } from "@/utils/safeJsonParse";
-import { collectActivePublishTargets, isTypeActive, APP_TYPE_ORDER } from "@/views/home/publishSections";
+import { collectActivePublishTargets, isTypeActive, APP_TYPE_ORDER, type PublishServerTarget } from "@/views/home/publishSections";
 import { type PublishContext, type PublishFileSummary, type PublishFileItem } from "./publishFlowSupport";
 import { useProjectDb } from "@/database/project/index";
 import { useServerDb } from "@/database/servers/index";
@@ -173,9 +181,40 @@ export const projectPublish = async (ctx: PublishContext) => {
     const getAppAssemblysResult = await getApplicationAssemblys(ctx);
     if (!getAppAssemblysResult) return false;
 
+    const wpfOutputDir = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}`;
+    const wpfIsActive = isTypeActive(configItems.wpfClient.clientPath, ctx.status.map.wpfClient);
+    if (wpfIsActive) {
+      const summary = ctx.fileSummary;
+      if (!summary) {
+        ctx.logger.print(`无法读取 WpfClient 输出目录 ${wpfOutputDir} 的文件清单，已阻止发布。`, "log-error");
+        return false;
+      }
+      if (summary.scanFailed.includes(wpfClientName)) {
+        ctx.logger.print(`扫描 WpfClient 输出目录失败：${wpfOutputDir}，已阻止发布。`, "log-error");
+        return false;
+      }
+      const wpfSummary = summary.items.find((item) => item.service === wpfClientName);
+      if (!wpfSummary) {
+        ctx.logger.print(`WpfClient 输出目录 ${wpfOutputDir} 未生成文件清单，已阻止发布。`, "log-error");
+        return false;
+      }
+      if (wpfSummary.count === 0 && ctx.isScheduled) {
+        ctx.logger.print(`定时发布停止：WpfClient 输出目录 ${wpfOutputDir} 没有可发布文件。`, "log-error");
+        return false;
+      }
+      if (wpfSummary.count === 0 && !ctx.confirmBeforeUpload) {
+        ctx.logger.print(`WpfClient 输出目录 ${wpfOutputDir} 没有可发布文件，当前流程无法进行人工确认。`, "log-error");
+        return false;
+      }
+    }
+
     // 发布前确认（手动/一键链路；定时 ctx 无钩子不弹，无人值守行为不变）
     if (ctx.confirmBeforeUpload) {
-      const summary = await collectServiceFileSummary(ctx);
+      const summary = ctx.fileSummary;
+      if (!summary) {
+        ctx.logger.print("未生成发布文件清单，已阻止发布。", "log-error");
+        return false;
+      }
       const confirmed = await ctx.confirmBeforeUpload(summary);
       if (!confirmed) {
         ctx.logger.print("已取消发布：已获取的程序集保留，可打开输出目录核对后重试。", "log-warning");
@@ -185,7 +224,7 @@ export const projectPublish = async (ctx: PublishContext) => {
 
     // 发布前备份
     if (ctx.appconfig.configItems.isBackup == 1) {
-      const backupResult = await publishBeforeBackup(ctx);
+      const backupResult = await publishBeforeBackup(ctx, targetCheck.targets);
       if (!backupResult) return false;
     }
 
@@ -273,10 +312,29 @@ export const projectPublish = async (ctx: PublishContext) => {
 };
 
 // 发布前备份
-export const publishBeforeBackup = async (ctx: PublishContext) => {
-  var backupItem = await loadBackupItems(ctx.appconfig.id!, "发布前备份", false);
+export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishServerTarget[]) => {
+  var backupItem = await loadBackupItems(ctx.appconfig.id!, "发布前备份", false, {
+    snapshot: ctx.appconfig,
+    targets,
+  });
   if (!backupItem) return false;
   var backupData = backupItem as RowBackupType;
+  const missingTargetPaths = targets.flatMap((target) => {
+    const server = (backupData.backupItems[target.key] ?? []).find((item) => item.serverId === target.id);
+    const availablePaths = new Set((server?.backupPaths ?? []).map((item) => item.publishPath.replace(/\\/g, "/").replace(/\/+$/, "")));
+    const missingPaths = target.paths.filter((path) => !availablePaths.has(path.replace(/\\/g, "/").replace(/\/+$/, "")));
+    return target.paths.length === 0 || missingPaths.length > 0
+      ? [{ target, paths: target.paths.length === 0 ? ["(未配置发布路径)"] : missingPaths }]
+      : [];
+  });
+  if (missingTargetPaths.length > 0) {
+    const details = missingTargetPaths.map(({ target, paths }) => {
+      const appName = APP_TYPE_ORDER.find((item) => item.key === target.key)?.pascal ?? target.key;
+      return `${appName}/${target.name || "未命名服务器"}（ID: ${target.id}，路径：${paths.join("、")}）`;
+    });
+    ctx.logger.print(`发布前备份目标缺少匹配路径：${details.join("；")}。已停止发布。`, "log-error");
+    return false;
+  }
   ctx.logger.print("");
 
   // 备份[WebApiHost]
@@ -742,7 +800,6 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
   // 获取[远程服务器]信息
   const serverId = wpfClientItem.serverId;
   const serverPath = wpfClientItem.serverPath;
-  const serverName = wpfClientItem.serverName;
   if (!serverId) {
     ctx.logger.print(
       ` ${wpfClientName} 未选择服务或该服务器不存在，请检查.`,
@@ -798,6 +855,25 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
   }
   ctx.logger.print(`获取远程服务文件成功.`, "log-success");
 
+  const zipNames = remoteFileNames.filter((fileName) => fileName.toLowerCase().endsWith(".zip"));
+  const archiveRoot = `${removeSlash(ctx.assemblyOutPath)}/release-archive/WpfClient`;
+  let runInfo: RunInfo;
+  try {
+    runInfo = await prepareWpfReleaseArchive(ctx, serverId, tempPublishDir, removeSlash(serverPath), zipNames);
+  } catch (error) {
+    if (ctx.isScheduled) {
+      ctx.logger.print(
+        `WpfClient 发布批次：归档目录=${archiveRoot}/${serverId}；远程目标=${removeSlash(serverPath)}；状态=failed；原因=${String(error)}`,
+        "log-error"
+      );
+    }
+    ctx.logger.print(`归档 WpfClient 旧包失败：${String(error)}`, "log-error");
+    return false;
+  }
+  let archiveFinalized = false;
+  let promotionStarted = false;
+
+  try {
   // 处理下载文件
   for (let i = 0; i < localFiles.length; i++) {
     const localFile = localFiles[i];
@@ -805,14 +881,15 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     // 判断是否为zip文件
     const fileName = `${localFile.substring(lastIndex + 1)}`;
     if (!fileName.endsWith(".zip")) continue;
+    const dirName = fileName.replace(".zip", "");
 
     // 进行解压
-    let unzipPath = removeSlash(`${localFile.substring(0, lastIndex + 1)}`);
-    ctx.logger.print(`正在解压 ${fileName}.`);
-    const dirName = fileName.replace(".zip", "");
-    if (fileName == "Plugins.zip" || fileName == "Lib.zip") {
-      unzipPath = `${unzipPath}/${dirName}`;
+    const unzipPath = `${removeSlash(tempPublishDir)}/previous/${dirName}`;
+    if (!(await createDir(unzipPath))) {
+      ctx.logger.print(`创建旧包解压目录失败：${unzipPath}`, "log-error");
+      return false;
     }
+    ctx.logger.print(`正在解压 ${fileName}.`);
 
     const unzipResult = await cmdInvoke("un_zip", {
       filePaths: [localFile],
@@ -829,28 +906,48 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
       paths: [localFile],
     });
 
-    // 将生成的文件复制到[临时发布目录]
-    let sourcePath = `${removeSlash(wpfClientItem.clientPath)}/${dirName}`;
-    let destinationPath = `${removeSlash(tempPublishDir)}/${dirName}`;
+    const mergeDir = `${removeSlash(tempPublishDir)}/merged/${dirName}`;
+    if (!(await createDir(mergeDir))) {
+      ctx.logger.print(`创建候选包目录失败：${mergeDir}`, "log-error");
+      return false;
+    }
+    const copyOldResult = await cmdInvoke("copy_path", {
+      source: unzipPath,
+      destination: mergeDir,
+      ...getRetryArgs("copy"),
+    });
+    if (copyOldResult.code !== 0) {
+      ctx.logger.print(`合并 ${fileName} 旧包内容失败：${copyOldResult.data}`, "log-error");
+      return false;
+    }
+
+    const sourcePath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/${dirName}`;
+    const sourceExists = await cmdInvoke("exists", { path: sourcePath });
+    if (sourceExists.code !== 0 || sourceExists.data !== true) {
+      ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${sourcePath}`, "log-error");
+      return false;
+    }
+
+    let destinationPath = mergeDir;
+    if (dirName !== "Plugins" && dirName !== "Lib") {
+      destinationPath = `${mergeDir}/${dirName}`;
+    }
     const copyResult = await cmdInvoke("copy_path", {
       source: sourcePath,
       destination: destinationPath,
       ...getRetryArgs("copy"),
     });
     if (copyResult.code !== 0) {
-      ctx.logger.print(`复制文件目录 ${sourcePath} 失败.`, "log-error");
+      ctx.logger.print(`复制筛选后的文件目录 ${sourcePath} 失败：${copyResult.data}`, "log-error");
       return false;
     }
 
-    // 重新打包压缩
-    ctx.logger.print(
-      `正在将 ${dirName}.zip 文件上传到 ${serverName?.replace("服务器", "")}服务器.`
-    );
-
+    // 重新打包压缩，保留旧包中未选择覆盖的文件
+    ctx.logger.print(`正在构造 ${dirName}.zip 候选包.`);
     let compresseResult;
     if (dirName == "Plugins" || dirName == "Lib") {
       compresseResult = await cmdInvoke("zip_dir", {
-        srcDir: destinationPath,
+        srcDir: mergeDir,
         dstFile: `${removeSlash(tempPublishDir)}/${dirName}.zip`,
       });
     } else {
@@ -865,27 +962,9 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
       return false;
     }
 
-    // 压缩成功后重新上传到服务器
-    const uploadFileResult = await uploadServerFilesWithRetry({
-      localPaths: [`${removeSlash(tempPublishDir)}/${dirName}.zip`],
-      remotePaths: [`${removeSlash(serverPath)}/${dirName}.zip`],
-      username: uName,
-      password: uPwd,
-      server: serverAddress,
-    });
-    if (uploadFileResult.code !== 0) {
-      ctx.logger.print(`文件 ${dirName}.zip 上传失败.`, "log-error");
-      return false;
-    }
-    ctx.logger.print(
-      `已将 ${dirName}.zip 文件上传到 ${serverName?.replace("服务器", "")} 服务器.`,
-      "log-success"
-    );
-
     // 升级版本号
     ctx.logger.print(`正在更新 ${dirName}.zip 版本号.`);
-    const localManifestFile =
-      removeSlash(localFile.substring(0, lastIndex + 1)) + "/Manifest.xml";
+    const localManifestFile = `${removeSlash(tempPublishDir)}/Manifest.xml`;
     const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
       filePath: localManifestFile,
       moduleName: dirName,
@@ -901,31 +980,81 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
       `已将 ${dirName}.zip 版本号更新为 ${upgradePluginsVersionResult.data}.`,
       "log-success"
     );
-
-    // 将本地 Manifest.xml 上传到服务器
-    const remoteManifestPath = `${removeSlash(serverPath)}/Manifest.xml`;
-    const uploadManifestFileResult = await uploadServerFilesWithRetry({
-      localPaths: [localManifestFile],
-      remotePaths: [remoteManifestPath],
-      username: uName,
-      password: uPwd,
-      server: serverAddress,
-    });
-    if (uploadManifestFileResult.code !== 0) {
-      ctx.logger.print(
-        `文件 ${dirName}.zip 上传失败：${uploadManifestFileResult.data}.`,
-        "log-error"
-      );
-      return false;
-    }
-    ctx.logger.print(`已成功更新 ${dirName}.zip 版本号.`, "log-success");
   }
 
-  // 发布成功，删除临时文件
+  if (zipNames.length === 0) {
+    const finish = await wpfFinishArchiveRun({ archiveRoot, serverId, runId: runInfo.runId, status: "success" });
+    if (finish.code !== 0) {
+      ctx.logger.print(`保存 WpfClient 批次状态失败：${finish.data}`, "log-error");
+      return false;
+    }
+    if (finish.data) Object.assign(runInfo, finish.data);
+    notifyWpfArchiveReady(ctx, runInfo);
+    if (ctx.isScheduled) {
+      ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=success；原因=没有需要发布的 ZIP 文件。`, "log-success");
+    }
+    archiveFinalized = true;
+    await cmdInvoke("delete_paths", { paths: [tempPublishDir] });
+    return true;
+  }
+
+  for (const fileName of [...zipNames, "Manifest.xml"]) {
+    const archive = await wpfArchiveFile({
+      archiveRoot,
+      projectName: ctx.projectName,
+      environment: ctx.environment,
+      serverId,
+      remotePath: `${removeSlash(serverPath)}/${fileName}`,
+      runId: runInfo.runId,
+      role: "candidate",
+      sourcePath: `${removeSlash(tempPublishDir)}/${fileName}`,
+      fileName,
+    });
+    if (archive.code !== 0 || !archive.data) {
+      ctx.logger.print(`归档候选文件 ${fileName} 失败：${String(archive.data)}`, "log-error");
+      return false;
+    }
+    runInfo.files.push(archive.data);
+    notifyWpfArchiveReady(ctx, runInfo);
+  }
+
+  promotionStarted = true;
+  const promotion = await commitWpfRelease(ctx, runInfo, { server: serverAddress, username: uName, password: uPwd });
+  archiveFinalized = true;
+  if (promotion.status !== "success") {
+    const stateText = promotion.status === "rolledBack"
+      ? "已自动回退"
+      : promotion.status === "needsAttention"
+        ? `需人工处理，恢复路径：${promotion.recoveryPaths.join("、") || promotion.lockPath}`
+        : "正式文件未动";
+    ctx.logger.print(`WpfClient 发布失败（${stateText}）：${promotion.message}`, "log-error");
+    return false;
+  }
+  ctx.logger.print(`WpfClient 发布成功，归档目录：${runInfo.archiveDir}`, "log-success");
+  for (const warning of promotion.warnings) ctx.logger.print(`WpfClient 归档警告：${warning}`, "log-warning");
   await cmdInvoke("delete_paths", {
     paths: [tempPublishDir],
   });
   return true;
+  } finally {
+    if (!archiveFinalized) {
+      const finish = await wpfFinishArchiveRun({
+        archiveRoot,
+        serverId,
+        runId: runInfo.runId,
+        status: promotionStarted ? "needsAttention" : "failed",
+      });
+      if (finish.code !== 0) {
+        ctx.logger.print(`保存 WpfClient 批次失败状态失败：${finish.data}`, "log-error");
+      } else if (finish.data) {
+        Object.assign(runInfo, finish.data);
+        notifyWpfArchiveReady(ctx, runInfo);
+        if (ctx.isScheduled) {
+          ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=${runInfo.status}；原因=发布流程在远程切换前中断。`, "log-error");
+        }
+      }
+    }
+  }
 };
 
 // 发布[WpfClient]服务
@@ -969,7 +1098,6 @@ export const publishWpfClient = async (ctx: PublishContext) => {
   // 获取[远程服务器]信息
   const serverId = wpfClientItem.serverId;
   const serverPath = wpfClientItem.serverPath;
-  const serverName = wpfClientItem.serverName;
   if (!serverId) {
     ctx.logger.print(
       ` ${wpfClientName} 未选择服务或该服务器不存在，请检查.`,
@@ -1029,6 +1157,25 @@ export const publishWpfClient = async (ctx: PublishContext) => {
   }
   ctx.logger.print(`获取远程服务文件成功.`, "log-success");
 
+  const zipNames = remoteFileNames.filter((fileName) => fileName.toLowerCase().endsWith(".zip"));
+  const archiveRoot = `${removeSlash(ctx.assemblyOutPath)}/release-archive/WpfClient`;
+  let runInfo: RunInfo;
+  try {
+    runInfo = await prepareWpfReleaseArchive(ctx, serverId, tempPublishDir, removeSlash(serverPath), zipNames);
+  } catch (error) {
+    if (ctx.isScheduled) {
+      ctx.logger.print(
+        `WpfClient 发布批次：归档目录=${archiveRoot}/${serverId}；远程目标=${removeSlash(serverPath)}；状态=failed；原因=${String(error)}`,
+        "log-error"
+      );
+    }
+    ctx.logger.print(`归档 WpfClient 旧包失败：${String(error)}`, "log-error");
+    return false;
+  }
+  let archiveFinalized = false;
+  let promotionStarted = false;
+
+  try {
   // 处理下载文件
   for (let i = 0; i < localFiles.length; i++) {
     const localFile = localFiles[i];
@@ -1038,7 +1185,12 @@ export const publishWpfClient = async (ctx: PublishContext) => {
     if (!fileName.endsWith(".zip")) continue;
 
     // 进行解压
-    const unzipPath = removeSlash(`${localFile.substring(0, lastIndex + 1)}`);
+    const dirName = fileName.replace(".zip", "");
+    const unzipPath = `${removeSlash(tempPublishDir)}/previous/${dirName}`;
+    if (!(await createDir(unzipPath))) {
+      ctx.logger.print(`创建旧包解压目录失败：${unzipPath}`, "log-error");
+      return false;
+    }
     ctx.logger.print(`正在解压 ${fileName}.`);
     const unzipResult = await cmdInvoke("un_zip", {
       filePaths: [localFile],
@@ -1051,104 +1203,83 @@ export const publishWpfClient = async (ctx: PublishContext) => {
     ctx.logger.print(`解压 ${fileName} 成功.`, "log-success");
 
     // 将压缩文件删除
-    await cmdInvoke("delete_paths", {
+    const deleteOldZip = await cmdInvoke("delete_paths", {
       paths: [localFile],
     });
+    if (deleteOldZip.code !== 0) {
+      ctx.logger.print(`删除临时旧包 ${fileName} 失败：${deleteOldZip.data}`, "log-error");
+      return false;
+    }
 
     // 将生成的文件复制到[临时发布目录]
-    const dirName = fileName.replace(".zip", "");
     if (dirName == "Plugins") {
       // --- 扁平兜底：按文件夹独立兜底（Domain/UI 各自检查），10.2+ 新版本不兜底 ---
-      const isNewVersion = Boolean(ctx.appconfig.configItems.isNewVersion);
-      const domainPath = `${removeSlash(wpfClientItem.clientPath)}/Domain`;
-      const uiPath = `${removeSlash(wpfClientItem.clientPath)}/UI`;
-      const domainExistsRes = await cmdInvoke("exists", { path: domainPath });
-      const uiExistsRes = await cmdInvoke("exists", { path: uiPath });
-      const domainExists = domainExistsRes.code === 0 && domainExistsRes.data === true;
-      const uiExists = uiExistsRes.code === 0 && uiExistsRes.data === true;
-      let flatGroups: { Domain: string[]; UI: string[]; skipped: string[] } | null = null;
-      const ensureFlatGroups = async () => {
-        if (flatGroups) return flatGroups;
-        const readRes = await cmdInvoke("read_all_dlls", { dir: removeSlash(wpfClientItem.clientPath as string) });
-        if (readRes.code !== 0 || !Array.isArray(readRes.data)) {
-          ctx.logger.print(`读取目录顶层DLL失败：${readRes.data}，无法执行扁平分选兜底.`, "log-error");
-          return null;
-        }
-        flatGroups = classifyWpfDlls(readRes.data as string[]);
-        return flatGroups;
-      };
+      const domainPath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/Domain`;
+      const uiPath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/UI`;
+      const mergeDir = `${removeSlash(tempPublishDir)}/merged/Plugins`;
+      if (!(await createDir(mergeDir))) {
+        ctx.logger.print(`创建候选 Plugins 目录失败：${mergeDir}`, "log-error");
+        return false;
+      }
+      const copyOld = await cmdInvoke("copy_path", {
+        source: unzipPath,
+        destination: mergeDir,
+        ...getRetryArgs("copy"),
+      });
+      if (copyOld.code !== 0) {
+        ctx.logger.print(`复制 Plugins.zip 旧包内容失败：${copyOld.data}`, "log-error");
+        return false;
+      }
       // Domain
-      const destinationDomainPath = `${removeSlash(tempPublishDir)}/Domain`;
-      if (domainExists) {
+      const destinationDomainPath = `${mergeDir}/Domain`;
+      if (generateDirs.includes("Domain")) {
+        const sourceExists = await cmdInvoke("exists", { path: domainPath });
+        if (sourceExists.code !== 0 || sourceExists.data !== true) {
+          ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${domainPath}`, "log-error");
+          return false;
+        }
         const copyDomainResult = await cmdInvoke("copy_path", {
           source: domainPath,
           destination: destinationDomainPath,
           ...getRetryArgs("copy"),
         });
         if (copyDomainResult.code !== 0) {
-          ctx.logger.print(`复制文件目录 ${domainPath} 失败.`, "log-error");
+          ctx.logger.print(`复制筛选后的 Domain 文件失败：${copyDomainResult.data}`, "log-error");
           return false;
         }
-      } else if (!isNewVersion) {
-        const groups = await ensureFlatGroups();
-        if (!groups) return false;
-        ctx.logger.print(
-          `未检测到 Domain 文件夹，已按生成后事件规则从目录顶层分选 ${groups.Domain.length} 个DLL（跳过 ${groups.skipped.length} 个：第三方/WEB/壳程序集）`,
-          "log-warning"
-        );
-        // 确保目标目录存在（copy_dll_files_by_names 会创建，但提前创建以保证后续 compress_zip 有目录）
-        await cmdInvoke("create_dir", { path: destinationDomainPath });
-        const copyDomainResult = await cmdInvoke("copy_dll_files_by_names", {
-          source: removeSlash(wpfClientItem.clientPath as string),
-          fileNames: groups.Domain,
-          destination: destinationDomainPath,
-        });
-        if (copyDomainResult.code !== 0) {
-          ctx.logger.print(`复制文件目录 ${domainPath} 失败.`, "log-error");
-          return false;
-        }
-      } else {
-        ctx.logger.print(`未检测到 Domain 文件夹，且当前为新版本模式，不执行扁平兜底.`, "log-error");
-        return false;
       }
 
       // UI
-      const destinationUiPath = `${removeSlash(tempPublishDir)}/UI`;
-      if (uiExists) {
+      const destinationUiPath = `${mergeDir}/UI`;
+      if (generateDirs.includes("UI")) {
+        const sourceExists = await cmdInvoke("exists", { path: uiPath });
+        if (sourceExists.code !== 0 || sourceExists.data !== true) {
+          ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${uiPath}`, "log-error");
+          return false;
+        }
         const copyUiResult = await cmdInvoke("copy_path", {
           source: uiPath,
           destination: destinationUiPath,
           ...getRetryArgs("copy"),
         });
         if (copyUiResult.code !== 0) {
-          ctx.logger.print(`复制文件目录 ${uiPath} 失败.`, "log-error");
+          ctx.logger.print(`复制筛选后的 UI 文件失败：${copyUiResult.data}`, "log-error");
           return false;
         }
-      } else if (!isNewVersion) {
-        const groups = await ensureFlatGroups();
-        if (!groups) return false;
-        ctx.logger.print(
-          `未检测到 UI 文件夹，已按生成后事件规则从目录顶层分选 ${groups.UI.length} 个DLL（跳过 ${groups.skipped.length} 个：第三方/WEB/壳程序集）`,
-          "log-warning"
-        );
-        await cmdInvoke("create_dir", { path: destinationUiPath });
-        const copyUiResult = await cmdInvoke("copy_dll_files_by_names", {
-          source: removeSlash(wpfClientItem.clientPath as string),
-          fileNames: groups.UI,
-          destination: destinationUiPath,
-        });
-        if (copyUiResult.code !== 0) {
-          ctx.logger.print(`复制文件目录 ${uiPath} 失败.`, "log-error");
-          return false;
-        }
-      } else {
-        ctx.logger.print(`未检测到 UI 文件夹，且当前为新版本模式，不执行扁平兜底.`, "log-error");
-        return false;
       }
 
       // 重新打包压缩
+      const pluginDirectories: string[] = [];
+      for (const path of [destinationDomainPath, destinationUiPath]) {
+        const exists = await cmdInvoke("exists", { path });
+        if (exists.code === 0 && exists.data === true) pluginDirectories.push(path);
+      }
+      if (pluginDirectories.length === 0) {
+        ctx.logger.print("Plugins.zip 没有可打包的 Domain/UI 目录。", "log-error");
+        return false;
+      }
       const compressePluginsResult = await cmdInvoke("compress_zip", {
-        filePaths: [destinationDomainPath, destinationUiPath],
+        filePaths: pluginDirectories,
         dstFile: `${removeSlash(tempPublishDir)}/Plugins.zip`,
       });
       if (compressePluginsResult.code !== 0) {
@@ -1159,41 +1290,41 @@ export const publishWpfClient = async (ctx: PublishContext) => {
         return false;
       }
 
-      // 压缩成功后重新上传到服务器
-      ctx.logger.print(
-        `正在将 Plugins.zip 文件上传到 ${serverName?.replace("服务器", "")}服务器.`
-      );
-      const uploadPluginsFileResult = await uploadServerFilesWithRetry({
-        localPaths: [`${removeSlash(tempPublishDir)}/Plugins.zip`],
-        remotePaths: [`${removeSlash(serverPath)}/Plugins.zip`],
-        username: uName,
-        password: uPwd,
-        server: serverAddress,
-      });
-      if (uploadPluginsFileResult.code !== 0) {
-        ctx.logger.print(`文件 Plugins.zip 上传失败.`, "log-error");
+    } else {
+      const mergeDir = `${removeSlash(tempPublishDir)}/merged/${dirName}`;
+      if (!(await createDir(mergeDir))) {
+        ctx.logger.print(`创建候选 ${dirName} 目录失败：${mergeDir}`, "log-error");
         return false;
       }
-      ctx.logger.print(
-        `已将 Plugins.zip 文件上传到 ${serverName?.replace("服务器", "")}服务器.`,
-        "log-success"
-      );
-    } else {
-      let sourcePath = `${removeSlash(wpfClientItem.clientPath)}/${dirName}`;
-      let destinationPath = `${removeSlash(tempPublishDir)}/${dirName}`;
+      const copyOld = await cmdInvoke("copy_path", {
+        source: unzipPath,
+        destination: mergeDir,
+        ...getRetryArgs("copy"),
+      });
+      if (copyOld.code !== 0) {
+        ctx.logger.print(`复制 ${fileName} 旧包内容失败：${copyOld.data}`, "log-error");
+        return false;
+      }
+      const sourcePath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/${dirName}`;
+      const sourceExists = await cmdInvoke("exists", { path: sourcePath });
+      if (sourceExists.code !== 0 || sourceExists.data !== true) {
+        ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${sourcePath}`, "log-error");
+        return false;
+      }
+      const destinationPath = `${mergeDir}/${dirName}`;
       const copyResult = await cmdInvoke("copy_path", {
         source: sourcePath,
         destination: destinationPath,
         ...getRetryArgs("copy"),
       });
       if (copyResult.code !== 0) {
-        ctx.logger.print(`复制文件目录 ${sourcePath} 失败.`, "log-error");
+        ctx.logger.print(`复制筛选后的文件目录 ${sourcePath} 失败：${copyResult.data}`, "log-error");
         return false;
       }
 
       // 重新打包压缩
       ctx.logger.print(
-        `正在将 ${dirName}.zip 文件上传到 ${serverName?.replace("服务器", "")}服务器.`
+        `正在构造 ${dirName}.zip 候选包.`
       );
       const compresseResult = await cmdInvoke("compress_zip", {
         filePaths: [destinationPath],
@@ -1203,23 +1334,6 @@ export const publishWpfClient = async (ctx: PublishContext) => {
         ctx.logger.print(`压缩[${dirName}.zip]失败：${compresseResult.data}.`, "log-error");
         return false;
       }
-
-      // 压缩成功后重新上传到服务器
-      const uploadFileResult = await uploadServerFilesWithRetry({
-        localPaths: [`${removeSlash(tempPublishDir)}/${dirName}.zip`],
-        remotePaths: [`${removeSlash(serverPath)}/${dirName}.zip`],
-        username: uName,
-        password: uPwd,
-        server: serverAddress,
-      });
-      if (uploadFileResult.code !== 0) {
-        ctx.logger.print(`文件 ${dirName}.zip 上传失败.`, "log-error");
-        return false;
-      }
-      ctx.logger.print(
-        `已将 ${dirName}.zip 文件上传到 ${serverName?.replace("服务器", "")} 服务器.`,
-        "log-success"
-      );
     }
 
     // 升级版本号
@@ -1241,31 +1355,79 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       `已将 ${dirName}.zip 版本号更新为 ${upgradePluginsVersionResult.data}.`,
       "log-success"
     );
-
-    // 将本地 Manifest.xml 上传到服务器
-    const remoteManifestPath = `${removeSlash(serverPath)}/Manifest.xml`;
-    const uploadManifestFileResult = await uploadServerFilesWithRetry({
-      localPaths: [localManifestFile],
-      remotePaths: [remoteManifestPath],
-      username: uName,
-      password: uPwd,
-      server: serverAddress,
-    });
-    if (uploadManifestFileResult.code !== 0) {
-      ctx.logger.print(
-        `文件 ${dirName}.zip 上传失败：${uploadManifestFileResult.data}.`,
-        "log-error"
-      );
-      return false;
-    }
-    ctx.logger.print(`已成功更新 ${dirName}.zip 版本号.`, "log-success");
   }
 
-  // 发布成功，删除临时文件
-  await cmdInvoke("delete_paths", {
-    paths: [tempPublishDir],
-  });
+  if (zipNames.length === 0) {
+    const finish = await wpfFinishArchiveRun({ archiveRoot, serverId, runId: runInfo.runId, status: "success" });
+    if (finish.code !== 0) {
+      ctx.logger.print(`保存 WpfClient 批次状态失败：${finish.data}`, "log-error");
+      return false;
+    }
+    if (finish.data) Object.assign(runInfo, finish.data);
+    notifyWpfArchiveReady(ctx, runInfo);
+    if (ctx.isScheduled) {
+      ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=success；原因=没有需要发布的 ZIP 文件。`, "log-success");
+    }
+    archiveFinalized = true;
+    await cmdInvoke("delete_paths", { paths: [tempPublishDir] });
+    return true;
+  }
+
+  for (const fileName of [...zipNames, "Manifest.xml"]) {
+    const archive = await wpfArchiveFile({
+      archiveRoot,
+      projectName: ctx.projectName,
+      environment: ctx.environment,
+      serverId,
+      remotePath: `${removeSlash(serverPath)}/${fileName}`,
+      runId: runInfo.runId,
+      role: "candidate",
+      sourcePath: `${removeSlash(tempPublishDir)}/${fileName}`,
+      fileName,
+    });
+    if (archive.code !== 0 || !archive.data) {
+      ctx.logger.print(`归档候选文件 ${fileName} 失败：${String(archive.data)}`, "log-error");
+      return false;
+    }
+    runInfo.files.push(archive.data);
+    notifyWpfArchiveReady(ctx, runInfo);
+  }
+
+  promotionStarted = true;
+  const promotion = await commitWpfRelease(ctx, runInfo, { server: serverAddress, username: uName, password: uPwd });
+  archiveFinalized = true;
+  if (promotion.status !== "success") {
+    const stateText = promotion.status === "rolledBack"
+      ? "已自动回退"
+      : promotion.status === "needsAttention"
+        ? `需人工处理，恢复路径：${promotion.recoveryPaths.join("、") || promotion.lockPath}`
+        : "正式文件未动";
+    ctx.logger.print(`WpfClient 发布失败（${stateText}）：${promotion.message}`, "log-error");
+    return false;
+  }
+  ctx.logger.print(`WpfClient 发布成功，归档目录：${runInfo.archiveDir}`, "log-success");
+  for (const warning of promotion.warnings) ctx.logger.print(`WpfClient 归档警告：${warning}`, "log-warning");
+  await cmdInvoke("delete_paths", { paths: [tempPublishDir] });
   return true;
+  } finally {
+    if (!archiveFinalized) {
+      const finish = await wpfFinishArchiveRun({
+        archiveRoot,
+        serverId,
+        runId: runInfo.runId,
+        status: promotionStarted ? "needsAttention" : "failed",
+      });
+      if (finish.code !== 0) {
+        ctx.logger.print(`保存 WpfClient 批次失败状态失败：${finish.data}`, "log-error");
+      } else if (finish.data) {
+        Object.assign(runInfo, finish.data);
+        notifyWpfArchiveReady(ctx, runInfo);
+        if (ctx.isScheduled) {
+          ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=${runInfo.status}；原因=发布流程在远程切换前中断。`, "log-error");
+        }
+      }
+    }
+  }
 };
 
 // 发布服务
@@ -1693,6 +1855,7 @@ export const getApplicationAssemblys = async (ctx: PublishContext, isOpenDir: bo
 
   // 获取结果汇总：各参与服务文件数与修改时间范围（防日期选错）
   const summary = await collectServiceFileSummary(ctx);
+  ctx.fileSummary = summary;
   if (summary.items.length > 0) {
     const parts = summary.items.map((i) => `${i.service} ${i.count} 个文件（修改时间 ${i.timeRange}）`);
     ctx.logger.print(`获取程序集完成：${parts.join("、")}。`, "log-success");
@@ -1735,16 +1898,28 @@ export const collectServiceFileSummary = async (ctx: PublishContext): Promise<Pu
   for (const { key, pascal } of APP_TYPE_ORDER) {
     if (!isTypeActive((ctx.appconfig.configItems as any)[key]?.clientPath, ctx.status.map[key])) continue;
     const dirPath = `${removeSlash(ctx.assemblyOutPath)}/${pascal}`;
-    const result = await cmdInvoke("list_files_with_meta", { path: dirPath });
+    const result = await cmdInvoke("list_files_with_meta", { path: dirPath, recursive: key === "wpfClient" });
     if (result.code !== 0 || !Array.isArray(result.data)) {
       scanFailed.push(pascal);
       continue;
     }
-    const files = (result.data as any[]).map((f) => ({
+    const allFiles = (result.data as any[]).map((f) => ({
       name: String(f.name ?? ""),
       modifiedTime: String(f.modifiedTime ?? ""),
       size: Number(f.size ?? 0),
     }));
+    let files = allFiles;
+    if (key === "wpfClient") {
+      const parsedDirs = safeJsonParse<unknown>(ctx.appconfig.configItems.wpfClient.generateDirJson, []);
+      const dirs = Array.isArray(parsedDirs) && parsedDirs.every((dir) => typeof dir === "string")
+        ? parsedDirs as string[]
+        : [];
+      const normalizedDirs = dirs.map((dir) => dir.replace(/\\/g, "/").replace(/\/+$/, "")).filter(Boolean);
+      files = allFiles.filter((file) => {
+        const name = file.name.replace(/\\/g, "/");
+        return normalizedDirs.some((dir) => name.startsWith(`${dir}/`));
+      });
+    }
     const times = files.map((f) => f.modifiedTime).filter(Boolean).sort();
     items.push({
       service: pascal,

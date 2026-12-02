@@ -8,6 +8,7 @@ use SmomPublish::cmd_module::file_module;
 use SmomPublish::cmd_module::parse_sln_module;
 use SmomPublish::cmd_module::tfs_module;
 use SmomPublish::cmd_module::wpf_upgrade_module;
+use SmomPublish::cmd_module::wpf_release_module;
 
 // 了解更多关于 Tauri 命令的信息，请访问：https://tauri.app/v1/guides/features/command
 #[tauri::command]
@@ -140,6 +141,12 @@ fn main() {
             file_module::scan_wpf_publish_dirs,
             file_module::check_service_health,
             wpf_upgrade_module::upgrade_module_version,
+            wpf_release_module::wpf_archive_file,
+            wpf_release_module::wpf_finish_archive_run,
+            wpf_release_module::wpf_pin_archive_run,
+            wpf_release_module::wpf_prune_archive,
+            wpf_release_module::wpf_list_archive_runs,
+            wpf_release_module::wpf_verify_promote,
             parse_sln_module::parse_sln_project,
             parse_sln_module::find_assembly_name,
             tfs_module::detect_tfs_workspace,

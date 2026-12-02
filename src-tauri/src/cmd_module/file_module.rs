@@ -1105,7 +1105,7 @@ pub struct FileMeta {
     pub size: u64,
 }
 
-/// 列举目录下的文件及元数据（单层，不含子目录）
+/// 列举目录下的文件及元数据（默认单层，可选递归）
 ///
 /// # Arguments
 /// * `path` - 目录路径
@@ -1114,37 +1114,70 @@ pub struct FileMeta {
 /// * `Ok(Vec<FileMeta>)` 按文件名排序
 /// * `Err(String)` 失败
 #[tauri::command]
-pub async fn list_files_with_meta(path: &str) -> Result<Vec<FileMeta>, String> {
-    let entries = match fs::read_dir(path) {
-        Ok(e) => e,
-        Err(e) => return Err(format!("读取目录出错: {}", e)),
-    };
+pub async fn list_files_with_meta(
+    path: &str,
+    recursive: Option<bool>,
+) -> Result<Vec<FileMeta>, String> {
     let mut metas: Vec<FileMeta> = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => return Err(format!("获取条目出错: {}", e)),
-        };
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let meta = match fs::metadata(&p) {
-            Ok(m) => m,
-            Err(e) => return Err(format!("获取文件元数据出错: {}", e)),
-        };
-        let modified_time = match meta.modified() {
-            Ok(t) => {
-                let dt: DateTime<Local> = t.into();
-                dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    if recursive == Some(true) {
+        for entry in WalkDir::new(path).follow_links(false) {
+            let entry = entry.map_err(|e| format!("读取目录条目出错: {}", e))?;
+            if !entry.file_type().is_file() {
+                continue;
             }
-            Err(e) => return Err(format!("获取文件修改时间出错: {}", e)),
+            let meta = entry
+                .metadata()
+                .map_err(|e| format!("获取文件元数据出错: {}", e))?;
+            let modified_time = match meta.modified() {
+                Ok(t) => {
+                    let dt: DateTime<Local> = t.into();
+                    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+                }
+                Err(e) => return Err(format!("获取文件修改时间出错: {}", e)),
+            };
+            let name = entry
+                .path()
+                .strip_prefix(path)
+                .map_err(|e| format!("获取相对路径失败: {}", e))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            metas.push(FileMeta {
+                name,
+                modified_time,
+                size: meta.len(),
+            });
+        }
+    } else {
+        let entries = match fs::read_dir(path) {
+            Ok(e) => e,
+            Err(e) => return Err(format!("读取目录出错: {}", e)),
         };
-        metas.push(FileMeta {
-            name: entry.file_name().into_string().unwrap_or_default(),
-            modified_time,
-            size: meta.len(),
-        });
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => return Err(format!("获取条目出错: {}", e)),
+            };
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let meta = match fs::metadata(&p) {
+                Ok(m) => m,
+                Err(e) => return Err(format!("获取文件元数据出错: {}", e)),
+            };
+            let modified_time = match meta.modified() {
+                Ok(t) => {
+                    let dt: DateTime<Local> = t.into();
+                    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+                }
+                Err(e) => return Err(format!("获取文件修改时间出错: {}", e)),
+            };
+            metas.push(FileMeta {
+                name: entry.file_name().into_string().unwrap_or_default(),
+                modified_time,
+                size: meta.len(),
+            });
+        }
     }
     metas.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(metas)
@@ -2834,5 +2867,36 @@ mod copy_dll_files_by_names_tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn list_files_with_meta_counts_recursively_when_requested() {
+        let root = unique_temp_dir("list_files_with_meta");
+        fs::create_dir_all(root.join("Domain")).unwrap();
+        fs::create_dir_all(root.join("UI")).unwrap();
+        for index in 0..10 {
+            fs::write(
+                root.join("Domain").join(format!("SIE.Domain{index}.dll")),
+                "domain",
+            )
+            .unwrap();
+        }
+        fs::write(root.join("UI").join("SIE.Wpf.UI.dll"), "ui").unwrap();
+        fs::write(root.join("Plugins.zip"), "zip").unwrap();
+
+        let single_level = list_files_with_meta(root.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(single_level.len(), 1);
+        assert_eq!(single_level[0].name, "Plugins.zip");
+
+        let recursive = list_files_with_meta(root.to_str().unwrap(), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(recursive.len(), 12);
+        assert!(recursive.iter().any(|file| file.name == "Domain/SIE.Domain0.dll"));
+        assert!(recursive.iter().any(|file| file.name == "UI/SIE.Wpf.UI.dll"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

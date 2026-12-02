@@ -8,6 +8,7 @@ import { useTfsDb } from "@/database/teamFoundationServer/index";
 import { useGitDb } from "@/database/git/index";
 import { getDllFilesByChangedItems, getTfsChangedPath } from "@/utils/outPublishInfo";
 import { classifyWpfDlls, type WpfDllClassifyResult } from "@/utils/wpfDllClassify";
+import { APP_TYPE_ORDER, type PublishServerTarget } from "@/views/home/publishSections";
 
 // 查询Tfs信息
 const getTfsDetail = async (id: number) => {
@@ -770,17 +771,59 @@ const getDllNameBackFiles = async (clientPath: string, appconfigData: any) => {
  * @param appconfigId 配置ID
  * @returns 备份项
  */
+export function filterBackupItemsByTargets(data: RowBackupType, targets: PublishServerTarget[]): RowBackupType {
+  const normalizePath = (value: unknown) => String(value ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const allowed = new Set(
+    targets.flatMap((target) => target.paths.map((path) => `${target.key}|${target.id}|${normalizePath(path)}`))
+  );
+  for (const { key } of APP_TYPE_ORDER) {
+    (data.backupItems as any)[key] = ((data.backupItems as any)[key] ?? []).flatMap((server: BackupServerType) => {
+      const backupPaths = server.backupPaths.filter((backupPath) =>
+        allowed.has(`${key}|${server.serverId}|${normalizePath(backupPath.publishPath)}`)
+      );
+      return backupPaths.length ? [{ ...server, backupPaths }] : [];
+    });
+  }
+  data.backupItemsJson = JSON.stringify(data.backupItems);
+  return data;
+}
+
 export async function loadBackupItems(
   appconfigId: number,
   remark: string = "",
-  showLoading: boolean = true
+  showLoading: boolean = true,
+  options?: { snapshot: RowAppconfigType; targets: PublishServerTarget[] }
 ) {
-  // 获取应用配置
-  const appConfigResult = await useAppconfigDb().getAppconfigById(appconfigId);
-  if (appConfigResult.code !== 0) return false;
+  let appConfigItem: RowAppconfigType;
+  if (options?.snapshot) {
+    appConfigItem = { ...options.snapshot, configItems: { ...options.snapshot.configItems } };
+  } else {
+    // 获取应用配置
+    const appConfigResult = await useAppconfigDb().getAppconfigById(appconfigId);
+    if (appConfigResult.code !== 0) return false;
+    appConfigItem = appConfigResult.data.data;
+  }
 
-  // 备份记录
-  let appConfigItem = appConfigResult.data.data;
+  if (options) {
+    const wpfTargets = options.targets.filter((target) => target.key === "wpfClient");
+    const wpfClient = appConfigItem.configItems.wpfClient;
+    appConfigItem.configItems = {
+      ...appConfigItem.configItems,
+      wpfClient: {
+        ...wpfClient,
+        serverId: wpfTargets[0]?.id ?? null,
+        serverName: wpfTargets[0]?.name ?? null,
+        serverPath: wpfTargets[0]?.paths[0] ?? "",
+        serverArr: wpfTargets.map((target) => ({
+          id: target.id,
+          name: target.name,
+          serverPathArr: [{ label: "", value: target.paths.map((path) => ({ identity: "WpfClient", path })) }],
+        })),
+      },
+    };
+  }
+
+  const hasTarget = (key: PublishServerTarget["key"]) => !options || options.targets.some((target) => target.key === key);
   let currentDate = formatDate(new Date(), "YYYY-mm-dd HH:MM:SS");
 
   let dllMode = appConfigItem.dllMode;
@@ -812,40 +855,16 @@ export async function loadBackupItems(
     backupItems: {
       dllMode,
       dllModeValue,
-      webApiHost: await getServerBackupItems(
-        appConfigItem,
-        currentDate,
-        "webApiHost",
-        backupBasePath
-      ),
-      scheduleServer: await getScheduleServerBackupItems(
-        appConfigItem,
-        currentDate,
-        "scheduleServer",
-        backupBasePath
-      ),
-      webClient: await getServerBackupItems(
-        appConfigItem,
-        currentDate,
-        "webClient",
-        backupBasePath
-      ),
-      wpfClient: await getWpfClientConfigType(
-        appConfigItem,
-        currentDate,
-        "wpfClient",
-        backupBasePath
-      ),
-      spcMonitor: await getServerBackupItems(
-        appConfigItem,
-        currentDate,
-        "spcMonitor",
-        backupBasePath
-      ),
+      webApiHost: hasTarget("webApiHost") ? await getServerBackupItems(appConfigItem, currentDate, "webApiHost", backupBasePath) : null,
+      scheduleServer: hasTarget("scheduleServer") ? await getScheduleServerBackupItems(appConfigItem, currentDate, "scheduleServer", backupBasePath) : null,
+      webClient: hasTarget("webClient") ? await getServerBackupItems(appConfigItem, currentDate, "webClient", backupBasePath) : null,
+      wpfClient: hasTarget("wpfClient") ? await getWpfClientConfigType(appConfigItem, currentDate, "wpfClient", backupBasePath) : null,
+      spcMonitor: hasTarget("spcMonitor") ? await getServerBackupItems(appConfigItem, currentDate, "spcMonitor", backupBasePath) : null,
       isNewVersion: appConfigItem.configItems.isNewVersion
     },
   };
   backupData.backupItemsJson = JSON.stringify(backupData.backupItems);
+  if (options) filterBackupItemsByTargets(backupData, options.targets);
   if (loading) loading.close();
   return backupData;
 }

@@ -4,3 +4,4 @@ pub mod parse_sln_module;
 pub mod ssh_pool;
 pub mod tfs_module;
 pub mod wpf_upgrade_module;
+pub mod wpf_release_module;

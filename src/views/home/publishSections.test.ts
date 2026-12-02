@@ -78,14 +78,59 @@ describe("collectActivePublishTargets", () => {
 
     expect(collectActivePublishTargets(items, allPending)).toEqual({
       targets: [
-        { key: "webApiHost", id: 1, name: "应用服务器A" },
-        { key: "webApiHost", id: 2, name: "应用服务器B" },
-        { key: "webClient", id: 3, name: "Web服务器" },
-        { key: "wpfClient", id: 9, name: "Wpf服务器" },
+        { key: "webApiHost", id: 1, name: "应用服务器A", paths: ["D:/Web/Api", "D:/Web/Bff"] },
+        { key: "webApiHost", id: 2, name: "应用服务器B", paths: ["D:/Web/Api2"] },
+        { key: "webClient", id: 3, name: "Web服务器", paths: ["D:/Web/Client"] },
+        { key: "wpfClient", id: 9, name: "Wpf服务器", paths: ["D:/Wpf/Publish"] },
       ],
       issues: [],
     });
     expect(JSON.stringify(items)).toBe(snapshot);
+  });
+
+  it("四项被移除后只保留 WpfClient 的旧字段目标与发布路径", () => {
+    const items = makeConfigItems();
+
+    expect(collectActivePublishTargets(items, {
+      ...allPending,
+      webApiHost: "removed",
+      scheduleServer: "removed",
+      webClient: "removed",
+      spcMonitor: "removed",
+    }).targets).toEqual([
+      { key: "wpfClient", id: 9, name: "Wpf服务器", paths: ["D:/Wpf/Publish"] },
+    ]);
+  });
+
+  it("同一服务多个服务器和路径均携带本次发布路径", () => {
+    const items = makeConfigItems();
+
+    expect(collectActivePublishTargets(items, allPending).targets.slice(0, 2)).toEqual([
+      {
+        key: "webApiHost",
+        id: 1,
+        name: "应用服务器A",
+        paths: ["D:/Web/Api", "D:/Web/Bff"],
+      },
+      { key: "webApiHost", id: 2, name: "应用服务器B", paths: ["D:/Web/Api2"] },
+    ]);
+  });
+
+  it("WpfClient 路径取 serverPath，且统一分隔符和尾斜杠", () => {
+    const items = makeConfigItems();
+    items.wpfClient.serverPath = "D:\\Wpf\\Publish\\";
+    items.wpfClient.serverArr = [{
+      id: 99,
+      name: "不参与发布",
+      serverPathArr: [{ label: "x", value: [{ identity: "Wrong", path: "D:/Wrong" }] }],
+    }];
+
+    expect(collectActivePublishTargets(items, allPending).targets).toContainEqual({
+      key: "wpfClient",
+      id: 9,
+      name: "Wpf服务器",
+      paths: ["D:/Wpf/Publish"],
+    });
   });
 
   it.each(["webApiHost", "scheduleServer", "webClient", "spcMonitor"] as const)(
@@ -137,7 +182,7 @@ describe("collectActivePublishTargets", () => {
     items.wpfClient.serverName = "旧版 Wpf 服务器";
 
     expect(collectActivePublishTargets(items, allPending)).toMatchObject({
-      targets: expect.arrayContaining([{ key: "wpfClient", id: 19, name: "旧版 Wpf 服务器" }]),
+      targets: expect.arrayContaining([{ key: "wpfClient", id: 19, name: "旧版 Wpf 服务器", paths: ["D:/Wpf/Publish"] }]),
       issues: [],
     });
   });

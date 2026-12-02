@@ -28,6 +28,7 @@ export interface PublishServerTarget {
   key: AppTypeKey;
   id: number;
   name: string;
+  paths: string[];
 }
 
 export interface PublishTargetIssue {
@@ -64,7 +65,8 @@ export function collectActivePublishTargets(configItems: ConfigItemsType, status
       } else if (!isPositiveSafeInteger(item.serverId)) {
         addIssue(key, "invalid-id");
       } else {
-        targets.push({ key, id: item.serverId, name: String(item.serverName ?? "") });
+        const path = String(item.serverPath ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+        targets.push({ key, id: item.serverId, name: String(item.serverName ?? ""), paths: path ? [path] : [] });
       }
       continue;
     }
@@ -78,7 +80,11 @@ export function collectActivePublishTargets(configItems: ConfigItemsType, status
         addIssue(key, "invalid-id");
         continue;
       }
-      targets.push({ key, id: server.id, name: String(server.name ?? "") });
+      const paths = (Array.isArray(server.serverPathArr) ? server.serverPathArr : [])
+        .flatMap((serverPath: any) => Array.isArray(serverPath?.value) ? serverPath.value : [])
+        .map((pathValue: any) => String(pathValue?.path ?? "").replace(/\\/g, "/").replace(/\/+$/, ""))
+        .filter(Boolean);
+      targets.push({ key, id: server.id, name: String(server.name ?? ""), paths });
     }
   }
 

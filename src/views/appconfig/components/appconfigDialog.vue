@@ -1314,7 +1314,7 @@ const openDialog = async (type: string, row: RowAppconfigType | undefined) => {
   await getProjectList();
   await getTfsList();
   await getGitList();
-  nextTick(async () => {
+  await nextTick(async () => {
     if (type === "edit" || type === "viewer") {
       state.dialog.type = "edit";
       state.dialog.editId = row?.id;

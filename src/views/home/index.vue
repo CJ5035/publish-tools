@@ -81,142 +81,166 @@
                 </el-radio-group>
               </div>
 
+              <section v-if="state.publishData.appconfigData.id && !showEmptyAppConfig" class="assembly-range">
+                <div class="assembly-range-header">
+                  <span>程序集范围</span>
+                  <span v-if="!rangeEditing && rangeSaved" role="status">已保存</span>
+                  <button v-if="!rangeEditing" ref="rangeEditButtonRef" type="button" :disabled="uiLocked"
+                    @click="openRangeEditor">编辑</button>
+                </div>
+                <el-tooltip v-if="!rangeEditing" :content="rangeFullText" placement="top" :show-after="400">
+                  <button type="button" class="assembly-range-summary" aria-label="编辑程序集范围" :disabled="uiLocked"
+                    @click="openRangeEditor">
+                    <span class="range-mode-tag">{{ state.publishData.appconfigData.dllMode || '未配置' }}</span>
+                    <span class="range-summary-text">{{ rangeDisplayText }}</span>
+                  </button>
+                </el-tooltip>
+                <div v-else class="assembly-range-editor">
+                  <div class="assembly-range-mode-row">
+                    <label for="publish-range-mode">获取方式</label>
+                    <el-select id="publish-range-mode" ref="rangeModeSelectRef" v-model="rangeDraft.mode"
+                      class="assembly-range-mode" :disabled="uiLocked" @change="onInlineDllModeChange">
+                      <el-option v-for="mode in DLL_MODE_OPTIONS" :key="mode" :label="mode" :value="mode" />
+                    </el-select>
+                  </div>
+                  <div class="assembly-range-value">
+                    <el-input v-if="rangeDraft.mode === 'DLL名称'" v-model="inlineDllNameText" type="textarea"
+                      :autosize="{ minRows: 2, maxRows: 5 }" :disabled="rangeSaving" aria-label="DLL 名称或匹配规则"
+                      placeholder="每行一个，支持 *、? 通配符和顿号分隔" />
+                    <template v-else-if="rangeDraft.mode === '日期范围'">
+                      <el-date-picker v-model="inlineDllModeDate" type="datetimerange" :default-time="DLL_MODE_DEFAULT_TIME"
+                        range-separator="~" start-placeholder="起始日期" end-placeholder="截止日期" :disabled="rangeSaving" />
+                      <div class="range-date-preview">
+                        <template v-if="rangeDatePreview.length === 2">
+                          <div>起始：{{ rangeDatePreview[0] }}</div>
+                          <div>截止：{{ rangeDatePreview[1] }}</div>
+                        </template>
+                        <span v-else>请选择完整的起止日期</span>
+                      </div>
+                    </template>
+                    <template v-else-if="rangeDraft.mode === 'TFS' || rangeDraft.mode === 'Git'">
+                      <div class="assembly-range-hint">
+                        {{ rangeDraft.mode === state.publishData.appconfigData.dllMode ? rangeFullText : '在详情配置中调整条件' }}
+                      </div>
+                      <el-button size="small" link type="primary" :disabled="rangeSaving"
+                        @click="onOpenAppConfig(rangeDraft.mode)">详情配置</el-button>
+                    </template>
+                    <span v-else class="assembly-range-hint">{{ rangeDraftSummary }}</span>
+                  </div>
+                  <div class="assembly-range-footer">
+                    <span v-if="rangeDraft.mode === 'DLL名称'" class="assembly-range-hint">支持多行、顿号和通配符</span>
+                    <div class="assembly-range-actions">
+                      <el-button size="small" :disabled="rangeSaving" @click="finishRangeEditor('cancel')">取消</el-button>
+                      <el-button v-if="rangeDraft.mode !== 'TFS' && rangeDraft.mode !== 'Git'" size="small"
+                        type="primary" :loading="rangeSaving" @click="finishRangeEditor('save')">保存</el-button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
               <el-collapse v-model="activeBaseConfig" class="base-config-collapse">
-                <el-collapse-item name="base" title="基础配置（dll方式 · MsBuild · 备份）">
-                  <div class="card-item-appconfig">
-                    <table class="table-appconfig" cellpadding="0" cellspacing="0">
-                      <tr>
-                        <th>程序集输出路径</th>
-                        <td>
-                          <a class="t-link-path" href="javascript:void(0);" title="打开程序集输出路径"
-                            @click="onOpenAssemblyOutPath(state.publishData.assemblyOutPath)"
-                            v-if="state.publishData.assemblyOutPath">{{ state.publishData.assemblyOutPath }}</a>
-                          <label v-else>未配置，将采用默认路径</label>
-                        </td>
-                      </tr>
-                    </table>
-                  </div>
-                  <div class="card-item-appconfig" v-if="state.publishData.appconfigData.dllMode">
-                    <table class="table-appconfig" cellpadding="0" cellspacing="0">
-                      <tr>
-                        <th>获取模式</th>
-                        <td>
-                          <el-select v-model="state.publishData.appconfigData.buildMode" :disabled="uiLocked"
-                            size="default" style="width:140px" @change="onFetchConfigChange('获取模式')">
-                            <el-option label="Debug" value="Debug" />
-                            <el-option label="Release" value="Release" />
-                          </el-select>
-                        </td>
-                      </tr>
-                      <tr>
-                        <th>获取dll方式</th>
-                        <td colspan="3" class="inline-edit-cell">
-                          <el-select v-model="state.publishData.appconfigData.dllMode" :disabled="uiLocked"
-                            size="default" style="width:130px" @change="onInlineDllModeChange">
-                            <el-option v-for="m in DLL_MODE_OPTIONS" :key="m" :label="m" :value="m" />
-                          </el-select>
-                          <el-date-picker v-if="state.publishData.appconfigData.dllMode === '日期范围'"
-                            v-model="inlineDllModeDate" type="datetimerange" :default-time="DLL_MODE_DEFAULT_TIME"
-                            range-separator="~" start-placeholder="起始日期" end-placeholder="截止日期"
-                            :disabled="uiLocked" size="default" @change="onInlineDateRangeChange" />
-                          <el-input v-if="state.publishData.appconfigData.dllMode === 'DLL名称'"
-                            v-model="inlineDllNameText" type="textarea" :rows="2" :disabled="uiLocked"
-                            placeholder="每行一个，支持*和?通配符，顿号分隔" style="flex:1;min-width:240px"
-                            @change="onInlineDllNameChange" />
-                          <template v-if="state.publishData.appconfigData.dllMode === 'TFS' || state.publishData.appconfigData.dllMode === 'Git'">
-                            <span class="inline-tfs-summary">{{ showDllMode() }}</span>
-                            <el-button size="small" link type="primary" :disabled="uiLocked"
-                              @click="onOpenAppConfig">详情配置</el-button>
-                          </template>
-                        </td>
-                      </tr>
-                      <tr
-                        v-show="state.publishData.appconfigData.dllMode == 'TFS' || state.publishData.appconfigData.dllMode == 'Git'">
-                        <th>生成发布日志</th>
-                        <td>
-                          <el-switch v-model="generatePublishLog.isEnable" :active-value="true" :inactive-value="false"
-                            :disabled="uiLocked" inline-prompt active-text="开启"
-                            inactive-text="关闭" size="default" />
-                        </td>
-                        <th v-show="generatePublishLog.isEnable">生成方式</th>
-                        <td v-show="generatePublishLog.isEnable">
-                          <el-select v-model="generatePublishLog.type"
-                            :disabled="uiLocked" placeholder="请选择生成方式"
-                            size="default" style="min-width: 50px">
-                            <el-option label="默认" value="默认" />
-                            <el-option label="仅发布内容" value="仅发布内容" />
-                            <el-option label="按日期" value="按日期" />
-                            <el-option label="按用户" value="按用户" />
-                          </el-select>
-                        </td>
-                      </tr>
-                      <tr v-show="(state.publishData.appconfigData.dllMode == 'TFS' || state.publishData.appconfigData.dllMode == 'Git') &&
-                        generatePublishLog.type !== '仅发布内容' &&
-                        generatePublishLog.isEnable
-                        ">
-                        <th>生成信息(包含)</th>
-                        <td colspan="3">
-                          <el-checkbox v-model="generatePublishLog.displayPublishField.isChangeSet"
-                            :disabled="uiLocked" size="default" label="变更集" />
-                          <el-checkbox v-model="generatePublishLog.displayPublishField.isDateTime"
-                            :disabled="uiLocked" size="default" label="日期" />
-                          <el-checkbox v-model="generatePublishLog.displayPublishField.isUser"
-                            :disabled="uiLocked" size="default" label="用户" />
-                          <el-checkbox v-model="generatePublishLog.displayPublishField.isDll"
-                            :disabled="uiLocked" size="default" label="DLL" />
-                        </td>
-                      </tr>
-                    </table>
-                  </div>
-                  <div class="card-item-appconfig" v-if="state.publishData.appconfigData.msBuildPath">
-                    <table class="table-appconfig" cellpadding="0" cellspacing="0">
-                      <tr>
-                        <th>MsBuild路径</th>
-                        <td colspan="3">{{ state.publishData.appconfigData.msBuildPath }}</td>
-                      </tr>
-                      <tr>
-                        <th>强制重新生成</th>
-                        <td>
-                          {{
-                            state.publishData.appconfigData.configItems.isRebuild == 1
-                              ? "是"
-                              : "否"
-                          }}
-                        </td>
-                        <th>发布前备份</th>
-                        <td>
-                          <el-switch v-model="state.publishData.appconfigData.configItems.isBackup" :active-value="1"
-                            :inactive-value="0" :disabled="uiLocked" inline-prompt
-                            active-text="开启" inactive-text="关闭" size="default" />
-                        </td>
-                      </tr>
-                      <tr>
-                        <th>备份路径</th>
-                        <td>
-                          <el-input
-                            v-model="state.publishData.appconfigData.configItems.backupBasePath"
-                            placeholder="选填，如 /home/backups/smom"
-                            :disabled="true"
-                            size="default"
-                          />
-                        </td>
-                      </tr>
-                    </table>
+                <el-collapse-item name="base">
+                  <template #title>
+                    <span class="base-config-title">
+                      <span>基础配置</span>
+                      <span class="base-config-title-summary">{{ baseConfigSummary }}</span>
+                    </span>
+                  </template>
+                  <div class="base-config-fields">
+                    <div v-if="hasRangeMode" class="base-config-field">
+                      <span class="field-label">获取模式</span>
+                      <el-select v-model="state.publishData.appconfigData.buildMode" :disabled="uiLocked"
+                        size="default" @change="onFetchConfigChange('获取模式')">
+                        <el-option label="Debug" value="Debug" />
+                        <el-option label="Release" value="Release" />
+                      </el-select>
+                    </div>
+
+                    <div v-if="hasMsBuildConfig" class="base-config-field">
+                      <span class="field-label">发布前备份</span>
+                      <el-switch v-model="state.publishData.appconfigData.configItems.isBackup" :active-value="1"
+                        :inactive-value="0" :disabled="uiLocked" inline-prompt
+                        active-text="开启" inactive-text="关闭" size="default" />
+                    </div>
+
+                    <div class="base-config-field is-full">
+                      <span class="field-label">程序集输出路径</span>
+                      <el-tooltip v-if="state.publishData.assemblyOutPath" :content="state.publishData.assemblyOutPath" placement="top">
+                        <button type="button" class="base-config-path is-link" title="打开程序集输出路径"
+                          @click="onOpenAssemblyOutPath(state.publishData.assemblyOutPath)">
+                          {{ state.publishData.assemblyOutPath }}
+                        </button>
+                      </el-tooltip>
+                      <span v-else class="base-config-path">使用默认输出目录</span>
+                    </div>
+
+                    <template v-if="hasMsBuildConfig">
+                      <div class="base-config-field is-full">
+                        <span class="field-label">MsBuild 路径</span>
+                        <el-tooltip :content="state.publishData.appconfigData.msBuildPath" placement="top">
+                          <span class="base-config-path">{{ state.publishData.appconfigData.msBuildPath }}</span>
+                        </el-tooltip>
+                      </div>
+
+                      <div class="base-config-field">
+                        <span class="field-label">强制重新生成</span>
+                        <span>{{ state.publishData.appconfigData.configItems.isRebuild == 1 ? "是" : "否" }}</span>
+                      </div>
+
+                      <div class="base-config-field">
+                        <span class="field-label">备份目录</span>
+                        <el-tooltip v-if="state.publishData.appconfigData.configItems.backupBasePath"
+                          :content="state.publishData.appconfigData.configItems.backupBasePath" placement="top">
+                          <span class="base-config-path">{{ state.publishData.appconfigData.configItems.backupBasePath }}</span>
+                        </el-tooltip>
+                        <span v-else class="base-config-path">未设置</span>
+                      </div>
+                    </template>
+
+                    <div v-if="hasRangeMode" v-show="showVersionLogConfig" class="base-config-field">
+                      <span class="field-label">生成发布日志</span>
+                      <el-switch v-model="generatePublishLog.isEnable" :active-value="true" :inactive-value="false"
+                        :disabled="uiLocked" inline-prompt active-text="开启"
+                        inactive-text="关闭" size="default" />
+                    </div>
+
+                    <div v-if="hasRangeMode" v-show="showVersionLogConfig && generatePublishLog.isEnable" class="base-config-field">
+                      <span class="field-label">生成方式</span>
+                      <el-select v-model="generatePublishLog.type" :disabled="uiLocked" placeholder="请选择生成方式" size="default">
+                        <el-option label="默认" value="默认" />
+                        <el-option label="仅发布内容" value="仅发布内容" />
+                        <el-option label="按日期" value="按日期" />
+                        <el-option label="按用户" value="按用户" />
+                      </el-select>
+                    </div>
+
+                    <div v-if="hasRangeMode"
+                      v-show="showVersionLogConfig && generatePublishLog.isEnable && generatePublishLog.type !== '仅发布内容'"
+                      class="base-config-field is-full">
+                      <span class="field-label">生成信息（包含）</span>
+                      <div class="base-config-checks">
+                        <el-checkbox v-model="generatePublishLog.displayPublishField.isChangeSet" :disabled="uiLocked" size="default" label="变更集" />
+                        <el-checkbox v-model="generatePublishLog.displayPublishField.isDateTime" :disabled="uiLocked" size="default" label="日期" />
+                        <el-checkbox v-model="generatePublishLog.displayPublishField.isUser" :disabled="uiLocked" size="default" label="用户" />
+                        <el-checkbox v-model="generatePublishLog.displayPublishField.isDll" :disabled="uiLocked" size="default" label="DLL" />
+                      </div>
+                    </div>
                   </div>
                 </el-collapse-item>
               </el-collapse>
 
               <div class="section-toolbar">
-                <span>发布范围：<b>{{ publishCount }}</b> / {{ APP_TYPE_ORDER.length }} 个服务</span>
-                <span class="section-toolbar-grow"></span>
-                <el-button size="small" :disabled="uiLocked" @click="selectAllSections(true)">全选</el-button>
-                <el-button size="small" :disabled="uiLocked" @click="selectAllSections(false)">全不选</el-button>
-                <el-button size="small" type="danger" plain :disabled="uiLocked || removableCount === 0" @click="onRemoveChecked">
-                  移除({{ removableCount }})
-                </el-button>
-                <el-button size="small" type="success" plain :disabled="uiLocked || restorableCount === 0" @click="onRestoreChecked">
-                  恢复({{ restorableCount }})
-                </el-button>
+	                <span class="section-toolbar-count">服务范围：<b>{{ publishCount }}</b> / {{ APP_TYPE_ORDER.length }} 个服务</span>
+                <div class="section-toolbar-actions">
+                  <el-button size="small" text :disabled="uiLocked" @click="selectAllSections(true)">全选</el-button>
+                  <el-button size="small" text :disabled="uiLocked" @click="selectAllSections(false)">全不选</el-button>
+                  <el-button size="small" type="danger" plain :disabled="uiLocked || removableCount === 0" @click="onRemoveChecked">
+                    移除({{ removableCount }})
+                  </el-button>
+                  <el-button size="small" type="success" plain :disabled="uiLocked || restorableCount === 0" @click="onRestoreChecked">
+                    恢复({{ restorableCount }})
+                  </el-button>
+                </div>
               </div>
 
               <el-collapse v-model="activeSections" class="app-sections-collapse">
@@ -301,6 +325,25 @@
             <div class="log-toolbar" v-if="logPrintInfo.length > 0">
               <el-button size="small" :disabled="uiLocked" @click="copyLogs">复制日志</el-button>
             </div>
+            <div v-if="latestWpfArchive" class="wpf-archive-toolbar">
+              <el-alert
+                v-if="['failed', 'needsAttention', 'inProgress'].includes(latestWpfArchive.status)"
+                :title="`WpfClient 批次 ${latestWpfArchive.runId}：${wpfArchiveStatusText(latestWpfArchive.status)}`"
+                :type="latestWpfArchive.status === 'needsAttention' ? 'error' : 'warning'"
+                :closable="false"
+                show-icon>
+                <template #default>
+                  <span>归档目录：{{ latestWpfArchive.archiveDir }}</span>
+                  <span v-if="latestWpfArchive.status === 'needsAttention' && latestWpfArchive.recoveryPaths.length">
+                    ；先恢复：{{ latestWpfArchive.recoveryPaths.join('、') }}，不要继续上传
+                  </span>
+                </template>
+              </el-alert>
+              <div class="wpf-archive-actions">
+                <el-button size="small" type="primary" plain @click="openWpfArchiveDialog">查看 WpfClient 发布包与恢复说明</el-button>
+                <el-button size="small" @click="openWpfArchivePath(latestWpfArchive.archiveDir)">打开本次发布包目录</el-button>
+              </div>
+            </div>
             <div ref="logContentRef" class="card-item-content log-content" @scroll="onLogScroll">
               <p v-for="log in logPrintInfo" :class="log.type">
                 {{ log.content.value }}
@@ -325,6 +368,58 @@
       @exec-done="onExecDone" @refresh="getPublishAppconfigs()" ref="generatePublishDialogRef" />
     <scheduled-publish-dialog ref="scheduledPublishDialogRef" @refresh="getPublishAppconfigs()" />
     <publish-confirm-dialog ref="publishConfirmDialogRef" />
+    <el-dialog v-model="wpfArchiveDialogVisible" title="WpfClient 发布包与人工恢复" width="min(1040px, 96vw)" destroy-on-close>
+      <el-empty v-if="wpfArchiveRuns.length === 0" description="当前服务器路径下没有本地归档批次" />
+      <template v-else>
+        <el-table :data="wpfArchiveRuns" size="small" max-height="220" highlight-current-row @row-click="selectWpfArchiveRun">
+          <el-table-column prop="runId" label="批次" min-width="180" />
+          <el-table-column label="状态" width="130">
+            <template #default="{ row }"><el-tag :type="wpfArchiveStatusTag(row.status)">{{ wpfArchiveStatusText(row.status) }}</el-tag></template>
+          </el-table-column>
+          <el-table-column label="时间" min-width="170">
+            <template #default="{ row }">{{ new Date(row.finishedAt ?? row.updatedAt).toLocaleString() }}</template>
+          </el-table-column>
+          <el-table-column label="固定保留" width="100">
+            <template #default="{ row }">{{ row.pinned ? '是' : '否' }}</template>
+          </el-table-column>
+        </el-table>
+        <template v-if="selectedWpfArchiveRun">
+          <div class="wpf-archive-detail">
+            <div><strong>归档目录：</strong>{{ selectedWpfArchiveRun.archiveDir }}</div>
+            <div><strong>远程目标：</strong>{{ selectedWpfArchiveRun.remotePath }}</div>
+            <div v-if="selectedWpfArchiveRun.status === 'needsAttention'" class="wpf-archive-recovery-warning">
+              先检查并恢复以下远程文件，然后再处理后续发布；不要直接继续上传：{{ selectedWpfArchiveRun.recoveryPaths.join('、') || '请检查远程发布锁和恢复路径' }}
+            </div>
+            <div class="wpf-archive-actions">
+              <el-button size="small" @click="openWpfArchivePath(selectedWpfArchiveRun.archiveDir)">打开批次目录</el-button>
+              <el-button size="small" @click="openWpfArchivePath(`${selectedWpfArchiveRun.archiveDir}/previous`)">打开 previous/</el-button>
+              <el-button size="small" @click="openWpfArchivePath(`${selectedWpfArchiveRun.archiveDir}/candidate`)">打开 candidate/</el-button>
+              <el-button size="small" type="primary" plain @click="toggleWpfArchivePin(selectedWpfArchiveRun)">
+                {{ selectedWpfArchiveRun.pinned ? '取消固定' : '固定保留' }}
+              </el-button>
+            </div>
+            <h4>previous/（旧版本）</h4>
+            <el-table :data="previousWpfArchiveFiles" size="small" max-height="200">
+              <el-table-column prop="fileName" label="文件" width="180" />
+              <el-table-column prop="remotePath" label="正式远程路径" min-width="260" />
+              <el-table-column prop="sha256" label="SHA-256" min-width="360" />
+            </el-table>
+            <h4>candidate/（本次候选版本）</h4>
+            <el-table :data="candidateWpfArchiveFiles" size="small" max-height="200">
+              <el-table-column prop="fileName" label="文件" width="180" />
+              <el-table-column prop="remotePath" label="正式远程路径" min-width="260" />
+              <el-table-column prop="sha256" label="SHA-256" min-width="360" />
+            </el-table>
+            <el-alert type="info" :closable="false" title="人工完成本次发布">
+              <template #default>上传 candidate/ 下全部 ZIP，逐个核对 SHA-256，最后上传 candidate/Manifest.xml。</template>
+            </el-alert>
+            <el-alert type="warning" :closable="false" title="人工回退到旧版本">
+              <template #default>上传 previous/ 下对应的全部旧 ZIP，逐个核对 SHA-256，最后上传 previous/Manifest.xml。</template>
+            </el-alert>
+          </div>
+        </template>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -337,6 +432,7 @@ import {
   onMounted,
   onUnmounted,
   onActivated,
+  onDeactivated,
   defineAsyncComponent,
   nextTick,
   type Ref,
@@ -348,6 +444,7 @@ import { useProjectDb } from "@/database/project/index";
 import { useAppconfigDb } from "@/database/appconfig/index";
 import {
   getDefaultSubObject,
+  removeSlash,
 } from "@/utils/other";
 import { cmdInvoke } from "@/utils/command";
 import { createLogStore } from "./publishLogStore";
@@ -382,6 +479,8 @@ import {
 import { usePublishSchedulerStore } from "@/stores/publishScheduler";
 import { serializeDllModeDateRange, deserializeDllModeDateRange } from "@/utils/dllModeValue";
 import { DEFAULT_DATE_TIME_START, DEFAULT_DATE_TIME_END } from "@/utils/formatTime";
+import type { RunInfo } from "@/types/wpfRelease";
+import { wpfListArchiveRuns, wpfPinArchiveRun } from "@/utils/wpfReleaseArtifacts";
 
 const SvgIcon = defineAsyncComponent(() => import("@/components/svgIcon/index.vue"));
 
@@ -422,6 +521,10 @@ const PublishConfirmDialog = defineAsyncComponent(
 const projectList = ref<RowProjectType[]>();
 const isRefreshingProjectDefault = ref(false);
 const showEmptyAppConfig = ref(false);
+const basicConfigSaving = ref(false);
+const configDialogOpening = ref(false);
+const configLoadCount = ref(0);
+let configLoadSequence = 0;
 // 环境显隐：仅展示当前项目已配置的环境（探测结果复用，替代 onProjectChange/getProjectDefault 里的重复循环）
 const ENV_LABELS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 1, label: "Dev" },
@@ -482,6 +585,7 @@ const buildManualCtx = async (): Promise<PublishContext> => {
         environment: state.publishData.environment,
         dllModeText: showDllMode(),
       }),
+    onWpfArchiveReady: applyWpfArchiveInfo,
     deployRecorder: null,
   };
   manualCtx.value = ctx;
@@ -548,34 +652,213 @@ const DLL_MODE_OPTIONS = ["全部", "当天", "最近3天", "日期范围", "DLL
 const DLL_MODE_DEFAULT_TIME: [Date, Date] = [DEFAULT_DATE_TIME_START, DEFAULT_DATE_TIME_END];
 const inlineDllModeDate = ref<[Date, Date] | null>(null);
 const inlineDllNameText = ref("");
+const rangeEditing = ref(false);
+const rangeSaving = ref(false);
+const rangeSaved = ref(false);
+const rangeDraft = reactive({ configId: null as number | null, mode: "" });
+let rangeSavedTimer: ReturnType<typeof setTimeout> | undefined;
+
+const clearRangeSaved = () => {
+  if (rangeSavedTimer !== undefined) clearTimeout(rangeSavedTimer);
+  rangeSavedTimer = undefined;
+  rangeSaved.value = false;
+};
+
+const markRangeSaved = () => {
+  clearRangeSaved();
+  rangeSaved.value = true;
+  rangeSavedTimer = setTimeout(clearRangeSaved, 2000);
+};
 
 // 配置加载/重载后，把 dllModeValue 同步到内联控件（TFS/Git 不内联编辑，无需同步）
 const syncInlineEditors = () => {
-  inlineDllModeDate.value = deserializeDllModeDateRange(state.publishData.appconfigData.dllModeValue);
+  const config = state.publishData.appconfigData;
+  rangeDraft.configId = config.id;
+  rangeDraft.mode = config.dllMode || "全部";
+  inlineDllModeDate.value = config.dllMode === "日期范围" ? deserializeDllModeDateRange(config.dllModeValue) : null;
   inlineDllNameText.value =
-    state.publishData.appconfigData.dllMode === "DLL名称" ? String(state.publishData.appconfigData.dllModeValue || "") : "";
+    config.dllMode === "DLL名称" ? String(config.dllModeValue || "") : "";
 };
 
 // 内联修改统一收口：状态重置 + 日志提示 + 即时落库（消费点读同一对象，无需额外刷新）
 const onFetchConfigChange = async (what: string) => {
+  basicConfigSaving.value = true;
   resetPublishStatus();
   printInfoLog(`获取配置已变更（${what}），发布状态已重置为待发布，请重新获取程序集。`, "log-warning");
-  const saveResult = await appconfigDb.updateAppconfig(state.publishData.appconfigData);
-  if (saveResult.code !== 0) ElMessage.error(saveResult.msg);
+  try {
+    const saveResult = await appconfigDb.updateAppconfig(state.publishData.appconfigData);
+    if (saveResult.code !== 0) ElMessage.error(saveResult.msg);
+  } finally {
+    basicConfigSaving.value = false;
+  }
 };
 const onInlineDllModeChange = () => {
-  // 切换方式清空取值（与弹窗 onDllModeChange 行为一致）
-  state.publishData.appconfigData.dllModeValue = "";
+  if (uiLocked.value) {
+    syncInlineEditors();
+    return;
+  }
+  rangeEditing.value = true;
+  clearRangeSaved();
+  inlineDllNameText.value = "";
+  inlineDllModeDate.value = null;
+};
+
+const startRangeEdit = () => {
+  if (uiLocked.value || showEmptyAppConfig.value || !state.publishData.appconfigData.id) return;
   syncInlineEditors();
-  onFetchConfigChange(`获取dll方式 → ${state.publishData.appconfigData.dllMode}`);
+  clearRangeSaved();
+  rangeEditing.value = true;
 };
-const onInlineDateRangeChange = (val: [Date, Date] | null) => {
-  state.publishData.appconfigData.dllModeValue = serializeDllModeDateRange(val);
-  onFetchConfigChange("日期范围");
+
+const cancelRangeEdit = () => {
+  if (rangeSaving.value) return;
+  syncInlineEditors();
+  rangeEditing.value = false;
 };
-const onInlineDllNameChange = () => {
-  state.publishData.appconfigData.dllModeValue = inlineDllNameText.value;
-  onFetchConfigChange("获取dll方式");
+
+const saveRangeDraft = async () => {
+  if (uiLocked.value || showEmptyAppConfig.value || !rangeEditing.value) return;
+  const current = state.publishData.appconfigData;
+  const id = rangeDraft.configId;
+  if (!id || current.id !== id || current.projectId !== state.publishData.projectId || current.environment !== state.publishData.environment) return;
+  const projectId = current.projectId;
+  const environment = current.environment;
+  const mode = rangeDraft.mode;
+  if (!DLL_MODE_OPTIONS.includes(mode)) return;
+  let value = "";
+  if (mode === "TFS" || mode === "Git") return;
+  if (mode === "DLL名称") {
+    value = inlineDllNameText.value.trim();
+    if (!value.split(/\r?\n|、/).some((item) => item.trim())) {
+      ElMessage.warning("请输入至少一个 DLL 名称或匹配规则");
+      return;
+    }
+  }
+  if (mode === "日期范围") {
+    const dates = inlineDllModeDate.value;
+    if (!dates || dates.length !== 2 || dates.some((date) => !Number.isFinite(date.getTime())) || dates[0] > dates[1]) {
+      ElMessage.warning("请选择有效的起止日期");
+      return;
+    }
+    value = serializeDllModeDateRange(dates);
+  }
+  if (mode === current.dllMode && value === (current.dllModeValue || "")) {
+    cancelRangeEdit();
+    return;
+  }
+  rangeSaving.value = true;
+  try {
+    const latest = await appconfigDb.getAppconfigById(id);
+    const row = latest.data.data;
+    if (latest.code !== 0 || row?.id !== id || row.projectId !== projectId || row.environment !== environment) {
+      throw new Error(latest.code !== 0 ? latest.msg : "配置已变更，请刷新后重试");
+    }
+    if (state.publishData.appconfigData.id !== id || state.publishData.projectId !== projectId || state.publishData.environment !== environment) return;
+    const candidate = cloneAppconfig(row);
+    candidate.dllMode = mode;
+    candidate.dllModeValue = value;
+    const disableCompress = mode !== "全部" && candidate.configItems.wpfClient.isCompress === 1;
+    if (disableCompress) candidate.configItems.wpfClient.isCompress = 0;
+    candidate.configItemsJson = JSON.stringify(candidate.configItems);
+    const result = await appconfigDb.updateAppconfig(candidate);
+    if (result.code !== 0 || !result.data) throw new Error(result.msg || "保存失败");
+    const active = state.publishData.appconfigData;
+    if (active.id !== id || state.publishData.projectId !== projectId || state.publishData.environment !== environment) return;
+    active.dllMode = mode;
+    active.dllModeValue = value;
+    if (disableCompress) active.configItems.wpfClient.isCompress = 0;
+    active.configItemsJson = JSON.stringify(active.configItems);
+    for (const { key } of APP_TYPE_ORDER) {
+      if (publishStatus[key] !== "removed") {
+        publishStatus[key] = "pending";
+        publishedAt[key] = "";
+      }
+    }
+    syncInlineEditors();
+    rangeEditing.value = false;
+    markRangeSaved();
+    printInfoLog("程序集范围已变更，请重新获取程序集。", "log-warning");
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : "保存失败，请重试");
+  } finally {
+    rangeSaving.value = false;
+  }
+};
+
+const rangeDllNames = computed(() =>
+  String(state.publishData.appconfigData.dllModeValue || "")
+    .split(/\r?\n|、/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+);
+
+const rangeSummary = computed(() => {
+  const mode = state.publishData.appconfigData.dllMode || "全部";
+  if (mode === "全部") return "全部程序集";
+  if (mode === "当天") return "当天修改";
+  if (mode === "最近3天") return "最近 3 天修改";
+  if (mode === "DLL名称") {
+    const names = rangeDllNames.value;
+    if (names.length === 0) return "未设置条件";
+    const preview = names.slice(0, 2).join("、");
+    return names.length > 2 ? `${preview} 等${names.length}项` : preview;
+  }
+  return showDllMode() || mode;
+});
+
+const rangeDraftSummary = computed(() => {
+  if (rangeDraft.mode === "全部") return "全部程序集";
+  if (rangeDraft.mode === "当天") return "当天修改";
+  if (rangeDraft.mode === "最近3天") return "最近 3 天修改";
+  return rangeSummary.value;
+});
+
+const rangeFullText = computed(() => {
+  const mode = state.publishData.appconfigData.dllMode || "全部";
+  if (mode === "DLL名称") return rangeDllNames.value.length > 0 ? rangeDllNames.value.join("、") : "未设置条件";
+  return showDllMode() || rangeSummary.value;
+});
+
+const rangeDisplayText = computed(() => {
+  const mode = state.publishData.appconfigData.dllMode;
+  if (!mode) return "未设置条件";
+  const text = rangeSummary.value;
+  if (!["日期范围", "TFS", "Git"].includes(mode)) return text;
+  const prefix = `${mode}：`;
+  return (text.startsWith(prefix) ? text.slice(prefix.length) : text === mode ? "" : text) || "未设置条件";
+});
+const hasRangeMode = computed(() => Boolean(state.publishData.appconfigData.dllMode));
+const showVersionLogConfig = computed(() => hasRangeMode.value &&
+  ["TFS", "Git"].includes(state.publishData.appconfigData.dllMode || ""));
+const hasMsBuildConfig = computed(() => Boolean(state.publishData.appconfigData.msBuildPath));
+const baseConfigSummary = computed(() => {
+  const config = state.publishData.appconfigData;
+  if (!config.id || showEmptyAppConfig.value) return "未选择有效配置";
+  const mode = config.buildMode || "未设置获取模式";
+  return `${mode} · ${state.publishData.assemblyOutPath ? "自定义输出目录" : "默认输出目录"}`;
+});
+const rangeDatePreview = computed<string[]>(() => {
+  const dates = inlineDllModeDate.value;
+  if (!dates || dates.length !== 2 || dates.some((date) => !(date instanceof Date) || !Number.isFinite(date.getTime()))) return [];
+  return JSON.parse(serializeDllModeDateRange(dates)) as string[];
+});
+const rangeEditButtonRef = ref<HTMLButtonElement | null>(null);
+const rangeModeSelectRef = ref<{ focus: () => void } | null>(null);
+const openRangeEditor = async () => {
+  startRangeEdit();
+  await nextTick();
+  if (rangeEditing.value && !uiLocked.value) rangeModeSelectRef.value?.focus();
+};
+const finishRangeEditor = async (action: "save" | "cancel") => {
+  const { id, projectId, environment } = state.publishData.appconfigData;
+  if (action === "save") await saveRangeDraft();
+  else cancelRangeEdit();
+  await nextTick();
+  const current = state.publishData.appconfigData;
+  const button = rangeEditButtonRef.value;
+  if (!rangeEditing.value && !uiLocked.value && current.id === id &&
+      state.publishData.projectId === projectId && state.publishData.environment === environment &&
+      button?.isConnected && button.getClientRects().length > 0) button.focus();
 };
 
 const sectionBadgeType = (status: AppSectionLike["status"]): "success" | "danger" | "primary" | "info" =>
@@ -597,6 +880,104 @@ const sectionBadgeText = (section: AppSectionLike): string => {
 const logContentRef = ref();
 const logStore = createLogStore(2000);
 const logPrintInfo = logStore.logs;
+const wpfArchiveDialogVisible = ref(false);
+const wpfArchiveRoot = ref("");
+const wpfArchiveRuns = ref<RunInfo[]>([]);
+const latestWpfArchive = ref<RunInfo | null>(null);
+const selectedWpfArchiveRunId = ref("");
+const selectedWpfArchiveRun = computed(() => wpfArchiveRuns.value.find((run) => run.runId === selectedWpfArchiveRunId.value) ?? null);
+const previousWpfArchiveFiles = computed(() => selectedWpfArchiveRun.value?.files.filter((file) => file.role === "previous") ?? []);
+const candidateWpfArchiveFiles = computed(() => selectedWpfArchiveRun.value?.files.filter((file) => file.role === "candidate") ?? []);
+let wpfArchiveRequest = 0;
+
+const applyWpfArchiveInfo = (info: RunInfo) => {
+  const saved = { ...info, files: info.files.map((file) => ({ ...file })), recoveryPaths: [...info.recoveryPaths] };
+  wpfArchiveRuns.value = [saved, ...wpfArchiveRuns.value.filter((run) => run.runId !== saved.runId)];
+  latestWpfArchive.value = saved;
+  selectedWpfArchiveRunId.value = saved.runId;
+};
+
+const wpfArchiveStatusText = (status: string) => ({
+  inProgress: "执行中",
+  success: "成功",
+  failed: "失败",
+  needsAttention: "需人工处理",
+}[status] ?? status);
+const wpfArchiveStatusTag = (status: string) => ({
+  inProgress: "warning",
+  success: "success",
+  failed: "danger",
+  needsAttention: "danger",
+}[status] ?? "info");
+
+const refreshWpfArchiveRuns = async () => {
+  const request = ++wpfArchiveRequest;
+  const projectId = state.publishData.projectId;
+  const projectName = state.publishData.projectName;
+  const environment = state.publishData.environment;
+  const wpf = state.publishData.appconfigData?.configItems?.wpfClient;
+  const serverId = Number(wpf?.serverId);
+  if (projectId == null || !projectName || !environment || !Number.isSafeInteger(serverId) || serverId <= 0) {
+    wpfArchiveRoot.value = "";
+    wpfArchiveRuns.value = [];
+    latestWpfArchive.value = null;
+    selectedWpfArchiveRunId.value = "";
+    return;
+  }
+
+  try {
+    const outPath = await resolveAssemblyOutPath(projectId, projectName, environment, logStore);
+    const archiveRoot = `${removeSlash(outPath)}/release-archive/WpfClient`;
+    const result = await wpfListArchiveRuns(archiveRoot, serverId);
+    if (request !== wpfArchiveRequest) return;
+    if (result.code !== 0) throw new Error(String(result.data));
+    wpfArchiveRoot.value = archiveRoot;
+    const targetPath = removeSlash(String(wpf?.serverPath ?? "")).replace(/\\/g, "/");
+    wpfArchiveRuns.value = result.data.filter((run) =>
+      run.projectName === projectName
+      && run.environment === environment
+      && removeSlash(run.remotePath).replace(/\\/g, "/") === targetPath
+    );
+    const latest = wpfArchiveRuns.value.find((run) => ["needsAttention", "failed", "inProgress"].includes(run.status))
+      ?? wpfArchiveRuns.value[0]
+      ?? null;
+    latestWpfArchive.value = latest;
+    selectedWpfArchiveRunId.value = latest?.runId ?? "";
+  } catch (error) {
+    if (request !== wpfArchiveRequest) return;
+    wpfArchiveRoot.value = "";
+    wpfArchiveRuns.value = [];
+    latestWpfArchive.value = null;
+    selectedWpfArchiveRunId.value = "";
+    logStore.print(`加载 WpfClient 归档批次失败：${String(error)}`, "log-warning");
+  }
+};
+
+const openWpfArchiveDialog = async () => {
+  await refreshWpfArchiveRuns();
+  wpfArchiveDialogVisible.value = true;
+};
+const selectWpfArchiveRun = (run: RunInfo) => {
+  selectedWpfArchiveRunId.value = run.runId;
+};
+const openWpfArchivePath = async (path: string) => {
+  const result = await cmdInvoke("open_dir", { path });
+  if (result.code !== 0) ElMessage.error(`打开归档目录失败：${String(result.data)}`);
+};
+const toggleWpfArchivePin = async (run: RunInfo) => {
+  const result = await wpfPinArchiveRun({
+    archiveRoot: wpfArchiveRoot.value,
+    serverId: run.serverId,
+    runId: run.runId,
+    pinned: !run.pinned,
+  });
+  if (result.code !== 0 || !result.data) {
+    ElMessage.error(`更新归档保留状态失败：${String(result.data)}`);
+    return;
+  }
+  applyWpfArchiveInfo(result.data);
+  ElMessage.success(result.data.pinned ? "归档批次已固定保留" : "已取消固定保留");
+};
 const generatePublishLog = ref({
   isEnable: true,
   type: "默认",
@@ -675,7 +1056,7 @@ const visibleFunModule = computed(() => {
 // 任一功能模块 loading 中，所有会写入/重载 state.publishData 的入口统一禁用
 // （定时发布执行中一项已随页面级定时逻辑退场：调度器以独立 ctx 执行，不再读取页面 state）
 const uiLocked = computed(
-  () => state.funModule.some((m) => m.loading)
+  () => state.funModule.some((m) => m.loading) || rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || configLoadCount.value > 0
 );
 
 // 功能模块触发
@@ -701,6 +1082,10 @@ const onFunModuleHandle = async (index: number) => {
   );
   if (origIndex < 0) return;
   let title = state.funModule[origIndex].title;
+  if (rangeEditing.value) {
+    ElMessage.warning("请先保存或取消程序集范围编辑");
+    return;
+  }
 
   // 定时发布直接打开对话框，不需要其他逻辑
   if (title === "定时发布") {
@@ -835,6 +1220,10 @@ const onExecDone = () => {
 // 生成发布
 const onGeneratePublish = async () => {
   if (!state.publishData.appconfigData.id) return;
+  if (rangeEditing.value) {
+    ElMessage.warning("请先保存或取消程序集范围编辑");
+    return;
+  }
   // const appConfigResult = await useAppconfigDb().getAppconfigById(
   //   state.publishData.appconfigData.id
   // );
@@ -876,18 +1265,41 @@ const getProjectList = async () => {
 };
 
 // 编辑发布配置信息
-const onOpenAppConfig = async () => {
-  if (!state.publishData.appconfigData.id) return;
-  const appConfigResult = await useAppconfigDb().getAppconfigById(
-    state.publishData.appconfigData.id
-  );
-  if (appConfigResult.code !== 0) return;
-  appconfigDialogRef.value.openDialog("edit", appConfigResult.data.data);
+const onOpenAppConfig = async (requestedMode?: string) => {
+  if (uiLocked.value || showEmptyAppConfig.value) return;
+  const current = state.publishData.appconfigData;
+  const id = current.id;
+  if (!id) return;
+  const projectId = state.publishData.projectId;
+  const environment = state.publishData.environment;
+  if (current.projectId !== projectId || current.environment !== environment) return;
+  configDialogOpening.value = true;
+  try {
+    const result = await appconfigDb.getAppconfigById(id);
+    const row = result.data.data;
+    if (result.code !== 0 || row?.id !== id || row.projectId !== projectId || row.environment !== environment) {
+      throw new Error(result.code !== 0 ? result.msg : "配置已变更，请刷新后重试");
+    }
+    if (state.publishData.appconfigData.id !== id || state.publishData.projectId !== projectId || state.publishData.environment !== environment) return;
+    const candidate = cloneAppconfig(row);
+    if ((requestedMode === "TFS" || requestedMode === "Git") && requestedMode !== candidate.dllMode) {
+      candidate.dllMode = requestedMode;
+      candidate.dllModeValue = "";
+      if (candidate.configItems.wpfClient.isCompress === 1) candidate.configItems.wpfClient.isCompress = 0;
+      candidate.configItemsJson = JSON.stringify(candidate.configItems);
+    }
+    await appconfigDialogRef.value.openDialog("edit", candidate);
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : "打开配置失败，请重试");
+  } finally {
+    configDialogOpening.value = false;
+  }
 };
 
 // 获取默认项目
 // 获取默认项目并恢复环境
 const getProjectDefault = async (options?: { keepCurrentEnvironment?: boolean }) => {
+  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value) return;
   if (isRefreshingProjectDefault.value) return;
   isRefreshingProjectDefault.value = true;
   try {
@@ -962,22 +1374,42 @@ const onAppConfigEnvChange = (newEnv: number) => {
 
 // 获取发布的应用程序配置
 const getPublishAppconfigs = async () => {
-  let dataResult = await appconfigDb.getPublishAppconfigs(
-    state.publishData.projectId,
-    state.publishData.environment
-  );
-  showEmptyAppConfig.value = true;
-  if (dataResult.code == 0 && dataResult.data.data && dataResult.data.data.id) {
-    Object.assign(state.publishData.appconfigData, dataResult.data.data);
-    showEmptyAppConfig.value = false;
-  } else {
-    state.publishData.appconfigData = getDefaultSubObject(
-      state.publishData.appconfigData
-    );
+  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value) return;
+  const request = ++configLoadSequence;
+  const projectId = state.publishData.projectId;
+  const environment = state.publishData.environment;
+  configLoadCount.value++;
+  rangeEditing.value = false;
+  clearRangeSaved();
+  try {
+    const result = await appconfigDb.getPublishAppconfigs(projectId, environment);
+    if (request !== configLoadSequence || state.publishData.projectId !== projectId || state.publishData.environment !== environment) return;
+    if (result.code !== 0) throw new Error(result.msg || "加载发布配置失败");
+    const config = result.data.data;
+    showEmptyAppConfig.value = true;
+    if (config?.id && config.projectId === projectId && config.environment === environment) {
+      Object.assign(state.publishData.appconfigData, config);
+      showEmptyAppConfig.value = false;
+    } else {
+      state.publishData.appconfigData = getDefaultSubObject(state.publishData.appconfigData);
+    }
+    syncInlineEditors();
+    // 状态徽标重置唯一收口：所有配置重载路径（默认项目/刷新/切项目/切环境/对话框与向导 refresh）都经过这里
+    resetPublishStatus();
+  } catch (error) {
+    if (request === configLoadSequence && state.publishData.projectId === projectId && state.publishData.environment === environment) {
+      showEmptyAppConfig.value = true;
+      state.publishData.appconfigData = getDefaultSubObject(state.publishData.appconfigData);
+      syncInlineEditors();
+      resetPublishStatus();
+      ElMessage.error(error instanceof Error ? error.message : "加载发布配置失败");
+    }
+  } finally {
+    configLoadCount.value--;
+    if (request === configLoadSequence && state.publishData.projectId === projectId && state.publishData.environment === environment) {
+      await refreshWpfArchiveRuns();
+    }
   }
-  syncInlineEditors();
-  // 状态徽标重置唯一收口：所有配置重载路径（默认项目/刷新/切项目/切环境/对话框与向导 refresh）都经过这里
-  resetPublishStatus();
 };
 
 // 保存环境选择到本地存储
@@ -1004,7 +1436,8 @@ const restoreEnvironmentFromStorage = (projectId: number): number | null => {
 
 // 显示dll获取方式
 const showDllMode = () => {
-  let modelName = state.publishData.appconfigData.dllMode;
+  let modelName = state.publishData.appconfigData.dllMode || "";
+  if (!modelName) return "";
   if (modelName == "日期范围") {
     // 解析失败仅展示模式名（safeJsonParse 已输出告警日志），不再以异常打断渲染
     const dllModeArr = safeJsonParse<string[] | null>(
@@ -1013,19 +1446,20 @@ const showDllMode = () => {
     );
     if (dllModeArr && dllModeArr.length >= 2) {
       modelName += `：${dllModeArr[0]} ~ ${dllModeArr[1]}`;
+    } else {
+      modelName += "：未设置条件";
     }
   } else if (modelName == "TFS") {
     const selectTfsItem = safeJsonParse<SelectTfsType | null>(
       state.publishData.appconfigData.dllModeValue,
       null
     );
-    if (selectTfsItem) {
-      modelName += `：${selectTfsItem.tfsName}；${selectTfsItem.selectModel}：${selectTfsItem.selectValue[0].value} ~ `;
-      if (selectTfsItem.selectValue[1].value) {
-        modelName += `${selectTfsItem.selectValue[1].value}`;
-      } else {
-        modelName += "latest";
-      }
+    const start = selectTfsItem?.selectValue?.[0]?.value;
+    const end = selectTfsItem?.selectValue?.[1]?.value || "latest";
+    if (selectTfsItem?.tfsName && selectTfsItem.selectModel && start) {
+      modelName += `：${selectTfsItem.tfsName}；${selectTfsItem.selectModel}：${start} ~ ${end}`;
+    } else {
+      modelName += "：未设置条件";
     }
   }
   else if (modelName == "Git") {
@@ -1033,26 +1467,28 @@ const showDllMode = () => {
       state.publishData.appconfigData.dllModeValue,
       null
     );
-    if (selectGitItem) {
-      modelName += `：${selectGitItem.gitName}；${selectGitItem.selectModel}：${selectGitItem.selectValue[0].value} ~ `;
-      if (selectGitItem.selectValue[1].value) {
-        modelName += `${selectGitItem.selectValue[1].value}`;
-      } else {
-        modelName += "latest";
-      }
+    const start = selectGitItem?.selectValue?.[0]?.value;
+    const end = selectGitItem?.selectValue?.[1]?.value || "latest";
+    if (selectGitItem?.gitName && selectGitItem.selectModel && start) {
+      modelName += `：${selectGitItem.gitName}；${selectGitItem.selectModel}：${start} ~ ${end}`;
+    } else {
+      modelName += "：未设置条件";
     }
   }
   else if (modelName == "DLL名称") {
-    const lines = String(state.publishData.appconfigData.dllModeValue || "").split(/\n|、/);
-    const firstLine = lines[0]?.trim() || "";
-    const more = lines.length > 1 ? ` 等${lines.length}个` : "";
-    modelName += `：${firstLine}${more}`;
+    const lines = rangeDllNames.value;
+    if (lines.length === 0) return `${modelName}：未设置条件`;
+    const preview = lines.slice(0, 2).join("、");
+    const more = lines.length > 2 ? ` 等${lines.length}项` : "";
+    modelName += `：${preview}${more}`;
   }
   return modelName;
 };
 
 // 项目切换
 const onProjectChange = async (val: number) => {
+  rangeEditing.value = false;
+  clearRangeSaved();
   let projectObj = projectList.value?.find((item) => item.id === val);
   if (projectObj) {
     state.publishData.projectName = String(projectObj.name);
@@ -1062,6 +1498,7 @@ const onProjectChange = async (val: number) => {
 
     // 从数据库查该项目有哪些环境有配置
     const detectedEnvironments = await queryAvailableEnvironments(val);
+    if (state.publishData.projectId !== val) return;
     availableEnvironments.value = detectedEnvironments;
 
     // 恢复环境：优先用缓存（需有对应配置），否则取第一个有配置的环境
@@ -1080,6 +1517,8 @@ const onProjectChange = async (val: number) => {
 
 // 环境切换
 const onEnvironmentChange = async (val: number) => {
+  rangeEditing.value = false;
+  clearRangeSaved();
   console.log('=== 环境切换事件触发 ===');
   console.log('  - 新项目ID:', state.publishData.projectId);
   console.log('  - 新环境值:', val);
@@ -1156,17 +1595,22 @@ onMounted(() => {
 
 onUnmounted(() => {
   mittBus.off("settingsChanged", reloadSettings);
+  clearRangeSaved();
+});
+
+onDeactivated(() => {
+  clearRangeSaved();
 });
 
 onActivated(async () => {
   console.log('=== onActivated 被调用 ===');
-  // 每次进入页面都重新查询默认项目并恢复环境（定时任务已由全局调度器独立 ctx 执行，与页面状态解耦）
-  await getProjectDefault();
-
   if (uiLocked.value) {
     console.log("当前模块正在加载中…");
     return;
   }
+
+  // 每次进入页面都重新查询默认项目并恢复环境（定时任务已由全局调度器独立 ctx 执行，与页面状态解耦）
+  await getProjectDefault();
 
   reloadSettings();
 });
@@ -1224,46 +1668,6 @@ $homeNavLengh: 8;
           text-align: center;
           background-color: #fbfbfb;
           padding: 10px 0px;
-        }
-
-        .card-item-appconfig {
-          width: 100%;
-          margin-top: 15px;
-
-          .table-appconfig {
-            width: 100%;
-            border-collapse: collapse;
-
-            tr {
-              th {
-                background-color: #fbfbfb;
-                font-weight: 500;
-                text-align: right;
-                font-size: 14px;
-                width: 110px;
-                padding: 10px 5px;
-                border: 1px solid #eeeeee;
-              }
-
-              td {
-                font-size: 14px;
-                text-align: left;
-                padding: 0px 5px;
-                border: 1px solid #eeeeee;
-                word-wrap: break-word;
-                word-break: break-all;
-
-                .t-link-path {
-                  text-decoration: none;
-                  color: #303133;
-                }
-
-                .t-link-path:hover {
-                  text-decoration: underline;
-                }
-              }
-            }
-          }
         }
 
         .base-config-collapse,
@@ -1522,34 +1926,85 @@ $homeNavLengh: 8;
     }
   }
 
-  .section-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    background: var(--el-color-primary-light-9);
-    border: 1px solid var(--el-color-primary-light-7);
-    border-radius: 4px;
-    padding: 8px 12px;
-    margin-bottom: 10px;
-    font-size: 13px;
-    color: var(--el-color-primary);
-
-    .section-toolbar-grow {
-      flex: 1;
-    }
-  }
-
-  .inline-edit-cell {
-    display: flex;
-    gap: 8px;
-    align-items: flex-start;
-    flex-wrap: wrap;
-
-    .inline-tfs-summary {
-      color: var(--el-text-color-secondary);
+	  .section-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      padding: 8px 0;
+      margin-bottom: 10px;
       font-size: 13px;
-      align-self: center;
+      background: transparent;
+      border: 0;
+      border-top: 1px solid var(--el-border-color-lighter);
+      color: var(--el-text-color-regular);
     }
-  }
-}
-</style>
+
+    .section-toolbar-count {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .section-toolbar-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+      max-width: 100%;
+      margin-left: auto;
+
+      :deep(.el-button + .el-button) {
+        margin-left: 0;
+      }
+
+      :deep(.el-button.is-disabled) {
+        color: var(--el-text-color-disabled);
+        border-color: var(--el-border-color-lighter);
+        background: var(--el-fill-color-blank);
+      }
+    }
+
+	}
+
+.assembly-range { margin: 8px 0; padding: 0; }
+.assembly-range-header { display: flex; align-items: center; gap: 8px; min-height: 20px; line-height: 20px; }
+.assembly-range-header > :first-child { flex: 1; font-size: 14px; font-weight: 600; }
+.assembly-range-header button,
+.assembly-range-summary { border: 0; background: transparent; font: inherit; color: var(--el-text-color-regular); cursor: pointer; }
+.assembly-range-header button { padding: 0 4px; line-height: 20px; flex-shrink: 0; }
+.assembly-range-summary { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 24px; margin-top: 4px; padding: 0; text-align: left; }
+.assembly-range-summary .range-mode-tag { flex-shrink: 0; padding: 1px 6px; line-height: 20px; border-radius: 3px; background: var(--el-fill-color-light); font-size: 12px; }
+.assembly-range-summary .range-summary-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 24px; }
+.assembly-range-header button:focus-visible,
+.assembly-range-summary:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
+.assembly-range-header button:disabled,
+.assembly-range-summary:disabled { color: var(--el-text-color-disabled); cursor: not-allowed; }
+.assembly-range-editor { display: flex; flex-direction: column; align-items: stretch; gap: 8px; margin-top: 8px; min-width: 0; }
+.assembly-range-mode-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.assembly-range-mode-row > label { flex-shrink: 0; }
+.assembly-range-mode { flex: 1; width: 100%; min-width: 0; }
+.assembly-range-value { min-width: 0; }
+.assembly-range-value .assembly-range-hint { overflow-wrap: anywhere; }
+.assembly-range-value :deep(.el-date-editor.el-input__wrapper) { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.assembly-range-value :deep(.el-range-input) { min-width: 0; flex: 1 1 0; }
+.assembly-range-value :deep(.el-range-separator) { flex: 0 0 auto; }
+.range-date-preview { font-size: 12px; line-height: 20px; color: var(--el-text-color-secondary); overflow-wrap: anywhere; }
+.assembly-range-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.assembly-range-footer > .assembly-range-hint { flex: 1 1 160px; font-size: 12px; color: var(--el-text-color-secondary); }
+.assembly-range-actions { display: flex; gap: 8px; margin-left: auto; flex-shrink: 0; }
+.base-config-fields { display: flex; flex-wrap: wrap; gap: 12px 16px; padding: 8px 0 12px; }
+.base-config-field { flex: 1 1 calc(50% - 8px); min-width: min(100%, 220px); max-width: 100%; }
+.base-config-field.is-full { flex-basis: 100%; min-width: 0; }
+.base-config-field > .field-label { display: block; color: var(--el-text-color-secondary); line-height: 20px; margin-bottom: 4px; }
+.base-config-field :deep(.el-select) { width: 100%; }
+.base-config-path { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 24px; }
+.base-config-path.is-link { width: 100%; padding: 0; border: 0; background: transparent; text-align: left; font: inherit; line-height: 24px; color: var(--el-color-primary); cursor: pointer; }
+.base-config-path.is-link:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
+.base-config-checks { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.base-config-checks :deep(.el-checkbox) { margin-right: 0; }
+.base-config-title { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+.base-config-title > :first-child { flex-shrink: 0; }
+.base-config-title-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); font-size: 12px; }
+.base-config-collapse :deep(.el-collapse-item__header) { height: auto; min-height: 40px; line-height: 20px; padding: 2px 0; }
+.base-config-collapse :deep(.el-collapse-item__content) { padding-bottom: 0; }
+	</style>
