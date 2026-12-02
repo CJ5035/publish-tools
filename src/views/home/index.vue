@@ -445,6 +445,7 @@ import {
   type Ref,
 } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Refresh, CircleClose, EditPen, VideoPause, VideoPlay, Close, CircleCheck, Download } from "@element-plus/icons-vue";
 import { useRouter } from "vue-router";
 import { useProjectDb } from "@/database/project/index";
@@ -461,6 +462,8 @@ import { useSettingsDb } from "@/database/settings/index";
 import { loadPublishSettings } from "@/utils/publishSettings";
 import { safeJsonParse } from "@/utils/safeJsonParse";
 import { pullLatestCode } from "@/utils/sourceControl";
+import { takePendingMcpAction, getLastErrorLog } from "@/utils/mcpPending";
+import { normalizeWpfClientServer } from "@/utils/wpfClientConfig";
 import {
   buildAppSections,
   filterAppconfigForDialog,
@@ -482,6 +485,7 @@ import {
   createPublishSignal,
   createStatusCtl,
   cloneAppconfig,
+  createGeneratePublishLogState,
   type PublishContext,
 } from "@/composables/publishFlowSupport";
 import { usePublishSchedulerStore } from "@/stores/publishScheduler";
@@ -537,6 +541,8 @@ const basicConfigSaving = ref(false);
 const configDialogOpening = ref(false);
 const configLoadCount = ref(0);
 const pullingCode = ref(false);
+const mcpRunning = ref(false);
+let projectDefaultPromise: Promise<void> | null = null;
 let configLoadSequence = 0;
 // 环境显隐：仅展示当前项目已配置的环境（探测结果复用，替代 onProjectChange/getProjectDefault 里的重复循环）
 const ENV_LABELS: ReadonlyArray<{ value: number; label: string }> = [
@@ -1069,7 +1075,7 @@ const visibleFunModule = computed(() => {
 // 任一功能模块 loading 中，所有会写入/重载 state.publishData 的入口统一禁用
 // （定时发布执行中一项已随页面级定时逻辑退场：调度器以独立 ctx 执行，不再读取页面 state）
 const uiLocked = computed(
-  () => state.funModule.some((m) => m.loading) || rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || configLoadCount.value > 0 || pullingCode.value
+  () => state.funModule.some((m) => m.loading) || rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || configLoadCount.value > 0 || pullingCode.value || mcpRunning.value
 );
 
 // 功能模块触发
@@ -1341,68 +1347,74 @@ const onOpenAppConfig = async (requestedMode?: string) => {
 // 获取默认项目
 // 获取默认项目并恢复环境
 const getProjectDefault = async (options?: { keepCurrentEnvironment?: boolean }) => {
-  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || pullingCode.value) return;
+  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || pullingCode.value || mcpRunning.value) return;
   if (isRefreshingProjectDefault.value) return;
   isRefreshingProjectDefault.value = true;
-  try {
-    await getProjectList();
-    await nextTick();
-    let dataResult = await projectDb.getProjectDefault();
-    if (dataResult.code == 0 && dataResult.data.data?.id) {
-      const projectId = dataResult.data.data.id;
+  let task: Promise<void> | null = null;
+  task = (async () => {
+    try {
+      await getProjectList();
+      await nextTick();
+      let dataResult = await projectDb.getProjectDefault();
+      if (dataResult.code == 0 && dataResult.data.data?.id) {
+        const projectId = dataResult.data.data.id;
 
-      console.log('=== getProjectDefault 开始执行 ===');
-      console.log('  - 默认项目ID:', projectId);
+        console.log('=== getProjectDefault 开始执行 ===');
+        console.log('  - 默认项目ID:', projectId);
 
-      // 更新项目信息
-      state.publishData.projectId = projectId;
-      state.publishData.projectName = String(dataResult.data.data.name);
-      state.publishData.assemblyOutPath = dataResult.data.data.assemblyOutPath
-        ? String(dataResult.data.data.assemblyOutPath)
-        : "";
+        // 更新项目信息
+        state.publishData.projectId = projectId;
+        state.publishData.projectName = String(dataResult.data.data.name);
+        state.publishData.assemblyOutPath = dataResult.data.data.assemblyOutPath
+          ? String(dataResult.data.data.assemblyOutPath)
+          : "";
 
-      // 查询该项目有哪些环境配置
-      const detected = await queryAvailableEnvironments(projectId);
-      availableEnvironments.value = detected;
-      const detectedEnvironments = detected;
+        // 查询该项目有哪些环境配置
+        const detected = await queryAvailableEnvironments(projectId);
+        availableEnvironments.value = detected;
+        const detectedEnvironments = detected;
 
-      console.log('  - 可用环境配置:', detectedEnvironments);
+        console.log('  - 可用环境配置:', detectedEnvironments);
 
-      // 决定使用哪个环境
-      let targetEnvironment = 1; // 默认 Dev
-      const currentEnvironment = state.publishData.environment;
+        // 决定使用哪个环境
+        let targetEnvironment = 1; // 默认 Dev
+        const currentEnvironment = state.publishData.environment;
 
-      if (options?.keepCurrentEnvironment && detectedEnvironments.includes(currentEnvironment)) {
-        targetEnvironment = currentEnvironment;
-        console.log('  >>> 保持当前环境:', currentEnvironment);
-      } else {
-        // 1. 先尝试恢复 localStorage 中保存的环境
-        const savedEnvironment = restoreEnvironmentFromStorage(projectId);
-        if (savedEnvironment && detectedEnvironments.includes(savedEnvironment)) {
-          // 保存的环境存在且有配置
-          targetEnvironment = savedEnvironment;
-          console.log('  >>> 恢复保存的环境:', savedEnvironment);
-        } else if (detectedEnvironments.length > 0) {
-          // 2. 如果保存的环境不可用，找第一个有配置的环境
-          // 优先级：Dev(1) > Uat(2) > Pro(3) > Other(4)
-          detectedEnvironments.sort((a, b) => a - b);
-          targetEnvironment = detectedEnvironments[0];
-          console.log('  >>> 保存的环境不可用，使用第一个有配置的环境:', targetEnvironment);
+        if (options?.keepCurrentEnvironment && detectedEnvironments.includes(currentEnvironment)) {
+          targetEnvironment = currentEnvironment;
+          console.log('  >>> 保持当前环境:', currentEnvironment);
         } else {
-          console.log('  >>> 该项目没有任何环境配置，使用默认 Dev');
+          // 1. 先尝试恢复 localStorage 中保存的环境
+          const savedEnvironment = restoreEnvironmentFromStorage(projectId);
+          if (savedEnvironment && detectedEnvironments.includes(savedEnvironment)) {
+            // 保存的环境存在且有配置
+            targetEnvironment = savedEnvironment;
+            console.log('  >>> 恢复保存的环境:', savedEnvironment);
+          } else if (detectedEnvironments.length > 0) {
+            // 2. 如果保存的环境不可用，找第一个有配置的环境
+            // 优先级：Dev(1) > Uat(2) > Pro(3) > Other(4)
+            detectedEnvironments.sort((a, b) => a - b);
+            targetEnvironment = detectedEnvironments[0];
+            console.log('  >>> 保存的环境不可用，使用第一个有配置的环境:', targetEnvironment);
+          } else {
+            console.log('  >>> 该项目没有任何环境配置，使用默认 Dev');
+          }
         }
+
+        state.publishData.environment = targetEnvironment;
+
+        console.log('=== getProjectDefault 执行完毕 ===');
+        console.log('  - projectId:', state.publishData.projectId);
+        console.log('  - environment:', state.publishData.environment);
       }
-
-      state.publishData.environment = targetEnvironment;
-
-      console.log('=== getProjectDefault 执行完毕 ===');
-      console.log('  - projectId:', state.publishData.projectId);
-      console.log('  - environment:', state.publishData.environment);
+      await getPublishAppconfigs();
+    } finally {
+      isRefreshingProjectDefault.value = false;
+      if (projectDefaultPromise === task) projectDefaultPromise = null;
     }
-    await getPublishAppconfigs();
-  } finally {
-    isRefreshingProjectDefault.value = false;
-  }
+  })();
+  projectDefaultPromise = task;
+  return task;
 };
 
 // 应用配置弹框环境变更
@@ -1416,7 +1428,7 @@ const onAppConfigEnvChange = (newEnv: number) => {
 
 // 获取发布的应用程序配置
 const getPublishAppconfigs = async () => {
-  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || pullingCode.value) return;
+  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || pullingCode.value || mcpRunning.value) return;
   const request = ++configLoadSequence;
   const projectId = state.publishData.projectId;
   const environment = state.publishData.environment;
@@ -1624,6 +1636,214 @@ const copyLogs = async () => {
   }
 };
 
+// 将 Rust MCP 下发的 snake_case 应用配置规范化为 RowAppconfigType
+const normalizeMcpAppconfig = (raw: Record<string, any>): RowAppconfigType => {
+  const configItemsJson = String(raw.configItemsJson ?? raw.config_items_json ?? "");
+  const parsedItems = (raw.configItems ?? safeJsonParse<ConfigItemsType | null>(configItemsJson, null)) as ConfigItemsType;
+  if (parsedItems?.wpfClient) {
+    normalizeWpfClientServer(parsedItems.wpfClient);
+  }
+  return {
+    id: raw.id ?? null,
+    projectId: raw.projectId ?? raw.project_id ?? null,
+    projectName: String(raw.projectName ?? raw.project_name ?? ""),
+    environment: Number(raw.environment ?? 1),
+    msBuildPath: String(raw.msBuildPath ?? raw.ms_build_path ?? ""),
+    dllMode: String(raw.dllMode ?? raw.dll_mode ?? ""),
+    dllModeValue: String(raw.dllModeValue ?? raw.dll_mode_value ?? ""),
+    buildMode: String(raw.buildMode ?? raw.build_mode ?? "Debug"),
+    configItemsJson,
+    configItems: parsedItems,
+  };
+};
+
+// MCP 动作桥接执行器（仅处理非 restoreBackup 动作，使用独立隔离 PublishContext）
+const onMcpAction = async (payload?: Record<string, any>) => {
+  if (!payload || !payload.action || payload.action === "restoreBackup") return;
+  const requestId = String(payload.request_id ?? "");
+  if (!requestId) return;
+
+  // 1. 先检查 uiLocked：若页面正在手动操作/加载默认配置，返回 code=2 让队列 30s 后重试
+  if (uiLocked.value) {
+    await cmdInvoke("mcp_action_result", {
+      requestId,
+      success: false,
+      message: "当前有任务执行中，请稍后重试",
+      code: 2,
+    });
+    return;
+  }
+
+  // 2. 解析目标应用配置（showEmptyAppConfig 仅限制 !payload.appconfig 的界面回退分支）
+  const targetAppconfig = payload.appconfig
+    ? normalizeMcpAppconfig(payload.appconfig)
+    : (showEmptyAppConfig.value ? null : state.publishData.appconfigData);
+  if (!targetAppconfig?.id) {
+    await cmdInvoke("mcp_action_result", {
+      requestId,
+      success: false,
+      message: "未获取到要发布的应用配置",
+      code: null,
+    });
+    return;
+  }
+
+  // 3. 发布类动作申请项目+环境调度互斥锁；仅在 tryLock 成功时记录 heldKey 以便 finally 释放
+  const targetProjectId = targetAppconfig.projectId ?? state.publishData.projectId ?? null;
+  const targetProjectName = targetAppconfig.projectName || state.publishData.projectName || "";
+  const targetEnv = Number(targetAppconfig.environment ?? state.publishData.environment ?? 1);
+  const needsPublishLock = payload.action === "oneClickPublish" || payload.action === "manualPublish";
+  let heldKey: { projectId: number | null; environment: number } | null = null;
+  if (needsPublishLock) {
+    if (!schedulerStore.tryLock(targetProjectId, targetEnv)) {
+      await cmdInvoke("mcp_action_result", {
+        requestId,
+        success: false,
+        message: "当前项目该环境已有任务执行中",
+        code: 2,
+      });
+      return;
+    }
+    heldKey = { projectId: targetProjectId, environment: targetEnv };
+  }
+
+  let success = false;
+  let message = "执行失败";
+  let code: number | null = null;
+  let heartbeatTimer: number | null = null;
+  let unlistenStop: UnlistenFn | null = null;
+  mcpRunning.value = true;
+
+  try {
+    heartbeatTimer = window.setInterval(() => {
+      void cmdInvoke("mcp_action_progress", { requestId });
+    }, 30000);
+
+    unlistenStop = await listen("mcp-action-stop", () => {
+      if (manualCtx.value) {
+        manualCtx.value.signal.stopped = true;
+        manualCtx.value.signal.resumeResolve?.();
+      }
+    });
+
+    await loadPublishSettings();
+
+    const freshPendingMap: PublishStatusMap = {
+      webApiHost: "pending",
+      webClient: "pending",
+      scheduleServer: "pending",
+      wpfClient: "pending",
+      spcMonitor: "pending",
+    };
+    const freshPublishedAt: Record<AppTypeKey, string> = {
+      webApiHost: "",
+      webClient: "",
+      scheduleServer: "",
+      wpfClient: "",
+      spcMonitor: "",
+    };
+
+    const ctx: PublishContext = {
+      projectId: targetProjectId,
+      projectName: targetProjectName,
+      environment: targetEnv,
+      isScheduled: false,
+      isMcp: true,
+      appconfig: cloneAppconfig(targetAppconfig),
+      assemblyOutPath: "",
+      logger: logStore,
+      signal: createPublishSignal(),
+      status: createStatusCtl(freshPendingMap, freshPublishedAt),
+      generatePublishLog: createGeneratePublishLogState(),
+      confirmBeforeUpload: undefined,
+      deployRecorder: null,
+    };
+
+    onRemoveLogs();
+    initLogs(ctx);
+    manualCtx.value = ctx;
+    ctx.assemblyOutPath = await resolveAssemblyOutPath(ctx.projectId, ctx.projectName, ctx.environment, ctx.logger);
+
+    let ok = false;
+    let validationFailed = false;
+    if (
+      payload.action === "oneClickPublish" ||
+      payload.action === "getApplicationAssemblys" ||
+      payload.action === "manualPublish"
+    ) {
+      if (!(await validateTfsLocalPath(ctx))) {
+        validationFailed = true;
+        ok = false;
+      }
+    }
+
+    if (!validationFailed) {
+      switch (payload.action) {
+        case "oneClickPublish":
+          ok = await oneClickPublishing(ctx);
+          break;
+        case "pullLatestCode":
+          ok = (await pullLatestCode(ctx.appconfig, { log: (m, t) => ctx.logger.print(m, t ?? "log-info") })).code === 0;
+          break;
+        case "buildProjects":
+          ok = await buildProjects(ctx);
+          break;
+        case "getApplicationAssemblys":
+          ok = await getApplicationAssemblys(ctx);
+          break;
+        case "manualPublish":
+          ok = await projectPublish(ctx);
+          break;
+        default:
+          ok = false;
+          message = `不支持的 MCP 动作：${String(payload.action)}`;
+          break;
+      }
+    }
+
+    if (ok === true) {
+      success = true;
+      message = "执行成功";
+    } else {
+      success = false;
+      if (message === "执行失败") {
+        message = getLastErrorLog(logStore.logs.value, "执行失败");
+      }
+    }
+  } catch (e: any) {
+    success = false;
+    if (e?.message === "PUBLISH_STOPPED") {
+      printInfoLog("发布已停止.", "log-warning");
+      message = "发布已停止";
+    } else {
+      message = String(e?.message ?? e);
+      printInfoLog(`MCP 动作执行异常：${message}`, "log-error");
+    }
+  } finally {
+    if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
+    unlistenStop?.();
+    unlistenStop = null;
+    if (heldKey) schedulerStore.release(heldKey.projectId, heldKey.environment);
+    mcpRunning.value = false;
+  }
+
+  await cmdInvoke("mcp_action_result", { requestId, success, message, code: code ?? null });
+};
+
+const consumePendingMcpAction = async () => {
+  if (projectDefaultPromise) {
+    try {
+      await projectDefaultPromise;
+    } catch {
+      // 忽略初始化异常，由后续逻辑兜底
+    }
+  }
+  const pending = takePendingMcpAction((p) => p.action !== "restoreBackup");
+  if (pending) {
+    await onMcpAction(pending);
+  }
+};
+
 // 页面加载完时
 onBeforeMount(async () => {
   console.log('=== onBeforeMount 被调用 ===');
@@ -1633,10 +1853,13 @@ onBeforeMount(async () => {
 onMounted(() => {
   reloadSettings();
   mittBus.on("settingsChanged", reloadSettings);
+  mittBus.on("mcp-action", onMcpAction);
+  void consumePendingMcpAction();
 });
 
 onUnmounted(() => {
   mittBus.off("settingsChanged", reloadSettings);
+  mittBus.off("mcp-action", onMcpAction);
   clearRangeSaved();
 });
 
@@ -1646,15 +1869,21 @@ onDeactivated(() => {
 
 onActivated(async () => {
   console.log('=== onActivated 被调用 ===');
-  if (uiLocked.value) {
-    console.log("当前模块正在加载中…");
-    return;
+  if (projectDefaultPromise) {
+    try {
+      await projectDefaultPromise;
+    } catch {
+      // 忽略初始化异常
+    }
   }
-
-  // 每次进入页面都重新查询默认项目并恢复环境（定时任务已由全局调度器独立 ctx 执行，与页面状态解耦）
-  await getProjectDefault();
-
-  reloadSettings();
+  if (!uiLocked.value) {
+    // 每次进入页面都重新查询默认项目并恢复环境（定时任务已由全局调度器独立 ctx 执行，与页面状态解耦）
+    await getProjectDefault();
+    reloadSettings();
+  } else {
+    console.log("当前模块正在加载中…");
+  }
+  void consumePendingMcpAction();
 });
 </script>
 

@@ -185,7 +185,7 @@ export async function commitWpfRelease(
     return result;
   };
   const logScheduledResult = (result: PromotionResult) => {
-    if (ctx.isScheduled) {
+    if (ctx.isScheduled || ctx.isMcp) {
       ctx.logger.print(
         redactCredentials(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=${result.status}；原因=${result.message}${result.recoveryPaths.length ? `；恢复路径=${result.recoveryPaths.join("、")}` : ""}`),
         result.status === "success" ? "log-success" : "log-error"

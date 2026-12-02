@@ -28,7 +28,9 @@ import {
   nextTick,
   watch,
 } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { setPendingMcpAction } from "@/utils/mcpPending";
 import { useI18n } from "vue-i18n";
 import { storeToRefs } from "pinia";
 import { useTagsViewRoutes } from "@/stores/tagsViewRoutes";
@@ -61,6 +63,9 @@ const layoutUpgradeRef = ref();
 const { messages, locale } = useI18n();
 const setingsRef = ref();
 const route = useRoute();
+const router = useRouter();
+let unlistenMcp: UnlistenFn | null = null;
+let disposed = false;
 const stores = useTagsViewRoutes();
 const storesThemeConfig = useThemeConfig();
 const { themeConfig } = storeToRefs(storesThemeConfig);
@@ -124,9 +129,25 @@ const onDownloadFinished = () => {
 };
 
 // 页面加载完时
-onMounted(() => {
+onMounted(async () => {
   // 启动全局定时发布调度器（脱离页面存活，30s 扫描到期任务）
   usePublishSchedulerStore().start();
+  const unlisten = await listen<Record<string, any>>("mcp-action", async (event) => {
+    const payload = event.payload;
+    if (!payload || !payload.action) return;
+    const targetPath = payload.action === "restoreBackup" ? "/backups" : "/home";
+    if (route.path !== targetPath) {
+      setPendingMcpAction(payload);
+      await router.push(targetPath);
+      return;
+    }
+    mittBus.emit("mcp-action", payload);
+  });
+  if (disposed) {
+    unlisten();
+  } else {
+    unlistenMcp = unlisten;
+  }
   nextTick(() => {
     // 初始化窗口标题（启动时 route watch 尚未触发，标题默认不含版本号）
     other.useTitle();
@@ -147,6 +168,9 @@ onMounted(() => {
 });
 // 页面销毁时，关闭监听布局配置/i18n监听
 onUnmounted(() => {
+  disposed = true;
+  unlistenMcp?.();
+  unlistenMcp = null;
   mittBus.off("openSetingsDrawer", () => {});
 });
 // 监听路由的变化，设置网站标题

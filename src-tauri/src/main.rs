@@ -48,6 +48,23 @@ fn get_mcp_status() -> String {
     SmomPublish::config::get_mcp_status()
 }
 
+/// 前端回传 MCP 动作执行结果
+#[tauri::command]
+fn mcp_action_result(
+    request_id: String,
+    success: bool,
+    message: String,
+    code: Option<i32>,
+) -> bool {
+    SmomPublish::mcp::bridge::complete(&request_id, success, message, code)
+}
+
+/// 前端上报 MCP 动作心跳进度
+#[tauri::command]
+fn mcp_action_progress(request_id: String) -> bool {
+    SmomPublish::mcp::bridge::progress(&request_id)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_http::init())
@@ -84,6 +101,9 @@ fn main() {
             // 初始化 MCP Server 管理（按配置启动；后续配置变更通过 update_mcp_config 动态启停）
             SmomPublish::mcp::manager::init(app.handle());
 
+            // 启动 MCP 发布任务串行队列 worker
+            SmomPublish::mcp::queue::start(app.handle().clone());
+
             // 开机自启（--autostart）场景：静默驻留系统托盘，不显示主窗口
             if std::env::args().any(|arg| arg == "--autostart") {
                 if let Some(window) = app.get_webview_window("main") {
@@ -102,6 +122,8 @@ fn main() {
             get_mcp_config,
             update_mcp_config,
             get_mcp_status,
+            mcp_action_result,
+            mcp_action_progress,
             file_module::exists,
             file_module::create_dir,
             file_module::open_dir,

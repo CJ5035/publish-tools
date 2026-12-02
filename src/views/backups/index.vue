@@ -104,11 +104,15 @@
 </template>
 
 <script setup lang="ts" name="backups">
-import { ref, reactive, onBeforeMount, defineAsyncComponent } from "vue";
+import { ref, reactive, onBeforeMount, onMounted, onActivated, onUnmounted, nextTick, defineAsyncComponent } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import _ from "lodash";
 import { useBackupDb } from "@/database/backups/index";
 import { displayEnvironment } from "@/utils/other";
+import mittBus from "@/utils/mitt";
+import { cmdInvoke } from "@/utils/command";
+import { safeJsonParse } from "@/utils/safeJsonParse";
+import { takePendingMcpAction } from "@/utils/mcpPending";
 
 // 引入备份管理数据库
 const backupDb = useBackupDb();
@@ -232,8 +236,130 @@ const onRowDel = (row: RowBackupType) => {
   });
 };
 
+type AutoRestoreDialogHandle = {
+  openDialog: (...args: any[]) => void;
+  autoRestore: () => Promise<{ success: boolean; message: string }>;
+};
+
+const normalizeMcpBackup = (raw: Record<string, any>): RowBackupType => {
+  const backupItemsJson = String(raw.backupItemsJson ?? raw.backup_items_json ?? "");
+  const backupItems = raw.backupItems ?? safeJsonParse<any>(backupItemsJson, null);
+  return {
+    id: raw.id ?? null,
+    projectId: raw.projectId ?? raw.project_id ?? null,
+    projectName: String(raw.projectName ?? raw.project_name ?? ""),
+    environment: Number(raw.environment ?? 1),
+    backupDate: String(raw.backupDate ?? raw.backup_date ?? ""),
+    remark: raw.remark ?? "",
+    backupItemsJson,
+    backupItems,
+  };
+};
+
+const waitRestoreDialogRef = async (
+  targetRef: { value: AutoRestoreDialogHandle | undefined },
+  timeoutMs = 5000
+): Promise<AutoRestoreDialogHandle | null> => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (targetRef.value && typeof targetRef.value.autoRestore === "function") {
+      return targetRef.value;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return null;
+};
+
+const onMcpAction = async (payload?: Record<string, any>) => {
+  if (!payload || payload.action !== "restoreBackup") return;
+  const requestId = String(payload.request_id ?? "");
+  if (!requestId) return;
+
+  if (!payload.backup) {
+    await cmdInvoke("mcp_action_result", {
+      requestId,
+      success: false,
+      message: "缺少备份记录参数",
+      code: null,
+    });
+    return;
+  }
+
+  let success = false;
+  let message = "还原失败";
+  let heartbeatTimer: number | null = null;
+
+  try {
+    heartbeatTimer = window.setInterval(() => {
+      void cmdInvoke("mcp_action_progress", { requestId });
+    }, 30000);
+
+    const row = normalizeMcpBackup(payload.backup);
+    const isPapersRemote = !row.projectId && row.remark === "PAPERS_REMOTE_PUBLISH";
+    const isPapersLocal = !row.projectId && row.remark === "PAPERS_LOCAL_PUBLISH";
+    const targetRef = isPapersRemote
+      ? restoreRemoteDialogRef
+      : isPapersLocal
+        ? restoreLocalDialogRef
+        : restoreDialogRef;
+
+    const dialogRef = await waitRestoreDialogRef(targetRef);
+    if (!dialogRef) {
+      success = false;
+      message = "还原弹窗组件加载超时";
+    } else {
+      if (isPapersRemote || isPapersLocal) {
+        const items = row.backupItems ?? safeJsonParse(row.backupItemsJson, {});
+        dialogRef.openDialog(Number(row.id), items);
+      } else {
+        dialogRef.openDialog(row);
+      }
+      // 三个还原弹窗的 openDialog 均在 nextTick 内赋值 backupItem / state.ruleForm，必须等待一拍
+      await nextTick();
+      const res = await dialogRef.autoRestore();
+      success = res.success;
+      message = res.message;
+      if (success) {
+        void getTableData();
+      }
+    }
+  } catch (e: any) {
+    success = false;
+    message = String(e?.message ?? e);
+  } finally {
+    if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
+  }
+
+  await cmdInvoke("mcp_action_result", {
+    requestId,
+    success,
+    message,
+    code: null,
+  });
+};
+
+const consumePendingMcpAction = async () => {
+  const pending = takePendingMcpAction((p) => p.action === "restoreBackup");
+  if (pending) {
+    await onMcpAction(pending);
+  }
+};
+
 onBeforeMount(async () => {
   await getTableData();
+});
+
+onMounted(() => {
+  mittBus.on("mcp-action", onMcpAction);
+  void consumePendingMcpAction();
+});
+
+onActivated(() => {
+  void consumePendingMcpAction();
+});
+
+onUnmounted(() => {
+  mittBus.off("mcp-action", onMcpAction);
 });
 </script>
 

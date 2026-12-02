@@ -45,6 +45,71 @@ impl McpHandler {
             }
         }
     }
+
+    /// 根据 appconfig_id 或 (project_id, environment) 解析应用配置（含 project_name）
+    fn resolve_appconfig(
+        &self,
+        params: &PublishActionParam,
+    ) -> Result<serde_json::Value, ErrorData> {
+        let conn = crate::mcp::db::open_db(&self.app_handle)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+
+        let found = if let Some(id) = params.appconfig_id {
+            crate::mcp::db::query_app_config_for_action_by_id(&conn, id)
+                .map_err(|e| ErrorData::internal_error(e, None))?
+        } else if let (Some(pid), Some(env)) = (params.project_id, params.environment) {
+            crate::mcp::db::query_app_config_for_action_by_project_env(&conn, pid, env)
+                .map_err(|e| ErrorData::internal_error(e, None))?
+        } else {
+            return Err(ErrorData::invalid_params(
+                "请提供 appconfig_id，或同时提供 project_id 和 environment",
+                None,
+            ));
+        };
+
+        found.ok_or_else(|| ErrorData::invalid_params("未找到匹配的应用配置", None))
+    }
+
+    /// 将发布动作入队并记录审计日志
+    fn enqueue_action(
+        &self,
+        tool_name: &str,
+        action: &str,
+        appconfig: &serde_json::Value,
+    ) -> Result<CallToolResult, ErrorData> {
+        let appconfig_id = appconfig["id"].as_i64();
+        let project_id = appconfig["project_id"].as_i64();
+        let project_name = appconfig["project_name"].as_str().map(|s| s.to_string());
+        let environment = appconfig["environment"].as_i64();
+
+        let result = crate::mcp::queue::enqueue(
+            &self.app_handle,
+            crate::mcp::queue::EnqueueRequest {
+                action: action.to_string(),
+                source: "mcp".to_string(),
+                appconfig_id,
+                project_id,
+                project_name: project_name.clone(),
+                environment,
+                backup_id: None,
+            },
+        )
+        .map_err(|e| ErrorData::internal_error(e, None))?;
+
+        self.audit(
+            AuditEntry::new(tool_name, "ok").with_file_path(&format!(
+                "action={},appconfig_id={},project_id={},environment={}",
+                action,
+                appconfig_id.unwrap_or(0),
+                project_id.unwrap_or(0),
+                environment.unwrap_or(0)
+            )),
+        );
+
+        let json = serde_json::to_value(&result)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json.to_string())]))
+    }
 }
 
 #[tool_router]
@@ -612,6 +677,168 @@ impl McpHandler {
             .map_err(|e| ErrorData::internal_error(e, None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::json!({"id": params.id}).to_string(),
+        )]))
+    }
+
+    // ═══════════════════════════════════════════════
+    // 发布任务串行队列与动作桥接
+    // ═══════════════════════════════════════════════
+
+    /// 入队执行一键发布（拉代码→编译→取程序集→备份→上传→重启→健康检查）
+    #[tool(description = "将一键发布任务加入串行队列并立即返回 job_id（需提供 appconfig_id 或 project_id + environment）")]
+    async fn one_click_publish(&self, Parameters(params): Parameters<PublishActionParam>) -> Result<CallToolResult, ErrorData> {
+        let appconfig = self.resolve_appconfig(&params)?;
+        self.enqueue_action("one_click_publish", "oneClickPublish", &appconfig)
+    }
+
+    /// 入队执行拉取最新代码
+    #[tool(description = "将拉取最新代码任务加入串行队列并立即返回 job_id")]
+    async fn pull_latest_code(&self, Parameters(params): Parameters<PublishActionParam>) -> Result<CallToolResult, ErrorData> {
+        let appconfig = self.resolve_appconfig(&params)?;
+        self.enqueue_action("pull_latest_code", "pullLatestCode", &appconfig)
+    }
+
+    /// 入队执行项目编译构建
+    #[tool(description = "将项目编译构建任务加入串行队列并立即返回 job_id")]
+    async fn build_projects(&self, Parameters(params): Parameters<PublishActionParam>) -> Result<CallToolResult, ErrorData> {
+        let appconfig = self.resolve_appconfig(&params)?;
+        self.enqueue_action("build_projects", "buildProjects", &appconfig)
+    }
+
+    /// 入队执行获取应用程序集
+    #[tool(description = "将获取应用程序集任务加入串行队列并立即返回 job_id")]
+    async fn get_application_assemblys(&self, Parameters(params): Parameters<PublishActionParam>) -> Result<CallToolResult, ErrorData> {
+        let appconfig = self.resolve_appconfig(&params)?;
+        self.enqueue_action("get_application_assemblys", "getApplicationAssemblys", &appconfig)
+    }
+
+    /// 入队执行手动发布（从本地已准备的程序集执行备份、上传、重启）
+    #[tool(description = "将手动发布任务加入串行队列并立即返回 job_id")]
+    async fn manual_publish(&self, Parameters(params): Parameters<PublishActionParam>) -> Result<CallToolResult, ErrorData> {
+        let appconfig = self.resolve_appconfig(&params)?;
+        self.enqueue_action("manual_publish", "manualPublish", &appconfig)
+    }
+
+    /// 入队执行备份还原
+    #[tool(description = "将备份还原任务加入串行队列并立即返回 job_id（需提供 backup_id 或 project_id）")]
+    async fn restore_backup(&self, Parameters(params): Parameters<RestoreBackupParam>) -> Result<CallToolResult, ErrorData> {
+        let conn = crate::mcp::db::open_db(&self.app_handle)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+
+        let backup = if let Some(bid) = params.backup_id {
+            crate::mcp::db::query_backup_by_id(&conn, bid)
+                .map_err(|e| ErrorData::internal_error(e, None))?
+        } else if params.project_id.is_some() {
+            crate::mcp::db::query_latest_backup(&conn, params.project_id, params.environment)
+                .map_err(|e| ErrorData::internal_error(e, None))?
+        } else {
+            return Err(ErrorData::invalid_params(
+                "请提供 backup_id 或 project_id",
+                None,
+            ));
+        };
+
+        let backup = backup.ok_or_else(|| ErrorData::invalid_params("未找到匹配的备份记录", None))?;
+        let backup_id = backup["id"].as_i64();
+        let project_id = backup["project_id"].as_i64();
+        let project_name = backup["project_name"].as_str().map(|s| s.to_string());
+        let environment = backup["environment"].as_i64();
+
+        let result = crate::mcp::queue::enqueue(
+            &self.app_handle,
+            crate::mcp::queue::EnqueueRequest {
+                action: "restoreBackup".to_string(),
+                source: "mcp".to_string(),
+                appconfig_id: None,
+                project_id,
+                project_name,
+                environment,
+                backup_id,
+            },
+        )
+        .map_err(|e| ErrorData::internal_error(e, None))?;
+
+        self.audit(
+            AuditEntry::new("restore_backup", "ok").with_file_path(&format!(
+                "backup_id={},project_id={},environment={}",
+                backup_id.unwrap_or(0),
+                project_id.unwrap_or(0),
+                environment.unwrap_or(0)
+            )),
+        );
+
+        let json = serde_json::to_value(&result)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json.to_string())]))
+    }
+
+    /// 查询发布队列任务状态（按 job_id 或最新任务，running 时附带部署阶段）
+    #[tool(description = "查询发布/还原队列任务状态；未传 job_id 时返回匹配 project_id/environment 的最新任务")]
+    async fn publish_status(&self, Parameters(params): Parameters<PublishJobStatusParam>) -> Result<CallToolResult, ErrorData> {
+        let conn = crate::mcp::db::open_db(&self.app_handle)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+        crate::mcp::db::ensure_publish_job_table(&conn)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+
+        let job_opt = if let Some(jid) = params.job_id {
+            crate::mcp::db::query_job_by_id(&conn, jid)
+                .map_err(|e| ErrorData::internal_error(e, None))?
+        } else {
+            crate::mcp::db::query_latest_job(&conn, params.project_id, params.environment)
+                .map_err(|e| ErrorData::internal_error(e, None))?
+        };
+
+        let Some(mut job) = job_opt else {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                serde_json::json!({ "job": null }).to_string(),
+            )]));
+        };
+
+        let status = job["status"].as_str().unwrap_or("").to_string();
+        if status == "queued" {
+            if let Some(jid) = job["id"].as_i64() {
+                let ahead = crate::mcp::db::count_queued_ahead(&conn, jid)
+                    .map_err(|e| ErrorData::internal_error(e, None))?;
+                if let Some(obj) = job.as_object_mut() {
+                    obj.insert("queue_ahead".to_string(), serde_json::json!(ahead));
+                }
+            }
+        } else if status == "running" {
+            let pid = job["project_id"].as_i64();
+            let env = job["environment"].as_i64();
+            let stage = crate::mcp::db::query_latest_deploy_task_stage(&conn, pid, env)
+                .map_err(|e| ErrorData::internal_error(e, None))?;
+            if let Some(obj) = job.as_object_mut() {
+                obj.insert("deploy_stage".to_string(), serde_json::json!(stage));
+            }
+        }
+
+        let json = serde_json::to_value(&job)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(json.to_string())]))
+    }
+
+    /// 查看当前活动队列（running 与 queued 任务）
+    #[tool(description = "查看当前活动的发布/还原队列（包含 running 与 queued 任务）")]
+    async fn publish_queue(&self) -> Result<CallToolResult, ErrorData> {
+        let snapshot = crate::mcp::queue::get_queue_snapshot(&self.app_handle)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            snapshot.to_string(),
+        )]))
+    }
+
+    /// 取消排队中或请求停止执行中的任务
+    #[tool(description = "取消指定 job_id 的排队任务，或向执行中任务发送安全停止信号")]
+    async fn publish_cancel(&self, Parameters(params): Parameters<PublishJobIdParam>) -> Result<CallToolResult, ErrorData> {
+        let result = crate::mcp::queue::cancel(&self.app_handle, params.job_id)
+            .map_err(|e| ErrorData::internal_error(e, None))?;
+        self.audit(
+            AuditEntry::new("publish_cancel", "ok")
+                .with_file_path(&format!("job_id={}", params.job_id)),
+        );
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            result.to_string(),
         )]))
     }
 }

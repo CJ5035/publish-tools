@@ -80,6 +80,7 @@ vi.mock("@/utils/sourceControl", () => ({
 }));
 
 import {
+  checkCanContinueHome,
   collectServiceFileSummary,
   getServerDetail,
   newPublishWpfClient,
@@ -1164,6 +1165,30 @@ describe("服务目录增量同步上传", () => {
     expect(mocks.cmdInvoke).not.toHaveBeenCalledWith(
       "execute_remote_command",
       expect.objectContaining({ command: "docker start webapi" })
+    );
+  });
+});
+
+describe("MCP 无头发布上下文（isMcp）", () => {
+  it("isMcp=true 且 isScheduled=false 时写入 triggerType='mcp' 且跳过暂停等待", async () => {
+    const ctx = makeContext({ isMcp: true, isScheduled: false });
+    ctx.signal.paused = true;
+
+    await expect(checkCanContinueHome(ctx)).resolves.toBeUndefined();
+
+    mocks.cmdInvoke.mockImplementation(async (name: string) =>
+      name === "list_files_with_meta"
+        ? { code: 0, msg: "", data: [{ name: "Api.dll", modifiedTime: "2026-09-22 09:00:00", size: 10 }] }
+        : { code: 0, msg: "", data: [] });
+    ctx.confirmBeforeUpload = undefined;
+
+    await projectPublish(ctx);
+
+    expect(mocks.createDeployRecorder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        triggerType: "mcp",
+        source: "home",
+      })
     );
   });
 });

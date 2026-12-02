@@ -83,6 +83,7 @@ import { CircleClose } from "@element-plus/icons-vue";
 import _ from "lodash";
 import { cmdInvoke } from "@/utils/command";
 import { loadPublishSettings } from "@/utils/publishSettings";
+import { getRestoreResultMessage } from "@/utils/mcpPending";
 import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
 import { createDeployRecorder } from "@/utils/deployTaskRecorder";
 import type { DeployRecorder } from "@/utils/deployTaskRecorder";
@@ -136,31 +137,31 @@ const state = reactive<FormDialogType<BackupRemotePublishType>>({
 });
 
 // 还原
-const onRestore = async () => {
-  if (!state.ruleForm.projectName) return;
+const onRestore = async (): Promise<{ success: boolean; message: string }> => {
+  if (!state.ruleForm.projectName) return { success: false, message: "备份数据未就绪" };
   state.dialog.submitTxt = "还原中";
-  // 加载发布设置缓存（供后续服务停止启动 调用点 getRetryArgs 使用）
-  await loadPublishSettings();
-  onRemoveLogs();
-  printInfoLog("项目名称：" + state.ruleForm.projectName);
-  printInfoLog("项目环境：" + displayEnvironment(Number(state.ruleForm.environment)));
-  printInfoLog("");
-  const serviceNames = ["WebApiHost", "ScheduleServer", "WebClient", "SpcMonitor", "WpfClient"].filter(
-    (s) => {
-      const cfg = (state.ruleForm as any)[s];
-      return Array.isArray(cfg) ? cfg.length > 0 : !_.isEmpty(cfg);
-    }
-  );
-  deployRecorder = await createDeployRecorder({
-    source: "restore",
-    projectName: state.ruleForm.projectName,
-    environment: Number(state.ruleForm.environment),
-    selectedServices: serviceNames,
-  });
-
   // 还原结果
   let restoreResult = true;
   try {
+    // 加载发布设置缓存（供后续服务停止启动 调用点 getRetryArgs 使用）
+    await loadPublishSettings();
+    onRemoveLogs();
+    printInfoLog("项目名称：" + state.ruleForm.projectName);
+    printInfoLog("项目环境：" + displayEnvironment(Number(state.ruleForm.environment)));
+    printInfoLog("");
+    const serviceNames = ["WebApiHost", "ScheduleServer", "WebClient", "SpcMonitor", "WpfClient"].filter(
+      (s) => {
+        const cfg = (state.ruleForm as any)[s];
+        return Array.isArray(cfg) ? cfg.length > 0 : !_.isEmpty(cfg);
+      }
+    );
+    deployRecorder = await createDeployRecorder({
+      source: "restore",
+      projectName: state.ruleForm.projectName,
+      environment: Number(state.ruleForm.environment),
+      selectedServices: serviceNames,
+    });
+
     // 还原[WebApiHost]
     restoreResult = await restoreRemoteServer("WebApiHost", state.ruleForm.webApiHost);
 
@@ -200,12 +201,15 @@ const onRestore = async () => {
       );
       await deployRecorder?.done(wpfDetailId, restoreResult ? "success" : "failed");
     }
+  } catch (e: any) {
+    restoreResult = false;
+    printInfoLog(`还原执行异常：${e?.message ?? e}`, "log-error");
   } finally {
     await deployRecorder?.finish(restoreResult ? undefined : "还原未完成");
+    state.dialog.submitTxt = "还 原";
   }
 
   printInfoLog("");
-  state.dialog.submitTxt = "还 原";
   let restoreData: RowRestoreType = {
     id: null,
     backupId: Number(state.dialog.editId),
@@ -217,6 +221,7 @@ const onRestore = async () => {
   if (insertResult.code !== 0) {
     ElMessage.error(insertResult.msg);
   }
+  return { success: restoreResult, message: getRestoreResultMessage(logPrintInfo.value, restoreResult) };
 };
 
 const restoreRemoteServer = async (
@@ -859,6 +864,7 @@ const onCancel = () => {
 // 暴露变量
 defineExpose({
   openDialog,
+  autoRestore: onRestore,
 });
 </script>
 <style lang="scss">

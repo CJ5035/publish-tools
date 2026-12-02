@@ -92,6 +92,7 @@ import { useRestoreDb } from "@/database/restore/index";
 import { formatDate } from "@/utils/formatTime";
 import { ElMessage } from "element-plus";
 import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
+import { getRestoreResultMessage } from "@/utils/mcpPending";
 
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh"]);
@@ -124,51 +125,56 @@ const state = reactive<FormDialogType<BackupLocalPublishType>>({
 });
 
 // 还原
-const onRestore = async () => {
-  if (!state.ruleForm.projectName) return;
+const onRestore = async (): Promise<{ success: boolean; message: string }> => {
+  if (!state.ruleForm.projectName) return { success: false, message: "备份数据未就绪" };
   state.dialog.submitTxt = "还原中";
-  // 加载发布设置缓存（供后续 copy_path / 服务停止启动 调用点 getRetryArgs 使用）
-  await loadPublishSettings();
-  onRemoveLogs();
-  printInfoLog("项目名称：" + state.ruleForm.projectName);
-  printInfoLog("项目环境：" + displayEnvironment(Number(state.ruleForm.environment)));
-  printInfoLog("");
-
   // 还原结果
   let restoreResult = true;
+  try {
+    // 加载发布设置缓存（供后续 copy_path / 服务停止启动 调用点 getRetryArgs 使用）
+    await loadPublishSettings();
+    onRemoveLogs();
+    printInfoLog("项目名称：" + state.ruleForm.projectName);
+    printInfoLog("项目环境：" + displayEnvironment(Number(state.ruleForm.environment)));
+    printInfoLog("");
 
-  // 还原[WebApiHost]
-  restoreResult = await restoreLocalServer("WebApiHost", state.ruleForm.webApiHost);
+    // 还原[WebApiHost]
+    restoreResult = await restoreLocalServer("WebApiHost", state.ruleForm.webApiHost);
 
-  // 还原[ScheduleServer]
-  if (restoreResult) {
-    restoreResult = await restoreLocalServer(
-      "ScheduleServer",
-      state.ruleForm.scheduleServer
-    );
-  }
+    // 还原[ScheduleServer]
+    if (restoreResult) {
+      restoreResult = await restoreLocalServer(
+        "ScheduleServer",
+        state.ruleForm.scheduleServer
+      );
+    }
 
-  // 还原[WebClient]
-  if (restoreResult) {
-    restoreResult = await restoreLocalServer("WebClient", state.ruleForm.webClient);
-  }
+    // 还原[WebClient]
+    if (restoreResult) {
+      restoreResult = await restoreLocalServer("WebClient", state.ruleForm.webClient);
+    }
 
-  // 还原[SpcMonitor]
-  if (restoreResult) {
-    restoreResult = await restoreLocalServer("SpcMonitor", state.ruleForm.spcMonitor);
-  }
+    // 还原[SpcMonitor]
+    if (restoreResult) {
+      restoreResult = await restoreLocalServer("SpcMonitor", state.ruleForm.spcMonitor);
+    }
 
-  // 还原[WpfClient]
-  if (restoreResult) {
-    restoreResult = await restoreLocalWpfServer(
-      "WpfClient",
-      state.ruleForm.wpfClient,
-      state.ruleForm.isNewVersion
-    );
+    // 还原[WpfClient]
+    if (restoreResult) {
+      restoreResult = await restoreLocalWpfServer(
+        "WpfClient",
+        state.ruleForm.wpfClient,
+        state.ruleForm.isNewVersion
+      );
+    }
+  } catch (e: any) {
+    restoreResult = false;
+    printInfoLog(`还原执行异常：${e?.message ?? e}`, "log-error");
+  } finally {
+    state.dialog.submitTxt = "还 原";
   }
 
   printInfoLog("");
-  state.dialog.submitTxt = "还 原";
   let restoreData: RowRestoreType = {
     id: null,
     backupId: Number(state.dialog.editId),
@@ -180,6 +186,7 @@ const onRestore = async () => {
   if (insertResult.code !== 0) {
     ElMessage.error(insertResult.msg);
   }
+  return { success: restoreResult, message: getRestoreResultMessage(logPrintInfo.value, restoreResult) };
 };
 
 const restoreLocalServer = async (
@@ -507,6 +514,7 @@ const onCancel = () => {
 // 暴露变量
 defineExpose({
   openDialog,
+  autoRestore: onRestore,
 });
 </script>
 <style lang="scss">

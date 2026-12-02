@@ -98,8 +98,8 @@ export const checkCanContinueHome = async (ctx: PublishContext) => {
   if (ctx.signal.stopped) {
     throw new Error("PUBLISH_STOPPED");
   }
-  // 定时发布无 UI，跳过暂停逻辑
-  if (ctx.isScheduled) return;
+  // 定时/MCP 无头发布无 UI，跳过暂停逻辑
+  if (ctx.isScheduled || ctx.isMcp) return;
   if (ctx.signal.paused) {
     ctx.logger.print("发布已暂停，等待恢复...", "log-warning");
     ctx.onPauseUi?.(true);
@@ -215,7 +215,7 @@ export const projectPublish = async (ctx: PublishContext) => {
   ).map(({ pascal }) => pascal);
   ctx.deployRecorder = await createDeployRecorder({
     source: "home",
-    triggerType: ctx.isScheduled ? "scheduled" : "manual",
+    triggerType: ctx.isMcp ? "mcp" : ctx.isScheduled ? "scheduled" : "manual",
     projectId: ctx.projectId ?? undefined,
     projectName: ctx.projectName,
     environment: ctx.environment,
@@ -881,7 +881,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
   try {
     runInfo = await prepareWpfReleaseArchive(ctx, serverId, tempPublishDir, removeSlash(serverPath), zipNames);
   } catch (error) {
-    if (ctx.isScheduled) {
+    if (ctx.isScheduled || ctx.isMcp) {
       ctx.logger.print(
         `WpfClient 发布批次：归档目录=${archiveRoot}/${serverId}；远程目标=${removeSlash(serverPath)}；状态=failed；原因=${String(error)}`,
         "log-error"
@@ -1010,7 +1010,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     }
     if (finish.data) Object.assign(runInfo, finish.data);
     notifyWpfArchiveReady(ctx, runInfo);
-    if (ctx.isScheduled) {
+    if (ctx.isScheduled || ctx.isMcp) {
       ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=success；原因=没有需要发布的 ZIP 文件。`, "log-success");
     }
     archiveFinalized = true;
@@ -1069,7 +1069,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
       } else if (finish.data) {
         Object.assign(runInfo, finish.data);
         notifyWpfArchiveReady(ctx, runInfo);
-        if (ctx.isScheduled) {
+        if (ctx.isScheduled || ctx.isMcp) {
           ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=${runInfo.status}；原因=发布流程在远程切换前中断。`, "log-error");
         }
       }
@@ -1183,7 +1183,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
   try {
     runInfo = await prepareWpfReleaseArchive(ctx, serverId, tempPublishDir, removeSlash(serverPath), zipNames);
   } catch (error) {
-    if (ctx.isScheduled) {
+    if (ctx.isScheduled || ctx.isMcp) {
       ctx.logger.print(
         `WpfClient 发布批次：归档目录=${archiveRoot}/${serverId}；远程目标=${removeSlash(serverPath)}；状态=failed；原因=${String(error)}`,
         "log-error"
@@ -1385,7 +1385,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
     }
     if (finish.data) Object.assign(runInfo, finish.data);
     notifyWpfArchiveReady(ctx, runInfo);
-    if (ctx.isScheduled) {
+    if (ctx.isScheduled || ctx.isMcp) {
       ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=success；原因=没有需要发布的 ZIP 文件。`, "log-success");
     }
     archiveFinalized = true;
@@ -1442,7 +1442,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       } else if (finish.data) {
         Object.assign(runInfo, finish.data);
         notifyWpfArchiveReady(ctx, runInfo);
-        if (ctx.isScheduled) {
+        if (ctx.isScheduled || ctx.isMcp) {
           ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=${runInfo.status}；原因=发布流程在远程切换前中断。`, "log-error");
         }
       }
@@ -1484,7 +1484,7 @@ async function uploadServiceDir(
     },
     {
       signal: ctx.signal,
-      waitIfPaused: ctx.isScheduled ? undefined : () => checkCanContinueHome(ctx),
+      waitIfPaused: (ctx.isScheduled || ctx.isMcp) ? undefined : () => checkCanContinueHome(ctx),
       onProgress: (p) => {
         currLog.content.uploadFile.prefix =
           p.skipped > 0 ? `已处理（已跳过 ${p.skipped} 个）：` : "已处理：";

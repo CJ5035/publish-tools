@@ -214,3 +214,40 @@ pub struct McpConfigParam {
     #[serde(default)]
     pub mcp_port: Option<u16>,
 }
+
+// ── 发布队列与动作桥接参数 ──
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PublishActionParam {
+    #[serde(default)]
+    pub appconfig_id: Option<i64>,
+    #[serde(default)]
+    pub project_id: Option<i64>,
+    #[serde(default)]
+    pub environment: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RestoreBackupParam {
+    #[serde(default)]
+    pub backup_id: Option<i64>,
+    #[serde(default)]
+    pub project_id: Option<i64>,
+    #[serde(default)]
+    pub environment: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PublishJobIdParam {
+    pub job_id: i64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PublishJobStatusParam {
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub project_id: Option<i64>,
+    #[serde(default)]
+    pub environment: Option<i64>,
+}

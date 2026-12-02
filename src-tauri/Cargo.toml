@@ -35,7 +35,7 @@ tauri-plugin-notification = "2"
 # MCP Server
 rmcp = { version = "3.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 
 [features]

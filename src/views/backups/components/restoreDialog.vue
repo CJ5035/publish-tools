@@ -91,6 +91,7 @@ import { useRestoreDb } from "@/database/restore/index";
 import { formatDate } from "@/utils/formatTime";
 import { ElMessage } from "element-plus";
 import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
+import { getRestoreResultMessage } from "@/utils/mcpPending";
 import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
 import {
   buildRemoteBackupCopyCommand,
@@ -128,55 +129,61 @@ const state = reactive<FormDialogType<RowRestoreType>>({
 });
 
 // 还原
-const onRestore = async () => {
-  if (!backupItem.value) return;
+const onRestore = async (): Promise<{ success: boolean; message: string }> => {
+  if (!backupItem.value) return { success: false, message: "备份数据未就绪" };
   state.dialog.submitTxt = "还原中";
-  // 加载发布设置缓存（供后续服务停止启动 调用点 getRetryArgs 使用）
-  await loadPublishSettings();
-  onRemoveLogs();
-  printInfoLog("项目名称：" + backupItem.value.projectName);
-  printInfoLog("项目环境：" + displayEnvironment(Number(backupItem.value.environment)));
-  printInfoLog("");
-
   // 还原结果
   let restoreResult = true;
-  // 还原[WebApiHost]
-  restoreResult = await restoreRemoteServer(
-    "WebApiHost",
-    backupItem.value.backupItems.webApiHost
-  );
-  // 还原[ScheduleServer]
-  if (restoreResult) {
-    restoreResult = await restoreRemoteServer(
-      "ScheduleServer",
-      backupItem.value.backupItems.scheduleServer
-    );
-  }
-  // 还原[WebClient]
-  if (restoreResult) {
-    restoreResult = await restoreRemoteServer(
-      "WebClient",
-      backupItem.value.backupItems.webClient
-    );
-  }
-  // 还原[SpcMonitor]
-  if (restoreResult) {
-    restoreResult = await restoreRemoteServer(
-      "SpcMonitor",
-      backupItem.value.backupItems.spcMonitor
-    );
-  }
+  try {
+    // 加载发布设置缓存（供后续服务停止启动 调用点 getRetryArgs 使用）
+    await loadPublishSettings();
+    onRemoveLogs();
+    printInfoLog("项目名称：" + backupItem.value.projectName);
+    printInfoLog("项目环境：" + displayEnvironment(Number(backupItem.value.environment)));
+    printInfoLog("");
 
-  // 还原[WpfClient]
-  if (restoreResult) {
-    restoreResult = await restoreRemoteWpfServer(
-      "WpfClient",
-      backupItem.value.backupItems.wpfClient,
-      Boolean(backupItem.value.backupItems.isNewVersion)
+    // 还原[WebApiHost]
+    restoreResult = await restoreRemoteServer(
+      "WebApiHost",
+      backupItem.value.backupItems.webApiHost
     );
+    // 还原[ScheduleServer]
+    if (restoreResult) {
+      restoreResult = await restoreRemoteServer(
+        "ScheduleServer",
+        backupItem.value.backupItems.scheduleServer
+      );
+    }
+    // 还原[WebClient]
+    if (restoreResult) {
+      restoreResult = await restoreRemoteServer(
+        "WebClient",
+        backupItem.value.backupItems.webClient
+      );
+    }
+    // 还原[SpcMonitor]
+    if (restoreResult) {
+      restoreResult = await restoreRemoteServer(
+        "SpcMonitor",
+        backupItem.value.backupItems.spcMonitor
+      );
+    }
+
+    // 还原[WpfClient]
+    if (restoreResult) {
+      restoreResult = await restoreRemoteWpfServer(
+        "WpfClient",
+        backupItem.value.backupItems.wpfClient,
+        Boolean(backupItem.value.backupItems.isNewVersion)
+      );
+    }
+  } catch (e: any) {
+    restoreResult = false;
+    printInfoLog(`还原执行异常：${e?.message ?? e}`, "log-error");
+  } finally {
+    state.dialog.submitTxt = "还 原";
   }
   printInfoLog("");
-  state.dialog.submitTxt = "还 原";
   let restoreData: RowRestoreType = {
     id: null,
     backupId: backupItem.value.id,
@@ -189,6 +196,7 @@ const onRestore = async () => {
     ElMessage.error(insertResult.msg);
   }
   emit("restored", { backupId: backupItem.value.id, success: restoreResult });
+  return { success: restoreResult, message: getRestoreResultMessage(logPrintInfo.value, restoreResult) };
 };
 
 const restoreRemoteServer = async (
@@ -806,6 +814,7 @@ const onCancel = () => {
 // 暴露变量
 defineExpose({
   openDialog,
+  autoRestore: onRestore,
 });
 </script>
 <style lang="scss">

@@ -40,7 +40,7 @@ declare interface RowDeployTaskDetailType {
 	createTime?: string;
 }
 
-type DeployTriggerType = 'manual' | 'scheduled';
+type DeployTriggerType = 'manual' | 'scheduled' | 'mcp';
 type DeployTaskStatus = 'running' | 'success' | 'failed' | 'partial';
 type DeployTaskSource = 'home' | 'papersPublish' | 'restore' | 'generate';
 type DeployDetailStatus = 'pending' | 'running' | 'success' | 'failed';

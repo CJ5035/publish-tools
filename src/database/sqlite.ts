@@ -176,6 +176,22 @@ async function ensureSchema(database: Database) {
     )`);
     await database.execute(`CREATE UNIQUE INDEX IF NOT EXISTS idx_t_health_check_unique ON t_health_check (project_id, environment, service_name, server_id)`);
 
+    await database.execute(`CREATE TABLE IF NOT EXISTS t_publish_job (
+        id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        action TEXT NOT NULL,
+        source TEXT,
+        appconfig_id INTEGER,
+        project_id INTEGER,
+        project_name TEXT,
+        environment INTEGER,
+        status TEXT NOT NULL,
+        message TEXT,
+        created_at TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        backup_id INTEGER
+    )`);
+
     // ========== 改表（已有表加字段，先检查是否存在） ==========
     const columns = await database.select<{ name: string }[]>("PRAGMA table_info(t_app_config)");
     const hasBuildMode = columns.some((column) => column.name === "build_mode");

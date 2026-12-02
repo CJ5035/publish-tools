@@ -123,6 +123,8 @@ export interface PublishContext {
   environment: number;
   /** 定时链路为 true：checkpoint 跳过暂停等待 */
   isScheduled: boolean;
+  /** MCP 链路为 true：跳过交互确认与暂停等待，且保持 isScheduled = false */
+  isMcp?: boolean;
   /** 配置快照（深拷贝），引擎内一切读取走这里 */
   appconfig: RowAppconfigType;
   /** 构建 ctx 时已解析完毕的程序集输出路径（含项目名/环境段） */
