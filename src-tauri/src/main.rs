@@ -153,6 +153,9 @@ fn main() {
             parse_sln_module::parse_sln_project,
             parse_sln_module::find_assembly_name,
             tfs_module::detect_tfs_workspace,
+            file_module::find_tf_exe_path,
+            file_module::find_msbuild_path,
+            file_module::find_git_exe_path,
         ])
         // 保持前端在后台运行
         .on_window_event(|window, event| if let tauri::WindowEvent::CloseRequested { api, .. } = event {

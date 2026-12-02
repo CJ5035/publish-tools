@@ -2785,6 +2785,86 @@ pub async fn copy_dll_files_by_names(
     Ok(copied)
 }
 
+fn find_via_vswhere(requires: &str, find_pattern: &str, not_found_msg: &str) -> Result<String, String> {
+    let vswhere_paths = [
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe",
+        "C:\\Program Files\\Microsoft Visual Studio\\Installer\\vswhere.exe",
+    ];
+    let vswhere = vswhere_paths
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .ok_or_else(|| "未找到 vswhere.exe，请手动输入路径".to_string())?;
+    let output = Command::new(vswhere)
+        .args(["-latest", "-requires", requires, "-find", find_pattern])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("执行 vswhere 失败: {}", e))?;
+    if output.status.success() {
+        let first = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !first.is_empty() && Path::new(&first).exists() {
+            return Ok(first);
+        }
+    }
+    Err(not_found_msg.to_string())
+}
+
+#[tauri::command]
+pub async fn find_tf_exe_path() -> Result<String, String> {
+    if let Ok(path) = find_via_vswhere(
+        "Microsoft.VisualStudio.TeamExplorer",
+        "Common7\\IDE\\CommonExtensions\\Microsoft\\TeamFoundation\\Team Explorer\\TF.exe",
+        "未找到 TF.exe，请手动输入路径",
+    ) {
+        return Ok(path);
+    }
+    crate::cmd_module::tfs_module::find_tf_exe()
+        .ok_or_else(|| "未找到 TF.exe，请手动输入路径".to_string())
+}
+
+#[tauri::command]
+pub async fn find_msbuild_path() -> Result<String, String> {
+    find_via_vswhere(
+        "Microsoft.Component.MSBuild",
+        "MSBuild\\**\\Bin\\MSBuild.exe",
+        "未找到 MSBuild.exe，请手动输入路径",
+    )
+}
+
+#[tauri::command]
+pub async fn find_git_exe_path() -> Result<String, String> {
+    let candidates = [
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
+    ];
+    for p in candidates {
+        if Path::new(p).exists() {
+            return Ok(p.to_string());
+        }
+    }
+    let output = Command::new("where")
+        .arg("git")
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("查找 git.exe 失败: {}", e))?;
+    if output.status.success() {
+        let first = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !first.is_empty() && Path::new(&first).exists() {
+            return Ok(first);
+        }
+    }
+    Err("未找到 git.exe，请手动输入路径".to_string())
+}
+
 #[cfg(test)]
 mod copy_dll_files_by_names_tests {
     use super::*;

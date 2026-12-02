@@ -30,8 +30,11 @@
           </el-col>
           <el-col :span="24">
             <el-form-item label="TFVC工具" prop="tfvcPath">
-              <el-input v-model="state.ruleForm.tfvcPath" maxlength="500" clearable
-                placeholder="请输入TFVC工具路径"></el-input>
+              <div style="display: flex; gap: 8px; width: 100%">
+                <el-input v-model="state.ruleForm.tfvcPath" maxlength="500" clearable
+                  placeholder="请输入TFVC工具路径" style="flex: 1"></el-input>
+                <el-button :loading="findingTf" @click="onFindTfPath">自动查找</el-button>
+              </div>
             </el-form-item>
           </el-col>
           <el-col :span="24" class="mb20">
@@ -69,6 +72,7 @@ import type { FormInstance, FormRules } from "element-plus";
 import { ElMessage } from "element-plus";
 import { getDefaultSubObject } from "@/utils/other";
 import { useTfsDb } from "@/database/teamFoundationServer/index";
+import { cmdInvoke } from "@/utils/command";
 
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh"]);
@@ -78,6 +82,7 @@ const tfsDb = useTfsDb();
 
 // 定义变量内容
 const tfsDialogFormRef = ref();
+const findingTf = ref(false);
 const state = reactive<FormDialogType<RowTfsType>>({
   ruleForm: {
     id: null,
@@ -174,6 +179,21 @@ const closeDialog = () => {
 // 取消
 const onCancel = () => {
   closeDialog();
+};
+
+const onFindTfPath = async () => {
+  findingTf.value = true;
+  try {
+    const r = await cmdInvoke<string>("find_tf_exe_path");
+    if (r.code === 0 && r.data) {
+      state.ruleForm.tfvcPath = r.data;
+      ElMessage.success("已自动填充 TF.exe 路径");
+    } else {
+      ElMessage.warning(typeof r.data === "string" ? r.data : r.msg);
+    }
+  } finally {
+    findingTf.value = false;
+  }
 };
 
 // 暴露变量

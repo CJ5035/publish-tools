@@ -23,7 +23,22 @@
             <el-tag type="danger" v-else>失败</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="logContent" label="日志信息" show-overflow-tooltip />
+        <el-table-column prop="logContent" label="日志信息" min-width="260">
+          <template #default="scope">
+            <div class="log-preview-cell">
+              <span class="log-preview-text">{{ formatLogPreview(scope.row.logContent) }}</span>
+              <el-button
+                v-if="scope.row.logContent"
+                link
+                type="primary"
+                size="small"
+                @click="openLogDetail(scope.row)"
+              >
+                查看详情
+              </el-button>
+            </div>
+          </template>
+        </el-table-column>
       </el-table>
       <el-pagination
         @size-change="onHandleSizeChange"
@@ -42,6 +57,20 @@
         </span>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="detailVisible"
+      title="还原日志详情"
+      width="760px"
+      draggable
+      :close-on-click-modal="false"
+      append-to-body
+    >
+      <pre class="log-detail-content">{{ detailContent }}</pre>
+      <template #footer>
+        <el-button @click="detailVisible = false" size="default">关 闭</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -51,6 +80,7 @@ import { ElMessage } from "element-plus";
 import _ from "lodash";
 import { useRestoreDb } from "@/database/restore/index";
 import { getDefaultSubObject } from "@/utils/other";
+import { safeJsonParse } from "@/utils/safeJsonParse";
 
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh"]);
@@ -83,6 +113,32 @@ const state = reactive<FormDialogType>({
   },
 });
 
+const detailVisible = ref(false);
+const detailContent = ref("");
+
+const formatLogLines = (raw: string | null): string => {
+  if (!raw) return "";
+  const parsed = safeJsonParse<LogPrintType[] | null>(raw, null);
+  if (Array.isArray(parsed)) {
+    return parsed
+      .map((item) => item?.content?.value ?? "")
+      .filter((line) => line !== "")
+      .join("\n");
+  }
+  return raw;
+};
+
+const formatLogPreview = (raw: string | null): string => {
+  const text = formatLogLines(raw).replace(/\s+/g, " ").trim();
+  if (!text) return "-";
+  return text.length > 80 ? `${text.slice(0, 80)}...` : text;
+};
+
+const openLogDetail = (row: RowRestoreType) => {
+  detailContent.value = formatLogLines(row.logContent) || "暂无日志";
+  detailVisible.value = true;
+};
+
 // 打开弹窗
 const openDialog = (row: RowBackupType) => {
   /* Start: 重置表单内容 */
@@ -114,6 +170,7 @@ const getTableData = async () => {
 
   let dataResult = await restoreDb.getRestoreList(tableData.value.param);
   if (dataResult.code !== 0) {
+    tableData.value.loading = false;
     ElMessage.error(dataResult.msg);
     return;
   }
@@ -144,5 +201,36 @@ defineExpose({
 <style lang="scss">
 .el-overlay .el-overlay-dialog .el-dialog .el-dialog__body {
   padding: 0px !important;
+}
+</style>
+
+<style scoped lang="scss">
+.log-preview-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.log-preview-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-detail-content {
+  margin: 0;
+  padding: 12px;
+  max-height: 460px;
+  overflow: auto;
+  background: var(--el-fill-color-light);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: "Courier New", Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.6;
 }
 </style>

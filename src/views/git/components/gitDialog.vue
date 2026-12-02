@@ -18,8 +18,11 @@
           </el-col>
           <el-col :span="24" class="mb20">
             <el-form-item label="Git工具路径">
-              <el-input v-model="state.ruleForm.gitPath" maxlength="500" clearable :disabled="formDisabled"
-                placeholder="请输入Git工具路径，如：git"></el-input>
+              <div style="display: flex; gap: 8px; width: 100%">
+                <el-input v-model="state.ruleForm.gitPath" maxlength="500" clearable :disabled="formDisabled"
+                  placeholder="请输入Git工具路径，如：git" style="flex: 1"></el-input>
+                <el-button :loading="findingGit" :disabled="formDisabled" @click="onFindGitPath">自动查找</el-button>
+              </div>
             </el-form-item>
           </el-col>
           <el-col :span="24" class="mb20">
@@ -61,6 +64,7 @@ import { ElMessage } from "element-plus";
 import _ from "lodash";
 import { getDefaultSubObject } from "@/utils/other";
 import { useGitDb } from "@/database/git/index";
+import { cmdInvoke } from "@/utils/command";
 
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh"]);
@@ -71,6 +75,7 @@ const gitDb = useGitDb();
 // 定义变量内容
 const gitDialogFormRef = ref<FormInstance>();
 const formDisabled = ref(false);
+const findingGit = ref(false);
 const state = reactive<FormDialogType<RowGitType>>({
   ruleForm: {
     id: null,
@@ -170,6 +175,21 @@ const onCancel = () => {
 // 关闭弹窗
 const closeDialog = () => {
   state.dialog.show = false;
+};
+
+const onFindGitPath = async () => {
+  findingGit.value = true;
+  try {
+    const r = await cmdInvoke<string>("find_git_exe_path");
+    if (r.code === 0 && r.data) {
+      state.ruleForm.gitPath = r.data;
+      ElMessage.success("已自动填充 git.exe 路径");
+    } else {
+      ElMessage.warning(typeof r.data === "string" ? r.data : r.msg);
+    }
+  } finally {
+    findingGit.value = false;
+  }
 };
 
 // 定义类型
