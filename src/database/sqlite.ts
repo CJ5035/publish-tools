@@ -107,6 +107,7 @@ async function ensureSchema(database: Database) {
         win_service_retry_interval INTEGER DEFAULT 2,
         win_copy_retry_count INTEGER DEFAULT 3,
         win_copy_retry_interval INTEGER DEFAULT 2,
+        upload_incremental_enabled INTEGER DEFAULT 1,
         update_time TEXT
     )`);
 
@@ -212,6 +213,9 @@ async function ensureSchema(database: Database) {
     }
     if (!hasSettingsColumn("ms_build_path")) {
         await database.execute("ALTER TABLE t_settings ADD COLUMN ms_build_path TEXT");
+    }
+    if (!hasSettingsColumn("upload_incremental_enabled")) {
+        await database.execute("ALTER TABLE t_settings ADD COLUMN upload_incremental_enabled INTEGER DEFAULT 1");
     }
 
     await database.execute(`INSERT INTO t_scan_config (name, exclude_patterns, include_patterns, exclude_system_dirs, exclude_hidden_dirs, is_global, project_id, create_time)

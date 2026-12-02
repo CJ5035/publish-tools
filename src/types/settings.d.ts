@@ -8,6 +8,7 @@ declare interface RowSettingsType {
 	winCopyRetryInterval: number;         // 秒
 	winUploadRetryCount: number;          // SSH upload 外层总调用次数，1-100
 	winUploadRetryInterval: number;       // SSH upload 外层失败等待间隔（秒），1-60
+	uploadIncrementalEnabled: number;     // 0 全量覆盖 / 1 差异上传
 	msBuildPath: string | null;
 	updateTime?: string;
 }

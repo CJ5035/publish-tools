@@ -9,6 +9,7 @@ const _default: RowSettingsType = {
     winCopyRetryInterval: 2,
     winUploadRetryCount: 10,
     winUploadRetryInterval: 3,
+    uploadIncrementalEnabled: 1,
     msBuildPath: null,
     updateTime: '',
 };
@@ -72,4 +73,9 @@ export function getRetryArgs(group: 'service' | 'serviceStop' | 'copy' | 'upload
         return { retry_count: s.winUploadRetryCount, retry_interval_secs: s.winUploadRetryInterval };
     }
     return { retry_count: s.winCopyRetryCount, retry_interval_secs: s.winCopyRetryInterval };
+}
+
+/** 是否开启差异上传（默认开启；为 0 时全量覆盖上传并跳过远端目录扫描） */
+export function isIncrementalUploadEnabled(): boolean {
+    return (cached?.uploadIncrementalEnabled ?? 1) !== 0;
 }

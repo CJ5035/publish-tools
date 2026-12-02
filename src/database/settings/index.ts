@@ -7,7 +7,7 @@ export function useSettingsDb() {
          * 读取全局设置（id=1）。若无行则插入默认行后重查。
          */
         getSettings: async () => {
-            const selectSql = "select id, one_click_publish_enabled oneClickPublishEnabled, win_service_retry_count winServiceRetryCount, win_service_retry_interval winServiceRetryInterval, win_copy_retry_count winCopyRetryCount, win_copy_retry_interval winCopyRetryInterval, win_upload_retry_count winUploadRetryCount, win_upload_retry_interval winUploadRetryInterval, ms_build_path msBuildPath, update_time updateTime from t_settings where id = 1";
+            const selectSql = "select id, one_click_publish_enabled oneClickPublishEnabled, win_service_retry_count winServiceRetryCount, win_service_retry_interval winServiceRetryInterval, win_copy_retry_count winCopyRetryCount, win_copy_retry_interval winCopyRetryInterval, win_upload_retry_count winUploadRetryCount, win_upload_retry_interval winUploadRetryInterval, upload_incremental_enabled uploadIncrementalEnabled, ms_build_path msBuildPath, update_time updateTime from t_settings where id = 1";
 
             let dataResult: DataResultType<RowSettingsType> = {
                 code: 0,
@@ -21,7 +21,7 @@ export function useSettingsDb() {
                     await (await db()).execute("INSERT INTO t_settings (id) VALUES (1);");
                     rows = await (await db()).select<RowSettingsType[]>(selectSql);
                 }
-                dataResult.data = rows[0];
+                dataResult.data = { ...rows[0], uploadIncrementalEnabled: rows[0].uploadIncrementalEnabled ?? 1 };
                 dataResult.msg = "查询设置成功";
             } catch (error) {
                 dataResult.code = -1;
@@ -35,8 +35,8 @@ export function useSettingsDb() {
          * 保存全局设置（upsert id=1）。
          */
         saveSettings: async (data: RowSettingsType) => {
-            const updateSql = "UPDATE t_settings SET one_click_publish_enabled = $1, win_service_retry_count = $2, win_service_retry_interval = $3, win_copy_retry_count = $4, win_copy_retry_interval = $5, win_upload_retry_count = $6, win_upload_retry_interval = $7, ms_build_path = $8, update_time = $9 WHERE id = 1";
-            const insertSql = "INSERT INTO t_settings (id, one_click_publish_enabled, win_service_retry_count, win_service_retry_interval, win_copy_retry_count, win_copy_retry_interval, win_upload_retry_count, win_upload_retry_interval, ms_build_path, update_time) VALUES(1, $1, $2, $3, $4, $5, $6, $7, $8, $9)";
+            const updateSql = "UPDATE t_settings SET one_click_publish_enabled = $1, win_service_retry_count = $2, win_service_retry_interval = $3, win_copy_retry_count = $4, win_copy_retry_interval = $5, win_upload_retry_count = $6, win_upload_retry_interval = $7, upload_incremental_enabled = $8, ms_build_path = $9, update_time = $10 WHERE id = 1";
+            const insertSql = "INSERT INTO t_settings (id, one_click_publish_enabled, win_service_retry_count, win_service_retry_interval, win_copy_retry_count, win_copy_retry_interval, win_upload_retry_count, win_upload_retry_interval, upload_incremental_enabled, ms_build_path, update_time) VALUES(1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
             const bindValues = [
                 data.oneClickPublishEnabled,
                 data.winServiceRetryCount,
@@ -45,6 +45,7 @@ export function useSettingsDb() {
                 data.winCopyRetryInterval,
                 data.winUploadRetryCount,
                 data.winUploadRetryInterval,
+                data.uploadIncrementalEnabled ?? 1,
                 data.msBuildPath,
                 formatDate(new Date(), "YYYY-mm-dd HH:MM:SS"),
             ];

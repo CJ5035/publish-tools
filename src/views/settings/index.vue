@@ -36,6 +36,13 @@
           <el-input-number v-model="form.winUploadRetryInterval" :min="1" :max="60" :step="1" />
         </el-form-item>
 
+        <!-- 上传方式 -->
+        <el-divider content-position="left">{{ $t('message.settings.uploadMode') }}</el-divider>
+        <el-form-item :label="$t('message.settings.uploadIncremental')">
+          <el-switch v-model="form.uploadIncrementalEnabled" :active-value="1" :inactive-value="0" />
+          <span class="settings-tip">{{ $t('message.settings.uploadIncrementalTip') }}</span>
+        </el-form-item>
+
         <!-- MsBuild 路径 -->
         <el-divider content-position="left">{{ $t('message.settings.msBuildPath') }}</el-divider>
         <el-form-item :label="$t('message.settings.msBuildPath')">
@@ -110,7 +117,10 @@ const load = async () => {
   loading.value = true;
   const r = await settingsDb.getSettings();
   loading.value = false;
-  if (r.code === 0 && r.data) Object.assign(form, r.data);
+  if (r.code === 0 && r.data) {
+    Object.assign(form, r.data);
+    form.uploadIncrementalEnabled = r.data.uploadIncrementalEnabled ?? 1;
+  }
 };
 
 onMounted(load);
