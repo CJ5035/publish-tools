@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   insertBackup: vi.fn(),
   safeJsonParse: vi.fn(),
   uploadServerFilesWithRetry: vi.fn(),
+  isIncrementalUploadEnabled: vi.fn(),
+  syncDirWithRetry: vi.fn(),
   prepareWpfReleaseArchive: vi.fn(),
   notifyWpfArchiveReady: vi.fn(),
   commitWpfRelease: vi.fn(),
@@ -39,8 +41,12 @@ vi.mock("@/utils/outPublishInfo", () => ({
 }));
 vi.mock("@/utils/deployTaskRecorder", () => ({ createDeployRecorder: mocks.createDeployRecorder }));
 vi.mock("@/utils/wpfDllClassify", () => ({ classifyWpfDlls: vi.fn() }));
-vi.mock("@/utils/publishSettings", () => ({ getRetryArgs: () => ({}) }));
+vi.mock("@/utils/publishSettings", () => ({
+  getRetryArgs: () => ({}),
+  isIncrementalUploadEnabled: mocks.isIncrementalUploadEnabled,
+}));
 vi.mock("@/utils/uploadServerFilesWithRetry", () => ({ uploadServerFilesWithRetry: mocks.uploadServerFilesWithRetry }));
+vi.mock("@/utils/syncDirWithRetry", () => ({ syncDirWithRetry: mocks.syncDirWithRetry }));
 vi.mock("@/utils/backupAppconfig", () => ({
   loadBackupItems: mocks.loadBackupItems,
   backupRemoteServer: mocks.backupRemoteServer,
@@ -68,6 +74,7 @@ import {
   projectPublish,
   publishBeforeBackup,
   publishWpfClient,
+  serverPublish,
 } from "./usePublishFlow";
 
 const makeConfigItems = () => ({
@@ -110,6 +117,12 @@ beforeEach(() => {
   mocks.backupRemoteServer.mockResolvedValue({ code: 0, msg: "", data: [] });
   mocks.insertBackup.mockResolvedValue({ code: 0, msg: "" });
   mocks.uploadServerFilesWithRetry.mockResolvedValue({ code: 0, msg: "", data: true });
+  mocks.isIncrementalUploadEnabled.mockReturnValue(true);
+  mocks.syncDirWithRetry.mockResolvedValue({
+    code: 0,
+    msg: "",
+    data: { total: 2, uploaded: 1, skipped: 1, bytes: 100, scanMs: 5, transferMs: 10 },
+  });
   mocks.prepareWpfReleaseArchive.mockResolvedValue({
     runId: "run_test",
     projectName: "测试项目",
@@ -880,5 +893,178 @@ describe("WpfClient 批次归档和安全提交接入", () => {
       { stagedPath: "/srv/wpf/Manifest.xml.uploading.run_commit", remotePath: "/srv/wpf/Manifest.xml", sha256: "candidate-manifest", previousSha256: "previous-manifest", isManifest: true },
     ]);
     expect(mocks.cmdInvoke).toHaveBeenCalledWith("wpf_finish_archive_run", expect.objectContaining({ status: "success" }));
+  });
+});
+
+describe("服务目录增量同步上传", () => {
+  const dockerServer = {
+    id: 1,
+    projectId: 1,
+    projectName: "测试项目",
+    name: "Api服务器",
+    os: 2,
+    ip: "127.0.0.1",
+    port: 22,
+    account: "root",
+    pwd: "pwd",
+    description: null,
+  };
+  const serverPathArr = [
+    {
+      label: "",
+      value: [{ identity: "webapi", path: "/srv/api" }],
+    },
+  ];
+
+  it("差异上传开启时传 force=false 并输出跳过数与耗时日志", async () => {
+    const currLog = { content: { uploadFile: {} as Record<string, unknown> } };
+    const print = vi.fn(() => currLog);
+    const ctx = makeContext({
+      logger: { print, clear: vi.fn(), logs: { value: [] } },
+    });
+    mocks.isIncrementalUploadEnabled.mockReturnValue(true);
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      if (name === "read_files") return { code: 0, msg: "", data: ["a.dll", "b.dll"] };
+      return { code: 0, msg: "", data: "" };
+    });
+    mocks.syncDirWithRetry.mockImplementation(async (_args: any, options: any) => {
+      options.onProgress?.({
+        tabId: "sync_1",
+        current: 1,
+        total: 2,
+        uploaded: 0,
+        skipped: 1,
+        fileName: "a.dll",
+      });
+      expect(currLog.content.uploadFile).toEqual({
+        prefix: "已处理（已跳过 1 个）：",
+        currNumber: 1,
+        totalNumber: 2,
+      });
+      return {
+        code: 0,
+        msg: "",
+        data: { total: 2, uploaded: 1, skipped: 1, bytes: 100, scanMs: 5, transferMs: 10 },
+      };
+    });
+
+    await expect(serverPublish(ctx, dockerServer, serverPathArr, "WebApiHost")).resolves.toBe(true);
+
+    expect(mocks.syncDirWithRetry).toHaveBeenCalledTimes(1);
+    expect(mocks.syncDirWithRetry).toHaveBeenCalledWith(
+      {
+        localDir: "D:/out/WebApiHost",
+        remoteDir: "/srv/api",
+        username: "root",
+        password: "pwd",
+        server: "127.0.0.1:22",
+        force: false,
+      },
+      expect.objectContaining({
+        signal: ctx.signal,
+        waitIfPaused: expect.any(Function),
+        onProgress: expect.any(Function),
+        onRetry: expect.any(Function),
+      })
+    );
+    expect(currLog.content.uploadFile).toEqual({
+      prefix: "已处理（已跳过 1 个）：",
+      currNumber: 2,
+      totalNumber: 2,
+    });
+    expect(print).toHaveBeenCalledWith(
+      "已同步到 WebApiHost 服务器：上传 1 个，跳过未变更 1 个（比对 5ms，传输 10ms）.",
+      "log-success"
+    );
+  });
+
+  it("差异上传关闭时传 force=true 且日志为全量上传不含比对", async () => {
+    const ctx = makeContext();
+    mocks.isIncrementalUploadEnabled.mockReturnValue(false);
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      if (name === "read_files") return { code: 0, msg: "", data: ["a.dll", "b.dll"] };
+      return { code: 0, msg: "", data: "" };
+    });
+    mocks.syncDirWithRetry.mockResolvedValue({
+      code: 0,
+      msg: "",
+      data: { total: 2, uploaded: 2, skipped: 0, bytes: 200, scanMs: 0, transferMs: 12 },
+    });
+
+    await expect(serverPublish(ctx, dockerServer, serverPathArr, "WebApiHost")).resolves.toBe(true);
+
+    expect(mocks.syncDirWithRetry).toHaveBeenCalledWith(
+      expect.objectContaining({ force: true }),
+      expect.any(Object)
+    );
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      "已全量上传 2 个文件到 WebApiHost 服务器（传输 12ms）.",
+      "log-success"
+    );
+    const messages = (ctx.logger.print as ReturnType<typeof vi.fn>).mock.calls.map(([msg]) => String(msg));
+    expect(messages.some((msg) => msg.includes("比对"))).toBe(false);
+  });
+
+  it("本地目录为空时跳过 syncDirWithRetry 并打印告警与 0 文件日志后继续启动服务", async () => {
+    const ctx = makeContext();
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      if (name === "read_files") return { code: 0, msg: "", data: [] };
+      return { code: 0, msg: "", data: "" };
+    });
+
+    await expect(serverPublish(ctx, dockerServer, serverPathArr, "WebApiHost")).resolves.toBe(true);
+
+    expect(mocks.syncDirWithRetry).not.toHaveBeenCalled();
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      "未获取到 WebApiHost 项目的程序集文件，可点击【获取程序集】排查.",
+      "log-warning"
+    );
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      "已将 0 个文件上传到 WebApiHost 服务器.",
+      "log-success"
+    );
+    expect(mocks.cmdInvoke).toHaveBeenCalledWith("execute_remote_command", {
+      username: "root",
+      password: "pwd",
+      server: "127.0.0.1:22",
+      command: "docker start webapi",
+    });
+  });
+
+  it("syncDirWithRetry 返回失败时记录 deployRecorder 失败状态并返回 false", async () => {
+    const step = vi.fn().mockResolvedValue(42);
+    const done = vi.fn().mockResolvedValue(undefined);
+    const finish = vi.fn().mockResolvedValue(undefined);
+    const ctx = makeContext({
+      deployRecorder: { taskId: 1, runId: "run_1", step, done, finish },
+    });
+    mocks.cmdInvoke.mockImplementation(async (name: string) => {
+      if (name === "read_files") return { code: 0, msg: "", data: ["a.dll"] };
+      return { code: 0, msg: "", data: "" };
+    });
+    mocks.syncDirWithRetry.mockImplementation(async (_args: any, options: any) => {
+      options.onRetry?.(1, 10, 3, "连接超时");
+      return { code: 1, msg: "", data: "SFTP 连接失败" };
+    });
+
+    await expect(serverPublish(ctx, dockerServer, serverPathArr, "WebApiHost")).resolves.toBe(false);
+
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      "目录上传失败，3s 后重试 (1/10)：连接超时",
+      "log-warning"
+    );
+    expect(done).toHaveBeenCalledWith(42, "running", { step: "upload", retryCount: 1 });
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      "服务 WebApiHost 发布失败：SFTP 连接失败.",
+      "log-error"
+    );
+    expect(done).toHaveBeenCalledWith(42, "failed", {
+      errorMessage: "服务 WebApiHost 发布失败：SFTP 连接失败",
+      step: "upload",
+    });
+    expect(mocks.cmdInvoke).not.toHaveBeenCalledWith(
+      "execute_remote_command",
+      expect.objectContaining({ command: "docker start webapi" })
+    );
   });
 });

@@ -12,8 +12,8 @@ import {
 import { createDeployRecorder } from "@/utils/deployTaskRecorder";
 import { classifyWpfDlls } from "@/utils/wpfDllClassify";
 import { sendNotification } from "@tauri-apps/plugin-notification";
-import { getRetryArgs } from "@/utils/publishSettings";
-import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
+import { getRetryArgs, isIncrementalUploadEnabled } from "@/utils/publishSettings";
+import { syncDirWithRetry } from "@/utils/syncDirWithRetry";
 import {
   commitWpfRelease,
   notifyWpfArchiveReady,
@@ -685,69 +685,19 @@ export const publishScheduleServer = async (ctx: PublishContext) => {
         await ctx.deployRecorder?.done(detailId, "running", { step: "upload" });
 
         /* 上传文件到服务器 */
-        const currLog = ctx.logger.print(`服务 ${scheduleServerName} 正在发布.`);
-
-        // 获取项目输出路径
-        let localPath = ctx.assemblyOutPath + "/" + scheduleServerName;
+        const localPath = ctx.assemblyOutPath + "/" + scheduleServerName;
         const remotePath = removeSlash(serverPathVal.path);
-        const projectFiles = await readDirFiles(ctx, localPath);
-        if (projectFiles.length < 1) {
-          ctx.logger.print(
-            `未获取到 ${scheduleServerName} 项目的程序集文件，可点击【获取程序集】进行排查.`,
-            "log-warning"
-          );
-          // return false;
-        }
-        let uploadFileNumber: UploadFileNumberType = {
-          currNumber: 0,
-          totalNumber: projectFiles.length,
-          prefix: "已上传：",
-        };
-        // let localFiles = new Array();
-        // let remoteFiles = new Array();
-        for (let l = 0; l < projectFiles.length; l++) {
-          await checkCanContinueHome(ctx);
-          const projectFile = projectFiles[l];
-          // localFiles.push(`${localPath}/${projectFile}`);
-          // remoteFiles.push(`${remotePath}/${projectFile}`);
-          const uploadServerFileResult = await uploadServerFilesWithRetry(
-            {
-              localPaths: [`${localPath}/${projectFile}`],
-              remotePaths: [`${remotePath}/${projectFile}`],
-              username: uName,
-              password: uPwd,
-              server: serverAddress,
-            },
-            {
-              onRetry: (attempt, maxRetries, error) => {
-                ctx.logger.print(
-                  `文件上传失败，${getRetryArgs("upload").retry_interval_secs}s 后重试 (${attempt}/${maxRetries})：${error}`,
-                  "log-warning"
-                );
-                ctx.deployRecorder?.done(detailId, "running", { step: "upload", retryCount: attempt });
-              },
-            }
-          );
-          if (uploadServerFileResult.code !== 0) {
-            ctx.logger.print(
-              `服务 ${scheduleServerName} 发布失败：${uploadServerFileResult.data}.`,
-              "log-error"
-            );
-            await ctx.deployRecorder?.done(detailId, "failed", { errorMessage: `服务 ${scheduleServerName} 发布失败：${uploadServerFileResult.data}`, step: "upload" });
-            return false;
-          }
-          uploadFileNumber.currNumber++;
-          currLog.content.uploadFile.prefix = uploadFileNumber.prefix;
-          currLog.content.uploadFile.currNumber =
-            uploadFileNumber.currNumber;
-          currLog.content.uploadFile.totalNumber =
-            uploadFileNumber.totalNumber;
-        }
-
-        ctx.logger.print(
-          `已将 ${projectFiles.length} 个文件上传到 ${scheduleServerName} 服务器.`,
-          "log-success"
+        const uploaded = await uploadServiceDir(
+          ctx,
+          detailId,
+          scheduleServerName,
+          localPath,
+          remotePath,
+          uName,
+          uPwd,
+          serverAddress
         );
+        if (!uploaded) return false;
         await ctx.deployRecorder?.done(detailId, "running", { step: "switch" });
         ctx.logger.print(`服务 ${scheduleServerName} 正在启动.`);
         let startServiceResult;
@@ -1454,6 +1404,84 @@ export const publishWpfClient = async (ctx: PublishContext) => {
   }
 };
 
+// 上传服务目录（增量/全量同步与重试）
+async function uploadServiceDir(
+  ctx: PublishContext,
+  detailId: number | null,
+  serviceName: string,
+  localPath: string,
+  remotePath: string,
+  username: string,
+  password: string,
+  serverAddress: string
+): Promise<boolean> {
+  const currLog = ctx.logger.print(`服务 ${serviceName} 正在发布.`);
+  const projectFiles = await readDirFiles(ctx, localPath);
+  if (projectFiles.length < 1) {
+    ctx.logger.print(
+      `未获取到 ${serviceName} 项目的程序集文件，可点击【获取程序集】排查.`,
+      "log-warning"
+    );
+    await checkCanContinueHome(ctx);
+    ctx.logger.print(`已将 0 个文件上传到 ${serviceName} 服务器.`, "log-success");
+    return true;
+  }
+  const force = !isIncrementalUploadEnabled();
+  const syncResult = await syncDirWithRetry(
+    {
+      localDir: localPath,
+      remoteDir: remotePath,
+      username,
+      password,
+      server: serverAddress,
+      force,
+    },
+    {
+      signal: ctx.signal,
+      waitIfPaused: ctx.isScheduled ? undefined : () => checkCanContinueHome(ctx),
+      onProgress: (p) => {
+        currLog.content.uploadFile.prefix =
+          p.skipped > 0 ? `已处理（已跳过 ${p.skipped} 个）：` : "已处理：";
+        currLog.content.uploadFile.currNumber = p.current;
+        currLog.content.uploadFile.totalNumber = p.total;
+      },
+      onRetry: (attempt, maxRetries, intervalSecs, error) => {
+        ctx.logger.print(
+          `目录上传失败，${intervalSecs}s 后重试 (${attempt}/${maxRetries})：${error}`,
+          "log-warning"
+        );
+        void ctx.deployRecorder?.done(detailId, "running", { step: "upload", retryCount: attempt });
+      },
+    }
+  );
+  if (syncResult.code !== 0) {
+    ctx.logger.print(`服务 ${serviceName} 发布失败：${syncResult.data}.`, "log-error");
+    await ctx.deployRecorder?.done(detailId, "failed", {
+      errorMessage: `服务 ${serviceName} 发布失败：${syncResult.data}`,
+      step: "upload",
+    });
+    return false;
+  }
+  await checkCanContinueHome(ctx);
+  const stats = syncResult.data;
+  currLog.content.uploadFile.prefix =
+    !force && stats.skipped > 0 ? `已处理（已跳过 ${stats.skipped} 个）：` : "已处理：";
+  currLog.content.uploadFile.currNumber = stats.total;
+  currLog.content.uploadFile.totalNumber = stats.total;
+  if (force) {
+    ctx.logger.print(
+      `已全量上传 ${stats.uploaded} 个文件到 ${serviceName} 服务器（传输 ${stats.transferMs}ms）.`,
+      "log-success"
+    );
+  } else {
+    ctx.logger.print(
+      `已同步到 ${serviceName} 服务器：上传 ${stats.uploaded} 个，跳过未变更 ${stats.skipped} 个（比对 ${stats.scanMs}ms，传输 ${stats.transferMs}ms）.`,
+      "log-success"
+    );
+  }
+  return true;
+}
+
 // 发布服务
 export const serverPublish = async (
   ctx: PublishContext,
@@ -1526,65 +1554,19 @@ export const serverPublish = async (
       await ctx.deployRecorder?.done(detailId, "running", { step: "upload" });
 
       /* 上传文件到服务器 */
-      const currLog = ctx.logger.print(`服务 ${serverName} 正在发布.`);
-
-      // 获取项目输出路径
-      let localPath = ctx.assemblyOutPath + "/" + serverName;
+      const localPath = ctx.assemblyOutPath + "/" + serverName;
       const remotePath = removeSlash(serverPathVal.path);
-      const projectFiles = await readDirFiles(ctx, localPath);
-      if (projectFiles.length < 1) {
-        ctx.logger.print(
-          `未获取到 ${serverName} 项目的程序集文件，可点击【获取程序集】排查.`,
-          "log-warning"
-        );
-        // return;
-      }
-      let uploadFileNumber: UploadFileNumberType = {
-        currNumber: 0,
-        totalNumber: projectFiles.length,
-        prefix: "已上传：",
-      };
-      for (let l = 0; l < projectFiles.length; l++) {
-        await checkCanContinueHome(ctx);
-        const projectFile = projectFiles[l];
-        const uploadServerFileResult = await uploadServerFilesWithRetry(
-          {
-            localPaths: [`${localPath}/${projectFile}`],
-            remotePaths: [`${remotePath}/${projectFile}`],
-            username: uName,
-            password: uPwd,
-            server: serverAddress,
-          },
-          {
-            onRetry: (attempt, maxRetries, error) => {
-              ctx.logger.print(
-                `文件上传失败，${getRetryArgs("upload").retry_interval_secs}s 后重试 (${attempt}/${maxRetries})：${error}`,
-                "log-warning"
-              );
-              ctx.deployRecorder?.done(detailId, "running", { step: "upload", retryCount: attempt });
-            },
-          }
-        );
-        if (uploadServerFileResult.code !== 0) {
-          ctx.logger.print(
-            `服务 ${serverName} 发布失败：${uploadServerFileResult.data}.`,
-            "log-error"
-          );
-          await ctx.deployRecorder?.done(detailId, "failed", { errorMessage: `服务 ${serverName} 发布失败：${uploadServerFileResult.data}`, step: "upload" });
-          return false;
-        }
-        uploadFileNumber.currNumber++;
-        currLog.content.uploadFile.prefix =
-          uploadFileNumber.prefix;
-        currLog.content.uploadFile.currNumber =
-          uploadFileNumber.currNumber;
-        currLog.content.uploadFile.totalNumber =
-          uploadFileNumber.totalNumber;
-      }
-      ctx.logger.print(
-        `已将 ${projectFiles.length} 个文件上传到 ${serverName}服务器.`,
-        "log-success"
+      const uploaded = await uploadServiceDir(
+        ctx,
+        detailId,
+        serverName,
+        localPath,
+        remotePath,
+        uName,
+        uPwd,
+        serverAddress
       );
+      if (!uploaded) return false;
       await ctx.deployRecorder?.done(detailId, "running", { step: "switch" });
       ctx.logger.print(`服务 ${serverName} 正在启动.`);
       let startServiceResult;
