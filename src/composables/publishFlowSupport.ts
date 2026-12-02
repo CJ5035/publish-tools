@@ -141,6 +141,8 @@ export interface PublishContext {
   fileSummary?: PublishFileSummary;
   /** 手动页面接收 WpfClient 归档进度；定时发布不传 */
   onWpfArchiveReady?: (info: RunInfo) => void;
+  /** 发布前预检已通过（同一 ctx 内避免一键发布与 projectPublish 重复预检） */
+  preflightPassed?: boolean;
 }
 
 // 便捷工厂：页面/调度器各自填充业务字段

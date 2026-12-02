@@ -61,6 +61,7 @@ declare type ConfigItemsType = {
 	isBackup: number | null;
 	isNewVersion: boolean | null;
 	backupBasePath?: string | null;  // 服务端备份基础路径
+	isPreflight?: number | null;     // 发布前预检开关（缺省按 1 开启）
 }
 
 // appconfig

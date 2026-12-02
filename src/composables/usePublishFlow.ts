@@ -25,6 +25,7 @@ import type { RunInfo } from "@/types/wpfRelease";
 import { loadBackupItems, backupRemoteServer } from "@/utils/backupAppconfig";
 import { formatSkippedFileLines } from "@/utils/remoteBackupCopy";
 import { safeJsonParse } from "@/utils/safeJsonParse";
+import { isPreflightEnabled, runPreflight } from "@/utils/preflight";
 import { collectActivePublishTargets, isTypeActive, APP_TYPE_ORDER, type PublishServerTarget } from "@/views/home/publishSections";
 import { decideSkipByFileCounts, type ServiceFileCount } from "@/views/home/publishSections";
 import { type PublishContext, type PublishFileSummary, type PublishFileItem } from "./publishFlowSupport";
@@ -113,8 +114,39 @@ export const checkCanContinueHome = async (ctx: PublishContext) => {
   }
 };
 
+// 发布前只读预检（仅写日志，不弹窗；同一 ctx 通过一次后不再重复检查）
+async function runPublishPreflight(ctx: PublishContext, checkMsBuild: boolean): Promise<boolean> {
+  if (ctx.preflightPassed) return true;
+  if (!isPreflightEnabled(ctx.appconfig.configItems)) {
+    ctx.logger.print("应用配置已关闭[发布前预检]，跳过预检。", "log-warning");
+    return true;
+  }
+  ctx.logger.print("正在执行发布前预检...");
+  const report = await runPreflight({
+    appconfig: ctx.appconfig,
+    resolveServer: (id) => getServerDetail(ctx, id),
+    checkRemoteService: false,
+    checkMsBuild,
+    statusMap: ctx.status.map,
+  });
+  for (const item of report.items) {
+    if (item.level === "error") ctx.logger.print(`[预检错误] ${item.title}：${item.detail}`, "log-error");
+    else if (item.level === "warn") ctx.logger.print(`[预检警告] ${item.title}：${item.detail}`, "log-warning");
+  }
+  if (!report.passed) {
+    ctx.logger.print(`发布前预检未通过（${report.errorCount} 项错误），发布已中止。`, "log-error");
+    return false;
+  }
+  ctx.preflightPassed = true;
+  ctx.logger.print(`发布前预检通过（耗时 ${report.durationMs}ms）。`, "log-success");
+  return true;
+}
+
 // 一健发布
 export const oneClickPublishing = async (ctx: PublishContext) => {
+  // 发布前预检
+  if (!(await runPublishPreflight(ctx, true))) return false;
+
   // 编译项目
   const buildProjectsResult = await buildProjects(ctx);
   if (!buildProjectsResult) return false;
@@ -166,6 +198,7 @@ export const projectPublish = async (ctx: PublishContext) => {
     ctx.logger.print(`服务器校验未通过：${targetText.join("、")}。请到应用配置重新选择后再发布。`, "log-error");
     return false;
   }
+  if (!(await runPublishPreflight(ctx, false))) return false;
   const publishStartTime = Date.now();
   const serviceNames = APP_TYPE_ORDER.filter(({ key }) =>
     isTypeActive((ctx.appconfig.configItems as any)[key]?.clientPath, ctx.status.map[key])

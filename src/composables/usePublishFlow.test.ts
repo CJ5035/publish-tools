@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   wpfListArchiveRuns: vi.fn(),
   wpfPruneArchive: vi.fn(),
   sendNotification: vi.fn(),
+  isPreflightEnabled: vi.fn(),
+  runPreflight: vi.fn(),
 }));
 
 vi.mock("@/utils/command", () => ({ cmdInvoke: mocks.cmdInvoke }));
@@ -66,6 +68,10 @@ vi.mock("@/database/servers/index", () => ({ useServerDb: () => ({ getServerById
 vi.mock("@/database/teamFoundationServer/index", () => ({ useTfsDb: () => ({}) }));
 vi.mock("@/database/git/index", () => ({ useGitDb: () => ({}) }));
 vi.mock("@/database/backups/index", () => ({ useBackupDb: () => ({ insertBackup: mocks.insertBackup }) }));
+vi.mock("@/utils/preflight", () => ({
+  isPreflightEnabled: mocks.isPreflightEnabled,
+  runPreflight: mocks.runPreflight,
+}));
 
 import {
   collectServiceFileSummary,
@@ -148,6 +154,8 @@ beforeEach(() => {
   mocks.safeJsonParse.mockImplementation((value: string, fallback: unknown) => {
     try { return JSON.parse(value); } catch { return fallback; }
   });
+  mocks.isPreflightEnabled.mockReturnValue(true);
+  mocks.runPreflight.mockResolvedValue({ items: [], errorCount: 0, warnCount: 0, passed: true, durationMs: 1 });
 });
 
 describe("projectPublish 发布前服务器校验", () => {
@@ -234,6 +242,37 @@ describe("projectPublish 发布前服务器校验", () => {
     await projectPublish(ctx);
 
     expect(mocks.getServerById).not.toHaveBeenCalled();
+  });
+
+  it("发布前预检失败时 projectPublish 立即返回 false 且不创建 deployRecorder", async () => {
+    const ctx = makeContext();
+    mocks.runPreflight.mockResolvedValueOnce({
+      items: [{ id: "ssh-1", title: "服务器连通性[Api]", level: "error", detail: "连接失败" }],
+      errorCount: 1,
+      warnCount: 0,
+      passed: false,
+      durationMs: 5,
+    });
+
+    await expect(projectPublish(ctx)).resolves.toBe(false);
+
+    expect(mocks.runPreflight).toHaveBeenCalledTimes(1);
+    expect(mocks.createDeployRecorder).not.toHaveBeenCalled();
+  });
+
+  it("关闭 isPreflight 时跳过 runPreflight 继续发布流程", async () => {
+    const confirmBeforeUpload = vi.fn().mockResolvedValue(false);
+    const ctx = makeContext({ confirmBeforeUpload });
+    mocks.isPreflightEnabled.mockReturnValue(false);
+    mocks.cmdInvoke.mockImplementation(async (name: string) =>
+      name === "list_files_with_meta"
+        ? { code: 0, msg: "", data: [{ name: "Api.dll", modifiedTime: "2026-09-22 09:00:00", size: 10 }] }
+        : { code: 0, msg: "", data: [] });
+
+    await expect(projectPublish(ctx)).resolves.toBe(false);
+
+    expect(mocks.runPreflight).not.toHaveBeenCalled();
+    expect(mocks.createDeployRecorder).toHaveBeenCalledTimes(1);
   });
 });
 

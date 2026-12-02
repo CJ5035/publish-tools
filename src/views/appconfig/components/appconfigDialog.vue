@@ -506,6 +506,12 @@
                 inline-prompt active-text="开启" inactive-text="关闭" size="default" />
             </el-form-item>
           </el-col>
+          <el-col :span="6" class="mt15">
+            <el-form-item label="发布前预检" prop="isPreflight">
+              <el-switch v-model="state.ruleForm.configItems.isPreflight" :active-value="1" :inactive-value="0"
+                inline-prompt active-text="开启" inactive-text="关闭" size="default" />
+            </el-form-item>
+          </el-col>
           <el-col :span="24" class="mb15">
             <el-form-item label="备份路径" prop="configItems.backupBasePath">
               <el-input v-model="state.ruleForm.configItems.backupBasePath" placeholder="选填，配置后备份到指定路径；不填则使用默认路径"
@@ -651,6 +657,7 @@ const state = reactive<FormDialogType<RowAppconfigType>>({
       },
       isRebuild: 1,
       isBackup: 0,
+      isPreflight: 1,
       isNewVersion: false,
     },
   },
@@ -1313,6 +1320,7 @@ const formReset = () => {
   state.ruleForm.configItems.wpfClient.compressFileJson = "";
   clearAllModuleServers();
   state.ruleForm.configItems.isRebuild = 1;
+  state.ruleForm.configItems.isPreflight = 1;
   selectTfsItem.value = {
     id: null,
     tfsName: null,
@@ -1356,6 +1364,9 @@ const applyAppconfigRow = (row: RowAppconfigType) => {
   state.dialog.editId = clonedRow?.id ?? null;
   Object.assign(state.ruleForm, clonedRow);
   normalizeWpfClientServer(state.ruleForm.configItems.wpfClient);
+  if (state.ruleForm.configItems.isPreflight === null || state.ruleForm.configItems.isPreflight === undefined) {
+    state.ruleForm.configItems.isPreflight = 1;
+  }
   // 生成目录/压缩文件按配置本身重置，避免沿用上一个项目的取值
   generateDirs.value = safeJsonParse<string[]>(
     state.ruleForm.configItems.wpfClient.generateDirJson,

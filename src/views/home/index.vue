@@ -56,7 +56,10 @@
                       state.publishData.appconfigData.id == null ||
                       state.publishData.appconfigData.id <= 0
                       " @click="onOpenAppConfig"></el-button>
-                    <el-button title="刷新|重置" size="small" text :icon="Refresh"
+                    <el-button title="发布前预检" size="small" text :icon="CircleCheck"
+                       :disabled="uiLocked || showEmptyAppConfig || !state.publishData.appconfigData.id"
+                       @click="onOpenPreflight"></el-button>
+                     <el-button title="刷新|重置" size="small" text :icon="Refresh"
                       :disabled="uiLocked"
                       @click="getProjectDefault({ keepCurrentEnvironment: true })"></el-button>
                   </div>
@@ -368,6 +371,7 @@
       @exec-done="onExecDone" @refresh="getPublishAppconfigs()" ref="generatePublishDialogRef" />
     <scheduled-publish-dialog ref="scheduledPublishDialogRef" @refresh="getPublishAppconfigs()" />
     <publish-confirm-dialog ref="publishConfirmDialogRef" />
+    <preflight-dialog ref="preflightDialogRef" />
     <el-dialog v-model="wpfArchiveDialogVisible" title="WpfClient 发布包与人工恢复" width="min(1040px, 96vw)" destroy-on-close>
       <el-empty v-if="wpfArchiveRuns.length === 0" description="当前服务器路径下没有本地归档批次" />
       <template v-else>
@@ -438,7 +442,7 @@ import {
   type Ref,
 } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { Refresh, CircleClose, EditPen, VideoPause, VideoPlay, Close } from "@element-plus/icons-vue";
+import { Refresh, CircleClose, EditPen, VideoPause, VideoPlay, Close, CircleCheck } from "@element-plus/icons-vue";
 import { useRouter } from "vue-router";
 import { useProjectDb } from "@/database/project/index";
 import { useAppconfigDb } from "@/database/appconfig/index";
@@ -504,6 +508,7 @@ const appconfigDialogRef = ref();
 const generatePublishDialogRef = ref();
 const scheduledPublishDialogRef = ref();
 const publishConfirmDialogRef = ref();
+const preflightDialogRef = ref();
 const AppconfigDialog = defineAsyncComponent(
   () => import("@/views/appconfig/components/appconfigDialog.vue")
 );
@@ -512,6 +517,9 @@ const GeneratePublishDialog = defineAsyncComponent(
 );
 const ScheduledPublishDialog = defineAsyncComponent(
   () => import("@/views/home/components/scheduledPublishDialog.vue")
+);
+const PreflightDialog = defineAsyncComponent(
+  () => import("./components/preflightDialog.vue")
 );
 const PublishConfirmDialog = defineAsyncComponent(
   () => import("./components/publishConfirmDialog.vue")
@@ -1262,6 +1270,12 @@ const getProjectList = async () => {
     return;
   }
   projectList.value = dataResult.data.data;
+};
+
+// 发布前预检弹窗（只读）
+const onOpenPreflight = () => {
+  if (uiLocked.value || showEmptyAppConfig.value || !state.publishData.appconfigData.id) return;
+  preflightDialogRef.value?.openDialog(state.publishData.appconfigData, publishStatus);
 };
 
 // 编辑发布配置信息
