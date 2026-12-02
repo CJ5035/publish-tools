@@ -209,3 +209,33 @@ export function filterAppconfigForDialog(appconfig: RowAppconfigType, status: Pu
   }
   return { ...appconfig, configItems };
 }
+
+// ===== DLL 范围无命中跳过（需求：20260914-DLL范围无命中服务自动跳过） =====
+
+/** 单个 active 服务的输出文件计数；null = 扫描失败（计数未知，保守不跳过、不参与全空判定） */
+export interface ServiceFileCount {
+  key: AppTypeKey;
+  count: number | null;
+}
+
+/** 零命中跳过决策；allEmpty 为 true 时调用方必须直接中止发布且不做任何标记 */
+export interface SkipDecision {
+  allEmpty: boolean;
+  skipped: ReadonlyArray<{ key: AppTypeKey; pascal: string }>;
+}
+
+/**
+ * 由计数表得出跳过名单：
+ * - count === 0 → 跳过；
+ * - count === null（未知）→ 不跳过，也不参与全空判定；
+ * - 空入参（active 为 0）→ 不触发全空（失败续发的重试边界）。
+ */
+export const decideSkipByFileCounts = (counts: readonly ServiceFileCount[]): SkipDecision => ({
+  allEmpty: counts.length > 0 && counts.every((entry) => entry.count === 0),
+  skipped: counts
+    .filter((entry) => entry.count === 0)
+    .map(({ key }) => ({
+      key,
+      pascal: APP_TYPE_ORDER.find((item) => item.key === key)?.pascal ?? key,
+    })),
+});

@@ -199,6 +199,10 @@ describe("projectPublish 发布前服务器校验", () => {
   it("所有目标有效后才进入既有获取程序集和确认流程", async () => {
     const confirmBeforeUpload = vi.fn().mockResolvedValue(false);
     const ctx = makeContext({ confirmBeforeUpload });
+    mocks.cmdInvoke.mockImplementation(async (name: string) =>
+      name === "list_files_with_meta"
+        ? { code: 0, msg: "", data: [{ name: "Api.dll", modifiedTime: "2026-09-22 09:00:00", size: 10 }] }
+        : { code: 0, msg: "", data: [] });
 
     await expect(projectPublish(ctx)).resolves.toBe(false);
 
@@ -433,7 +437,7 @@ describe("WpfClient 发布文件清单", () => {
     expect(confirmBeforeUpload).not.toHaveBeenCalled();
   });
 
-  it("WpfClient 空输出阻断定时发布，并把手动空输出交给确认回调", async () => {
+  it("WpfClient 空输出：仅 WpfClient active 时定时链路全空中止；WpfClient + 其它服务有命中时手动链路按服务跳过", async () => {
     const scheduled = makeContext({ isScheduled: true });
     scheduled.status.map = { webApiHost: "removed", scheduleServer: "removed", webClient: "removed", wpfClient: "pending", spcMonitor: "removed" };
     Object.assign(scheduled.appconfig.configItems.wpfClient, {
@@ -444,23 +448,20 @@ describe("WpfClient 发布文件清单", () => {
       serverPath: "D:/wpf-live",
     });
     scheduled.appconfig.configItems.isBackup = 0;
-    mocks.cmdInvoke.mockImplementation(async (name: string) => name === "list_files_with_meta"
-      ? { code: 0, msg: "", data: [{ name: "Plugins.zip", modifiedTime: "2026-09-22 09:00:00", size: 10 }] }
-      : { code: 0, msg: "", data: [] });
+    mocks.cmdInvoke.mockImplementation(async (name: string) =>
+      name === "list_files_with_meta" ? { code: 0, msg: "", data: [] } : { code: 0, msg: "", data: [] });
 
     await expect(projectPublish(scheduled)).resolves.toBe(false);
     expect(scheduled.logger.print).toHaveBeenCalledWith(
-      expect.stringContaining("没有可发布文件"),
+      expect.stringContaining("DLL 范围内未命中任何文件"),
       "log-error"
     );
+    expect(scheduled.status.map.wpfClient).toBe("pending");
 
-    const confirmBeforeUpload = vi.fn(async (summary: any) => {
-      expect(summary.items.find((item: any) => item.service === "WpfClient")?.count).toBe(0);
-      manual.signal.stopped = true;
-      return true;
-    });
+    const confirmBeforeUpload = vi.fn().mockResolvedValue(true);
     const manual = makeContext({ confirmBeforeUpload });
-    manual.status.map = { webApiHost: "removed", scheduleServer: "removed", webClient: "removed", wpfClient: "pending", spcMonitor: "removed" };
+    manual.status.map = { webApiHost: "pending", scheduleServer: "removed", webClient: "removed", wpfClient: "pending", spcMonitor: "removed" };
+    Object.assign(manual.appconfig.configItems.webApiHost, { clientPath: "D:/api" });
     Object.assign(manual.appconfig.configItems.wpfClient, {
       clientPath: "D:/wpf",
       generateDirJson: '["Domain","UI"]',
@@ -469,9 +470,65 @@ describe("WpfClient 发布文件清单", () => {
       serverPath: "D:/wpf-live",
     });
     manual.appconfig.configItems.isBackup = 0;
+    const filesByPath: Record<string, any[]> = {
+      "D:/out/WebApiHost": [{ name: "Api.dll", modifiedTime: "2026-09-22 09:00:00", size: 10 }],
+    };
+    mocks.cmdInvoke.mockImplementation(async (name: string, args: any) =>
+      name === "list_files_with_meta"
+        ? { code: 0, msg: "", data: filesByPath[args.path] ?? [] }
+        : { code: 0, msg: "", data: [] });
 
-    await expect(projectPublish(manual)).rejects.toThrow("PUBLISH_STOPPED");
-    expect(confirmBeforeUpload).toHaveBeenCalledTimes(1);
+    await expect(projectPublish(manual)).resolves.toBe(true);
+    expect(manual.logger.print).toHaveBeenCalledWith(
+      expect.stringContaining("跳过发布（不停服务、不上传）"),
+      "log-warning"
+    );
+    expect(manual.status.map.wpfClient).toBe("published");
+    expect(manual.status.map.webApiHost).toBe("published");
+  });
+
+  it("部分服务零命中时自动跳过，摘要按实际口径统计", async () => {
+    const ctx = makeContext();
+    ctx.status.map = { webApiHost: "pending", scheduleServer: "removed", webClient: "pending", wpfClient: "removed", spcMonitor: "removed" };
+    Object.assign(ctx.appconfig.configItems.webApiHost, { clientPath: "D:/api" });
+    Object.assign(ctx.appconfig.configItems.webClient, { clientPath: "D:/web" });
+    ctx.appconfig.configItems.isBackup = 0;
+    const filesByPath: Record<string, any[]> = {
+      "D:/out/WebApiHost": [],
+      "D:/out/WebClient": [{ name: "Web.js", modifiedTime: "2026-09-22 09:00:00", size: 10 }],
+    };
+    mocks.cmdInvoke.mockImplementation(async (name: string, args: any) =>
+      name === "list_files_with_meta"
+        ? { code: 0, msg: "", data: filesByPath[args.path] ?? [] }
+        : { code: 0, msg: "", data: [] });
+
+    await expect(projectPublish(ctx)).resolves.toBe(true);
+
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      expect.stringContaining("服务 WebApiHost 在 DLL 范围内未命中任何文件"),
+      "log-warning"
+    );
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      expect.stringContaining("成功 1 个服务（跳过 4 个：ScheduleServer、SpcMonitor、WpfClient、WebApiHost）"),
+      "log-success"
+    );
+    expect(ctx.status.map.webApiHost).toBe("published");
+  });
+
+  it("全部服务零命中时中止发布且不标记任何服务", async () => {
+    const ctx = makeContext();
+    ctx.status.map = { webApiHost: "pending", scheduleServer: "removed", webClient: "removed", wpfClient: "removed", spcMonitor: "removed" };
+    Object.assign(ctx.appconfig.configItems.webApiHost, { clientPath: "D:/api" });
+    ctx.appconfig.configItems.isBackup = 0;
+    mocks.cmdInvoke.mockImplementation(async (name: string) =>
+      name === "list_files_with_meta" ? { code: 0, msg: "", data: [] } : { code: 0, msg: "", data: [] });
+
+    await expect(projectPublish(ctx)).resolves.toBe(false);
+    expect(ctx.logger.print).toHaveBeenCalledWith(
+      expect.stringContaining("DLL 范围内未命中任何文件"),
+      "log-error"
+    );
+    expect(ctx.status.map.webApiHost).toBe("pending");
   });
 });
 

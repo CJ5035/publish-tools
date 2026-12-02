@@ -4,6 +4,7 @@ import {
   APP_TYPE_DISPLAY,
   buildAppSections,
   collectActivePublishTargets,
+  decideSkipByFileCounts,
   filterAppconfigForDialog,
   isTypeActive,
   type PublishStatusMap,
@@ -300,5 +301,54 @@ describe("filterAppconfigForDialog", () => {
     const filtered = filterAppconfigForDialog(appconfig, status);
     expect(filtered.configItems.wpfClient.clientPath).toBe("");
     expect(appconfig.configItems.wpfClient.clientPath).toBe("D:/src/WpfClient/bin"); // 原对象不被篡改
+  });
+});
+
+describe("decideSkipByFileCounts", () => {
+  it("部分命中：计数 0 的进跳过名单，非 0 不进，allEmpty 为 false", () => {
+    const decision = decideSkipByFileCounts([
+      { key: "webApiHost", count: 0 },
+      { key: "webClient", count: 12 },
+    ]);
+    expect(decision.allEmpty).toBe(false);
+    expect(decision.skipped).toEqual([{ key: "webApiHost", pascal: "WebApiHost" }]);
+  });
+
+  it("全命中：跳过名单为空", () => {
+    const decision = decideSkipByFileCounts([{ key: "webApiHost", count: 5 }]);
+    expect(decision.allEmpty).toBe(false);
+    expect(decision.skipped).toEqual([]);
+  });
+
+  it("全部计数为 0：allEmpty 为 true（全空中止信号）", () => {
+    const decision = decideSkipByFileCounts([
+      { key: "webApiHost", count: 0 },
+      { key: "wpfClient", count: 0 },
+    ]);
+    expect(decision.allEmpty).toBe(true);
+  });
+
+  it("空入参（active 为 0，失败续发边界）：不触发全空", () => {
+    expect(decideSkipByFileCounts([])).toEqual({ allEmpty: false, skipped: [] });
+  });
+
+  it("计数未知（null）不进跳过名单，也不触发全空", () => {
+    const decision = decideSkipByFileCounts([
+      { key: "webApiHost", count: 0 },
+      { key: "scheduleServer", count: null },
+    ]);
+    expect(decision.allEmpty).toBe(false);
+    expect(decision.skipped).toEqual([{ key: "webApiHost", pascal: "WebApiHost" }]);
+  });
+
+  it("保持入参顺序，且 pascal 取自 APP_TYPE_ORDER", () => {
+    const decision = decideSkipByFileCounts([
+      { key: "spcMonitor", count: 0 },
+      { key: "webApiHost", count: 0 },
+    ]);
+    expect(decision.skipped).toEqual([
+      { key: "spcMonitor", pascal: "SpcMonitor" },
+      { key: "webApiHost", pascal: "WebApiHost" },
+    ]);
   });
 });

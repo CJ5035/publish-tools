@@ -25,6 +25,7 @@ import type { RunInfo } from "@/types/wpfRelease";
 import { loadBackupItems, backupRemoteServer } from "@/utils/backupAppconfig";
 import { safeJsonParse } from "@/utils/safeJsonParse";
 import { collectActivePublishTargets, isTypeActive, APP_TYPE_ORDER, type PublishServerTarget } from "@/views/home/publishSections";
+import { decideSkipByFileCounts, type ServiceFileCount } from "@/views/home/publishSections";
 import { type PublishContext, type PublishFileSummary, type PublishFileItem } from "./publishFlowSupport";
 import { useProjectDb } from "@/database/project/index";
 import { useServerDb } from "@/database/servers/index";
@@ -181,32 +182,31 @@ export const projectPublish = async (ctx: PublishContext) => {
     const getAppAssemblysResult = await getApplicationAssemblys(ctx);
     if (!getAppAssemblysResult) return false;
 
+    // 零命中扫描：DLL 范围内未命中任何文件的服务跳过发布（不停服务、不上传）。
+    // 数据源为 getApplicationAssemblys 生成的 ctx.fileSummary（与确认弹窗同一口径）。
+    // 顺序约束：先判全空（不做任何标记、直接失败，保证不改配置重试结果一致），再做跳过标记。
     const wpfOutputDir = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}`;
-    const wpfIsActive = isTypeActive(configItems.wpfClient.clientPath, ctx.status.map.wpfClient);
-    if (wpfIsActive) {
-      const summary = ctx.fileSummary;
-      if (!summary) {
-        ctx.logger.print(`无法读取 WpfClient 输出目录 ${wpfOutputDir} 的文件清单，已阻止发布。`, "log-error");
-        return false;
-      }
-      if (summary.scanFailed.includes(wpfClientName)) {
-        ctx.logger.print(`扫描 WpfClient 输出目录失败：${wpfOutputDir}，已阻止发布。`, "log-error");
-        return false;
-      }
-      const wpfSummary = summary.items.find((item) => item.service === wpfClientName);
-      if (!wpfSummary) {
-        ctx.logger.print(`WpfClient 输出目录 ${wpfOutputDir} 未生成文件清单，已阻止发布。`, "log-error");
-        return false;
-      }
-      if (wpfSummary.count === 0 && ctx.isScheduled) {
-        ctx.logger.print(`定时发布停止：WpfClient 输出目录 ${wpfOutputDir} 没有可发布文件。`, "log-error");
-        return false;
-      }
-      if (wpfSummary.count === 0 && !ctx.confirmBeforeUpload) {
-        ctx.logger.print(`WpfClient 输出目录 ${wpfOutputDir} 没有可发布文件，当前流程无法进行人工确认。`, "log-error");
-        return false;
-      }
+    const fileSummary = ctx.fileSummary;
+    if (!fileSummary) {
+      ctx.logger.print("未生成发布文件清单，已中止发布，请检查程序集输出目录。", "log-error");
+      return false;
     }
+    if (fileSummary.scanFailed.includes(wpfClientName)) {
+      ctx.logger.print(`扫描 WpfClient 输出目录失败：${wpfOutputDir}，已阻止发布。`, "log-error");
+      return false;
+    }
+    const fileCounts: ServiceFileCount[] = APP_TYPE_ORDER.filter(({ key }) =>
+      isTypeActive((configItems as any)[key]?.clientPath, ctx.status.map[key])
+    ).map(({ key, pascal }) => {
+      const item = fileSummary.items.find((entry) => entry.service === pascal);
+      return { key, count: item ? item.count : null };
+    });
+    const skipDecision = decideSkipByFileCounts(fileCounts);
+    if (skipDecision.allEmpty) {
+      ctx.logger.print("DLL 范围内未命中任何文件，已中止发布，请检查范围配置。", "log-error");
+      return false;
+    }
+    const emptySkippedKeys = new Set(skipDecision.skipped.map(({ key }) => key));
 
     // 发布前确认（手动/一键链路；定时 ctx 无钩子不弹，无人值守行为不变）
     if (ctx.confirmBeforeUpload) {
@@ -220,6 +220,11 @@ export const projectPublish = async (ctx: PublishContext) => {
         ctx.logger.print("已取消发布：已获取的程序集保留，可打开输出目录核对后重试。", "log-warning");
         return false;
       }
+    }
+
+    for (const { key, pascal } of skipDecision.skipped) {
+      ctx.status.markPublished(key);
+      ctx.logger.print(`服务 ${pascal} 在 DLL 范围内未命中任何文件，跳过发布（不停服务、不上传）。`, "log-warning");
     }
 
     // 发布前备份
@@ -293,9 +298,12 @@ export const projectPublish = async (ctx: PublishContext) => {
     ctx.status.markPublished("webClient");
     try {
       // 发布结果摘要：成功/跳过统计 + 耗时（失败路径由既有错误日志覆盖，不输出摘要）
-      const skippedCount = APP_TYPE_ORDER.length - serviceNames.length;
+      // 摘要口径：成功 = 参与发布且未被零命中跳过；跳过 = 未参与（未配置/已发布/已移除）+ 本次零命中跳过
+      const notParticipatingNames = APP_TYPE_ORDER.filter(({ pascal }) => !serviceNames.includes(pascal)).map(({ pascal }) => pascal);
+      const emptySkippedNames = APP_TYPE_ORDER.filter(({ key }) => emptySkippedKeys.has(key)).map(({ pascal }) => pascal);
+      const allSkippedNames = [...notParticipatingNames, ...emptySkippedNames];
       ctx.logger.print(
-        `发布完成摘要：成功 ${serviceNames.length} 个服务${skippedCount > 0 ? `（跳过 ${skippedCount} 个）` : ""}，耗时 ${((Date.now() - publishStartTime) / 1000).toFixed(1)}s。`,
+        `发布完成摘要：成功 ${serviceNames.length - emptySkippedNames.length} 个服务${allSkippedNames.length > 0 ? `（跳过 ${allSkippedNames.length} 个：${allSkippedNames.join("、")}）` : ""}，耗时 ${((Date.now() - publishStartTime) / 1000).toFixed(1)}s。`,
         "log-success"
       );
       sendNotification({
