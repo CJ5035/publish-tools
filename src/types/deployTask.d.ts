@@ -15,6 +15,7 @@ declare interface RowDeployTaskType {
 	endTime?: string;
 	rollbackTime?: string;
 	rollbackReason?: string;
+	backupId?: number | null;
 	createTime?: string;
 }
 

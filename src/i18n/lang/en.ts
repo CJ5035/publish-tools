@@ -16,6 +16,7 @@ export default {
 		tfs: 'TFS',
 		papersPublish: 'file publish',
 		schedule: 'scheduled tasks',
+		deployTask: 'Deploy History',
     git: 'Git Management',
 	},
 	staticRoutes: {

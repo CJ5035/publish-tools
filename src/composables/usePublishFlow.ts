@@ -529,6 +529,9 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
     ctx.logger.print(`备份失败：${insertResult.msg}.`, "log-error");
     return false;
   }
+  if (insertResult.data && insertResult.data > 0) {
+    await ctx.deployRecorder?.setBackupId?.(insertResult.data);
+  }
   return true;
 };
 

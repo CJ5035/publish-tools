@@ -125,10 +125,10 @@ const successServer = (id: number) => ({ code: 0, msg: "", data: { data: { id, n
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.cmdInvoke.mockResolvedValue({ code: 0, msg: "", data: [] });
-  mocks.createDeployRecorder.mockResolvedValue({ step: vi.fn(), done: vi.fn(), finish: vi.fn() });
+  mocks.createDeployRecorder.mockResolvedValue({ step: vi.fn(), done: vi.fn(), finish: vi.fn(), setBackupId: vi.fn() });
   mocks.getServerById.mockImplementation(async (id: number) => successServer(id));
   mocks.backupRemoteServer.mockResolvedValue({ code: 0, msg: "", data: [] });
-  mocks.insertBackup.mockResolvedValue({ code: 0, msg: "" });
+  mocks.insertBackup.mockResolvedValue({ code: 0, msg: "", data: 101 });
   mocks.uploadServerFilesWithRetry.mockResolvedValue({ code: 0, msg: "", data: true });
   mocks.isIncrementalUploadEnabled.mockReturnValue(true);
   mocks.syncDirWithRetry.mockResolvedValue({
@@ -473,6 +473,34 @@ describe("发布前定向备份", () => {
 
     expect(ctx.logger.print).toHaveBeenCalledWith("跳过 1 个远程不存在的文件：", "log-warning");
     expect(ctx.logger.print).toHaveBeenCalledWith("　　- NewFeature.dll", "log-warning");
+  });
+
+  it("成功写入备份后会关联 deployRecorder 的 backupId", async () => {
+    const setBackupId = vi.fn().mockResolvedValue(undefined);
+    const ctx = makeContext({ deployRecorder: { step: vi.fn(), done: vi.fn(), finish: vi.fn(), setBackupId } });
+    const target = { key: "wpfClient", id: 9, name: "Wpf服务器", paths: ["D:/wpf-live"] };
+    const wpfBackup = {
+      serverId: 9,
+      serverName: "Wpf服务器",
+      backupPaths: [{ identity: "WpfClient", publishPath: "D:/wpf-live", backupPath: "D:/backup/wpf", backFiles: ["Plugins.zip"] }],
+    };
+    const backupData = {
+      id: 0,
+      projectId: 1,
+      projectName: "测试项目",
+      environment: 1,
+      backupDate: "2026-09-22",
+      remark: "发布前备份",
+      backupItemsJson: "",
+      backupItems: { dllMode: null, dllModeValue: null, webApiHost: null, scheduleServer: null, webClient: null, wpfClient: [wpfBackup], spcMonitor: null, isNewVersion: false },
+    };
+    backupData.backupItemsJson = JSON.stringify(backupData.backupItems);
+    mocks.loadBackupItems.mockResolvedValue(backupData);
+
+    await expect(publishBeforeBackup(ctx, [target] as any)).resolves.toBe(true);
+
+    expect(setBackupId).toHaveBeenCalledTimes(1);
+    expect(setBackupId).toHaveBeenCalledWith(101);
   });
 });
 

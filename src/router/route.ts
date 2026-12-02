@@ -104,6 +104,20 @@ export const dynamicRoutes: Array<RouteRecordRaw> = [
 							isIframe: false,
 							icon: 'smom-icon smom-icon-duoyuanfabu'
 						},
+					},
+					{
+						path: '/deployTask',
+						name: 'deployTask',
+						component: () => import('@/views/deployTask/index.vue'),
+						meta: {
+							title: 'message.router.deployTask',
+							isLink: '',
+							isHide: false,
+							isKeepAlive: true,
+							isAffix: false,
+							isIframe: false,
+							icon: 'ele-Document'
+						},
 					}
 				]
 			},

@@ -99,7 +99,7 @@ import {
 } from "@/utils/remoteBackupCopy";
 
 // 定义子组件向父组件传值/事件
-const emit = defineEmits(["refresh"]);
+const emit = defineEmits(["refresh", "restored"]);
 
 // 引入项目管理数据库
 const restoreDb = useRestoreDb();
@@ -188,6 +188,7 @@ const onRestore = async () => {
   if (insertResult.code !== 0) {
     ElMessage.error(insertResult.msg);
   }
+  emit("restored", { backupId: backupItem.value.id, success: restoreResult });
 };
 
 const restoreRemoteServer = async (

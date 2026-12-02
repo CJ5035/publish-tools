@@ -1,7 +1,7 @@
 import { db } from '@/database/sqlite';
 import { formatDate } from "@/utils/formatTime";
 
-const TASK_COLS = "id, project_id projectId, project_name projectName, environment, appconfig_id appconfigId, run_id runId, trigger_type triggerType, status, operator, source, selected_services selectedServices, start_time startTime, end_time endTime, rollback_time rollbackTime, rollback_reason rollbackReason, create_time createTime";
+const TASK_COLS = "id, project_id projectId, project_name projectName, environment, appconfig_id appconfigId, run_id runId, trigger_type triggerType, status, operator, source, selected_services selectedServices, start_time startTime, end_time endTime, rollback_time rollbackTime, rollback_reason rollbackReason, backup_id backupId, create_time createTime";
 const DETAIL_COLS = "id, task_id taskId, run_id runId, service_name serviceName, server_id serverId, server_name serverName, server_identity serverIdentity, remote_path remotePath, status, retry_count retryCount, health_check_result healthCheckResult, backup_path backupPath, error_message errorMessage, step, start_time startTime, end_time endTime, create_time createTime";
 
 export function useDeployTaskDb() {
@@ -49,6 +49,63 @@ export function useDeployTaskDb() {
                 else { dataResult.msg = "记录回退信息失败"; }
             } catch (error) {
                 dataResult.code = -1; dataResult.msg = "记录回退信息出错：" + JSON.stringify(error); console.error(error);
+            }
+            return dataResult;
+        },
+
+        /** 关联发布前备份 ID */
+        updateTaskBackupId: async (id: number, backupId: number) => {
+            const sql = "UPDATE t_deploy_task SET backup_id = $1 WHERE id = $2";
+            const dataResult: DataResultType<number> = { code: 1, msg: "", data: 0 };
+            try {
+                const r = await (await db()).execute(sql, [backupId, id]);
+                if (r.rowsAffected > 0) { dataResult.code = 0; dataResult.data = id; dataResult.msg = "关联备份成功"; }
+                else { dataResult.msg = "关联备份失败"; }
+            } catch (error) {
+                dataResult.code = -1; dataResult.msg = "关联备份出错：" + JSON.stringify(error); console.error(error);
+            }
+            return dataResult;
+        },
+
+        /** 分页查询发布任务台账 */
+        getTaskPage: async (params: { projectName?: string; environment?: number | null; status?: string; skipCount: number; maxResultCount: number }) => {
+            const dataResult: DataResultType<{ total: number; data: RowDeployTaskType[] }> = {
+                code: 0, msg: "", data: { total: 0, data: [] },
+            };
+            try {
+                const conds: string[] = [];
+                const bind: unknown[] = [];
+                if (params.projectName) { bind.push(`%${params.projectName}%`); conds.push(`project_name LIKE $${bind.length}`); }
+                if (params.environment) { bind.push(params.environment); conds.push(`environment = $${bind.length}`); }
+                if (params.status) { bind.push(params.status); conds.push(`status = $${bind.length}`); }
+                const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+                const totalRows = await (await db()).select<{ cnt: number }[]>(`SELECT COUNT(*) cnt FROM t_deploy_task ${where}`, bind);
+                const total = totalRows[0]?.cnt ?? 0;
+                if (total < 1) return dataResult;
+                const listBind = [...bind, params.maxResultCount, params.skipCount];
+                const data = await (await db()).select<RowDeployTaskType[]>(
+                    `SELECT ${TASK_COLS} FROM t_deploy_task ${where} ORDER BY id DESC LIMIT $${listBind.length - 1} OFFSET $${listBind.length}`,
+                    listBind
+                );
+                dataResult.data = { total, data };
+                dataResult.msg = "查询任务台账成功";
+            } catch (error) {
+                dataResult.code = -1; dataResult.msg = "查询任务台账出错：" + JSON.stringify(error); console.error(error);
+            }
+            return dataResult;
+        },
+
+        /** 批量删除任务及其明细 */
+        deleteTasksByIds: async (ids: number[]) => {
+            const dataResult: DataResultType<boolean> = { code: 0, msg: "", data: true };
+            if (!ids.length) return dataResult;
+            try {
+                const placeholders = ids.map((_, idx) => `$${idx + 1}`).join(",");
+                await (await db()).execute(`DELETE FROM t_deploy_task_detail WHERE task_id IN (${placeholders})`, ids);
+                await (await db()).execute(`DELETE FROM t_deploy_task WHERE id IN (${placeholders})`, ids);
+                dataResult.msg = "删除任务成功";
+            } catch (error) {
+                dataResult.code = -1; dataResult.data = false; dataResult.msg = "删除任务出错：" + JSON.stringify(error); console.error(error);
             }
             return dataResult;
         },

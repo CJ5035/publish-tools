@@ -1,4 +1,5 @@
 import { db } from "@/database/sqlite";
+import { safeJsonParse } from "@/utils/safeJsonParse";
 
 export function useBackupDb() {
     return {
@@ -108,6 +109,28 @@ export function useBackupDb() {
                 console.error(error);
             }
             return dataResult;
+        },
+
+        /**
+         * 按 id 查询备份记录
+         * @param id 备份ID
+         * @returns 备份记录
+         */
+        getBackupById: async (id: number) => {
+            const sql = "select id, project_id projectId, project_name projectName, environment, backup_date backupDate, remark, backup_items_json backupItemsJson from t_backup where id = $1";
+            const res: DataResultType<RowBackupType | null> = { code: 0, msg: "", data: null };
+            try {
+                const rows = await (await db()).select<RowBackupType[]>(sql, [id]);
+                if (rows.length > 0) {
+                    const item = rows[0];
+                    item.backupItems = safeJsonParse<BackupItemsType>(item.backupItemsJson, {} as BackupItemsType);
+                    res.data = item;
+                }
+            } catch (error) {
+                res.code = -1;
+                res.msg = "查询备份记录出错：" + JSON.stringify(error);
+            }
+            return res;
         },
 
         /**

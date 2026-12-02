@@ -139,6 +139,7 @@ async function ensureSchema(database: Database) {
         end_time TEXT,
         rollback_time TEXT,
         rollback_reason TEXT,
+        backup_id INTEGER,
         create_time TEXT
     )`);
 
@@ -186,6 +187,11 @@ async function ensureSchema(database: Database) {
     const serverColumns = await database.select<{ name: string }[]>("PRAGMA table_info(t_server)");
     if (!serverColumns.some((column) => column.name === "env_tags")) {
         await database.execute("ALTER TABLE t_server ADD COLUMN env_tags TEXT");
+    }
+
+    const deployTaskColumns = await database.select<{ name: string }[]>("PRAGMA table_info(t_deploy_task)");
+    if (!deployTaskColumns.some((column) => column.name === "backup_id")) {
+        await database.execute("ALTER TABLE t_deploy_task ADD COLUMN backup_id INTEGER");
     }
 
     // ========== 改列（服务重试列名由 stop_retry 统一为 retry，老库存在旧列则逐列重命名） ==========

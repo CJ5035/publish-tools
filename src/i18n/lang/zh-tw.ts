@@ -16,6 +16,7 @@ export default {
 		tfs: 'TFS',
 		papersPublish: '文件發佈',
 		schedule: '定時任務',
+		deployTask: '發佈台帳',
 		git: 'Git',
 	},
 	staticRoutes: {

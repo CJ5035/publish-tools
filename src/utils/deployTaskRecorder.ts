@@ -25,6 +25,8 @@ export interface DeployRecorder {
     done(detailId: number | null, status: DeployDetailStatus, extra?: DeployRecorderDoneExtra): Promise<void>;
     /** 收尾：先把 running/pending 详情标 failed 再聚合任务状态；无详情安全返回 */
     finish(reason?: string): Promise<void>;
+    /** 关联本次发布产生的备份 ID（供台账一键回滚使用） */
+    setBackupId(backupId: number): Promise<void>;
 }
 
 /**
@@ -76,7 +78,14 @@ export async function createDeployRecorder(params: {
                 console.warn("任务记录-收尾失败：", e);
             }
         };
-        return { taskId, runId, step, done, finish };
+        const setBackupId = async (backupId: number): Promise<void> => {
+            try {
+                await deployTask.updateTaskBackupId(taskId, backupId);
+            } catch (e) {
+                console.warn("任务记录-关联备份失败：", e);
+            }
+        };
+        return { taskId, runId, step, done, finish, setBackupId };
     } catch (e) {
         console.warn("创建发布任务记录失败，本次发布不记录：", e);
         return null;

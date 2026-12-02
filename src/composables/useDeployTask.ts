@@ -118,5 +118,10 @@ export function useDeployTask() {
         await db.recordRollback(taskId, reason);
     };
 
-    return { createTask, appendDetail, updateDetailStatus, finishTask, finishDeployRun, recordRollback, genRunId };
+    /** 关联发布前备份 ID */
+    const updateTaskBackupId = async (taskId: number, backupId: number) => {
+        await db.updateTaskBackupId(taskId, backupId);
+    };
+
+    return { createTask, appendDetail, updateDetailStatus, finishTask, finishDeployRun, recordRollback, updateTaskBackupId, genRunId };
 }
