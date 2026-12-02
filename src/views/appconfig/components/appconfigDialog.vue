@@ -544,6 +544,7 @@ import { useGitDb } from "@/database/git/index";
 import { formatDate, DEFAULT_DATE_TIME_START, DEFAULT_DATE_TIME_END } from "@/utils/formatTime";
 import { serializeDllModeDateRange } from "@/utils/dllModeValue";
 import { getDefaultSubObject, removeSlash } from "@/utils/other";
+import { safeJsonParse } from "@/utils/safeJsonParse";
 
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh", "environment-change"]);
@@ -563,7 +564,7 @@ const tfsList = ref<RowTfsType[]>();
 const gitList = ref<RowGitType[]>();
 const formDisabled = ref(false);
 const generateDirs = ref<string[]>([]);
-const compressFiles = ref([]);
+const compressFiles = ref<string[]>([]);
 const dllModeDate = ref<[Date, Date]>();
 // 日期范围选择器默认时间：起始日 00:00:00，截止日 23:59:59（覆盖截止日全天）
 const DLL_MODE_DEFAULT_TIME: [Date, Date] = [DEFAULT_DATE_TIME_START, DEFAULT_DATE_TIME_END];
@@ -750,13 +751,14 @@ const onSlnFileChange = async () => {
 
 // 项目管理切换监听
 const onProjectChange = async (val: number) => {
-  getServerList(val);
-  state.ruleForm.configItems.webApiHost.serverIds = [];
-  state.ruleForm.configItems.webApiHost.serverArr = [];
-  state.ruleForm.configItems.webClient.serverIds = [];
-  state.ruleForm.configItems.webClient.serverArr = [];
-  state.ruleForm.configItems.spcMonitor.serverIds = [];
-  state.ruleForm.configItems.spcMonitor.serverArr = [];
+  if (isBindingCopiedRow.value) {
+    ++loadSeq;
+    lastSelection = { projectId: val, environment: state.ruleForm.environment };
+    clearAllModuleServers();
+    await getServerList(val);
+    return;
+  }
+  await loadAppconfigForSelection(val, state.ruleForm.environment);
 };
 
 // 是否 10.2+ 版本切换
@@ -815,7 +817,11 @@ const onDllModeChange = async (val: string) => {
 
 // 环境切换
 const onEnvironmentChange = async (val: number) => {
-  console.log("环境切换为：", val);
+  if (isBindingCopiedRow.value || !state.ruleForm.projectId) {
+    lastSelection = { projectId: state.ruleForm.projectId, environment: val };
+    return;
+  }
+  await loadAppconfigForSelection(state.ruleForm.projectId, val);
 };
 
 // 获取模式切换
@@ -1260,6 +1266,34 @@ const submitValidate = async (formEl: FormInstance | undefined) => {
   });
 };
 
+// 防止快速切换项目/环境时旧异步请求回写覆盖新选择
+let loadSeq = 0;
+// 防止异步拉取服务器列表乱序覆盖 serverList.value
+let serverListSeq = 0;
+// 记录上一次已生效的「项目+环境」选择，查库失败时回滚 v-model 避免表单割裂
+let lastSelection: { projectId: number | null; environment: number | null } = {
+  projectId: null,
+  environment: 1,
+};
+// 标记当前编辑的是否为「复制新增」生成的未绑定项目行（row.id 非空且 projectId 为空）
+const isBindingCopiedRow = ref(false);
+
+// 清空全部五个模块的服务器绑定（formReset 与「复制新增」行绑定项目切换时共用）
+const clearAllModuleServers = () => {
+  state.ruleForm.configItems.webApiHost.serverIds = [];
+  state.ruleForm.configItems.webApiHost.serverArr = [];
+  state.ruleForm.configItems.webClient.serverIds = [];
+  state.ruleForm.configItems.webClient.serverArr = [];
+  state.ruleForm.configItems.scheduleServer.serverIds = [];
+  state.ruleForm.configItems.scheduleServer.serverArr = [];
+  state.ruleForm.configItems.wpfClient.serverId = null;
+  state.ruleForm.configItems.wpfClient.serverName = null;
+  state.ruleForm.configItems.wpfClient.serverIds = [];
+  state.ruleForm.configItems.wpfClient.serverArr = [];
+  state.ruleForm.configItems.spcMonitor.serverIds = [];
+  state.ruleForm.configItems.spcMonitor.serverArr = [];
+};
+
 // 表单重置
 const formReset = () => {
   state.ruleForm = getDefaultSubObject(state.ruleForm);
@@ -1271,19 +1305,13 @@ const formReset = () => {
   if (state.ruleForm.environment == 0) state.ruleForm.environment = 1;
   state.dialog.editId = null;
   state.dialog.type = "add";
+  isBindingCopiedRow.value = false;
+  lastSelection = { projectId: null, environment: 1 };
   generateDirs.value = [];
   state.ruleForm.configItems.wpfClient.generateDirJson = "";
-  state.ruleForm.configItems.webApiHost.serverIds = [];
-  state.ruleForm.configItems.webApiHost.serverArr = [];
-  state.ruleForm.configItems.webClient.serverIds = [];
-  state.ruleForm.configItems.webClient.serverArr = [];
-  state.ruleForm.configItems.scheduleServer.serverIds = [];
-  state.ruleForm.configItems.scheduleServer.serverArr = [];
-  state.ruleForm.configItems.wpfClient.serverId = null;
-  state.ruleForm.configItems.wpfClient.serverIds = [];
-  state.ruleForm.configItems.wpfClient.serverArr = [];
-  state.ruleForm.configItems.spcMonitor.serverIds = [];
-  state.ruleForm.configItems.spcMonitor.serverArr = [];
+  compressFiles.value = [];
+  state.ruleForm.configItems.wpfClient.compressFileJson = "";
+  clearAllModuleServers();
   state.ruleForm.configItems.isRebuild = 1;
   selectTfsItem.value = {
     id: null,
@@ -1300,13 +1328,111 @@ const formReset = () => {
       },
     ],
   };
+  selectGitItem.value = {
+    id: null,
+    gitName: null,
+    selectModel: "日期",
+    selectValue: [
+      {
+        placeholder: "日期开始(必填)",
+        value: "",
+      },
+      {
+        placeholder: "日期结束(选填，空为最新)",
+        value: "",
+      },
+    ],
+  };
   tfsDetected.value = null;
   tfsDetectFailed.value = "";
   tfsMatchedExisting.value = false;
 };
 
+// 将应用配置行填充到表单（打开修改弹窗、弹窗内切换项目/环境时复用）
+const applyAppconfigRow = (row: RowAppconfigType) => {
+  formReset();
+  const clonedRow = _.cloneDeep(row);
+  state.dialog.type = "edit";
+  state.dialog.editId = clonedRow?.id ?? null;
+  Object.assign(state.ruleForm, clonedRow);
+  normalizeWpfClientServer(state.ruleForm.configItems.wpfClient);
+  // 生成目录/压缩文件按配置本身重置，避免沿用上一个项目的取值
+  generateDirs.value = safeJsonParse<string[]>(
+    state.ruleForm.configItems.wpfClient.generateDirJson,
+    []
+  );
+  compressFiles.value = safeJsonParse<string[]>(
+    state.ruleForm.configItems.wpfClient.compressFileJson,
+    []
+  );
+
+  if (state.ruleForm.dllModeValue && state.ruleForm.dllMode == "日期范围") {
+    const dateJson = safeJsonParse<unknown>(state.ruleForm.dllModeValue, []);
+    if (Array.isArray(dateJson) && dateJson.length >= 2) {
+      dllModeDate.value = [new Date(String(dateJson[0])), new Date(String(dateJson[1]))];
+    }
+  }
+
+  if (state.ruleForm.dllModeValue && state.ruleForm.dllMode == "TFS") {
+    const parsedTfs = safeJsonParse<SelectTfsType | null>(state.ruleForm.dllModeValue, null);
+    if (parsedTfs) selectTfsItem.value = parsedTfs;
+  }
+
+  if (state.ruleForm.dllModeValue && state.ruleForm.dllMode == "Git") {
+    const parsedGit = safeJsonParse<SelectGitType | null>(state.ruleForm.dllModeValue, null);
+    if (parsedGit) selectGitItem.value = parsedGit;
+  }
+
+  lastSelection = {
+    projectId: state.ruleForm.projectId,
+    environment: state.ruleForm.environment,
+  };
+  appconfigDialogFormRef.value?.clearValidate();
+};
+
+// 按「项目+环境」载入应用配置；目标项目该环境无配置时清空表单并转为新增
+const loadAppconfigForSelection = async (
+  projectId: number | null,
+  environment: number | null
+) => {
+  if (!projectId) return;
+  const seq = ++loadSeq;
+  const envVal = environment || 1;
+  // 先查目标配置：查询失败时回滚 v-model 并报错返回，避免 projectId/environment 与原 editId 割裂
+  const result = await appconfigDb.getPublishAppconfigs(projectId, envVal);
+  if (seq !== loadSeq) return;
+  if (result.code !== 0) {
+    state.ruleForm.projectId = lastSelection.projectId;
+    state.ruleForm.environment = lastSelection.environment;
+    ElMessage.error(result.msg || "查询应用配置失败");
+    return;
+  }
+  // 服务器下拉选项需在填表前就绪，配置里的服务器才能在界面上正常回显
+  await getServerList(projectId);
+  if (seq !== loadSeq) return;
+  const row = result.data?.data;
+
+  if (row && row.id) {
+    applyAppconfigRow(row);
+    state.dialog.title = `${formDisabled.value ? "查看" : "修改"}应用配置`;
+    state.dialog.submitTxt = "修 改";
+    return;
+  }
+
+  // 目标项目该环境暂无配置：保留项目/环境选择，其余按新增处理，清空全部五个模块的服务器
+  formReset();
+  state.ruleForm.projectId = projectId;
+  state.ruleForm.environment = envVal;
+  lastSelection = { projectId, environment: envVal };
+  state.dialog.title = "新增应用配置";
+  state.dialog.submitTxt = "新 增";
+  appconfigDialogFormRef.value?.clearValidate();
+};
+
 // 打开弹窗
 const openDialog = async (type: string, row: RowAppconfigType | undefined) => {
+  ++loadSeq;
+  ++serverListSeq;
   /* Start: 重置表单内容 */
   formDisabled.value = type === "viewer";
   formReset();
@@ -1315,39 +1441,10 @@ const openDialog = async (type: string, row: RowAppconfigType | undefined) => {
   await getTfsList();
   await getGitList();
   await nextTick(async () => {
-    if (type === "edit" || type === "viewer") {
-      state.dialog.type = "edit";
-      state.dialog.editId = row?.id;
-      Object.assign(state.ruleForm, row);
-      normalizeWpfClientServer(state.ruleForm.configItems.wpfClient);
-      if (state.ruleForm.configItems.wpfClient.generateDirJson) {
-        generateDirs.value = JSON.parse(
-          state.ruleForm.configItems.wpfClient.generateDirJson
-        );
-      }
-      if (state.ruleForm.configItems.wpfClient.compressFileJson) {
-        compressFiles.value = JSON.parse(
-          state.ruleForm.configItems.wpfClient.compressFileJson
-        );
-      }
-
-      if (state.ruleForm.dllModeValue && state.ruleForm.dllMode == "日期范围") {
-        let dateJson = JSON.parse(state.ruleForm.dllModeValue);
-        let beginDate = new Date(dateJson[0]);
-        let endDate = new Date(dateJson[1]);
-        dllModeDate.value = [beginDate, endDate];
-      }
-
-      if (state.ruleForm.dllModeValue && state.ruleForm.dllMode == "TFS") {
-        selectTfsItem.value = JSON.parse(state.ruleForm.dllModeValue);
-      }
-
-      if (state.ruleForm.dllModeValue && state.ruleForm.dllMode == "Git") {
-        selectGitItem.value = JSON.parse(state.ruleForm.dllModeValue);
-      }
-
-      appconfigDialogFormRef.value?.clearValidate();
-
+    if ((type === "edit" || type === "viewer") && row) {
+      applyAppconfigRow(row);
+      // 必须在 applyAppconfigRow（内部会 formReset）之后设置
+      isBindingCopiedRow.value = Boolean(row.id && !row.projectId);
       state.dialog.title = `${formDisabled.value ? "查看" : "修改"}应用配置`;
       state.dialog.submitTxt = "修 改";
     } else {
@@ -1361,6 +1458,8 @@ const openDialog = async (type: string, row: RowAppconfigType | undefined) => {
 
 // 关闭弹窗
 const closeDialog = () => {
+  ++loadSeq;
+  ++serverListSeq;
   state.dialog.show = false;
 };
 
@@ -1482,7 +1581,11 @@ const getGitList = async () => {
 
 // 查询服务器信息
 const getServerList = async (projectId: number | null) => {
-  if (!projectId) return;
+  const seq = ++serverListSeq;
+  if (!projectId) {
+    serverList.value = [];
+    return;
+  }
   let dataResult = await serverDb.getServerList({
     projectId: projectId,
     name: null,
@@ -1490,7 +1593,9 @@ const getServerList = async (projectId: number | null) => {
     skipCount: 0,
     maxResultCount: 1000,
   });
+  if (seq !== serverListSeq) return;
   if (dataResult.code !== 0) {
+    serverList.value = [];
     ElMessage.error(dataResult.msg);
     return;
   }
