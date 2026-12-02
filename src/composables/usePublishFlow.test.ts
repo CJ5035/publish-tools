@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   sendNotification: vi.fn(),
   isPreflightEnabled: vi.fn(),
   runPreflight: vi.fn(),
+  isPullLatestEnabled: vi.fn(),
+  pullLatestCode: vi.fn(),
 }));
 
 vi.mock("@/utils/command", () => ({ cmdInvoke: mocks.cmdInvoke }));
@@ -72,11 +74,16 @@ vi.mock("@/utils/preflight", () => ({
   isPreflightEnabled: mocks.isPreflightEnabled,
   runPreflight: mocks.runPreflight,
 }));
+vi.mock("@/utils/sourceControl", () => ({
+  isPullLatestEnabled: mocks.isPullLatestEnabled,
+  pullLatestCode: mocks.pullLatestCode,
+}));
 
 import {
   collectServiceFileSummary,
   getServerDetail,
   newPublishWpfClient,
+  oneClickPublishing,
   projectPublish,
   publishBeforeBackup,
   publishWpfClient,
@@ -156,6 +163,8 @@ beforeEach(() => {
   });
   mocks.isPreflightEnabled.mockReturnValue(true);
   mocks.runPreflight.mockResolvedValue({ items: [], errorCount: 0, warnCount: 0, passed: true, durationMs: 1 });
+  mocks.isPullLatestEnabled.mockReturnValue(true);
+  mocks.pullLatestCode.mockResolvedValue({ code: 0, msg: "", data: { skipped: true } });
 });
 
 describe("projectPublish 发布前服务器校验", () => {
@@ -273,6 +282,29 @@ describe("projectPublish 发布前服务器校验", () => {
 
     expect(mocks.runPreflight).not.toHaveBeenCalled();
     expect(mocks.createDeployRecorder).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("oneClickPublishing 获取最新代码", () => {
+  it("预检通过后获取最新代码失败（冲突）时返回 false，不进入编译/发布", async () => {
+    const ctx = makeContext();
+    mocks.pullLatestCode.mockResolvedValueOnce({ code: 1, msg: "存在冲突", data: { skipped: false } });
+
+    await expect(oneClickPublishing(ctx)).resolves.toBe(false);
+
+    expect(mocks.runPreflight).toHaveBeenCalledTimes(1);
+    expect(mocks.pullLatestCode).toHaveBeenCalledTimes(1);
+    expect(mocks.createDeployRecorder).not.toHaveBeenCalled();
+  });
+
+  it("拉取完成后响应中途停止信号（抛出 PUBLISH_STOPPED）", async () => {
+    const ctx = makeContext();
+    mocks.pullLatestCode.mockImplementationOnce(async () => {
+      ctx.signal.stopped = true;
+      return { code: 0, msg: "ok", data: { skipped: false } };
+    });
+
+    await expect(oneClickPublishing(ctx)).rejects.toThrow("PUBLISH_STOPPED");
   });
 });
 

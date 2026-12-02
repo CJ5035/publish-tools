@@ -59,6 +59,9 @@
                     <el-button title="发布前预检" size="small" text :icon="CircleCheck"
                        :disabled="uiLocked || showEmptyAppConfig || !state.publishData.appconfigData.id"
                        @click="onOpenPreflight"></el-button>
+                     <el-button title="获取最新代码" size="small" text :icon="Download"
+                       :disabled="uiLocked || showEmptyAppConfig || !state.publishData.appconfigData.id"
+                       @click="onPullLatestCode"></el-button>
                      <el-button title="刷新|重置" size="small" text :icon="Refresh"
                       :disabled="uiLocked"
                       @click="getProjectDefault({ keepCurrentEnvironment: true })"></el-button>
@@ -442,7 +445,7 @@ import {
   type Ref,
 } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { Refresh, CircleClose, EditPen, VideoPause, VideoPlay, Close, CircleCheck } from "@element-plus/icons-vue";
+import { Refresh, CircleClose, EditPen, VideoPause, VideoPlay, Close, CircleCheck, Download } from "@element-plus/icons-vue";
 import { useRouter } from "vue-router";
 import { useProjectDb } from "@/database/project/index";
 import { useAppconfigDb } from "@/database/appconfig/index";
@@ -457,6 +460,7 @@ import mittBus from "@/utils/mitt";
 import { useSettingsDb } from "@/database/settings/index";
 import { loadPublishSettings } from "@/utils/publishSettings";
 import { safeJsonParse } from "@/utils/safeJsonParse";
+import { pullLatestCode } from "@/utils/sourceControl";
 import {
   buildAppSections,
   filterAppconfigForDialog,
@@ -532,6 +536,7 @@ const showEmptyAppConfig = ref(false);
 const basicConfigSaving = ref(false);
 const configDialogOpening = ref(false);
 const configLoadCount = ref(0);
+const pullingCode = ref(false);
 let configLoadSequence = 0;
 // 环境显隐：仅展示当前项目已配置的环境（探测结果复用，替代 onProjectChange/getProjectDefault 里的重复循环）
 const ENV_LABELS: ReadonlyArray<{ value: number; label: string }> = [
@@ -1064,7 +1069,7 @@ const visibleFunModule = computed(() => {
 // 任一功能模块 loading 中，所有会写入/重载 state.publishData 的入口统一禁用
 // （定时发布执行中一项已随页面级定时逻辑退场：调度器以独立 ctx 执行，不再读取页面 state）
 const uiLocked = computed(
-  () => state.funModule.some((m) => m.loading) || rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || configLoadCount.value > 0
+  () => state.funModule.some((m) => m.loading) || rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || configLoadCount.value > 0 || pullingCode.value
 );
 
 // 功能模块触发
@@ -1124,6 +1129,10 @@ const onFunModuleHandle = async (index: number) => {
   let currModule = state.funModule.find((item) => item.loading);
   if (currModule) {
     ElMessage.info(`正在[${currModule.title}]中，请稍等！`);
+    return;
+  }
+  if (uiLocked.value) {
+    ElMessage.info("当前有任务执行中，请稍等！");
     return;
   }
   onRemoveLogs();
@@ -1278,6 +1287,25 @@ const onOpenPreflight = () => {
   preflightDialogRef.value?.openDialog(state.publishData.appconfigData, publishStatus);
 };
 
+// 获取最新代码（TFS/Git；占用 uiLocked，避免拉取期间切换配置/并发发布）
+const onPullLatestCode = async () => {
+  if (uiLocked.value) return;
+  if (showEmptyAppConfig.value || !state.publishData.appconfigData.id) return;
+  pullingCode.value = true;
+  try {
+    const res = await pullLatestCode(state.publishData.appconfigData, {
+      log: (msg, type) => printInfoLog(msg, type ?? "log-info"),
+    });
+    if (res.code === 0 && !res.data.skipped) ElMessage.success("获取最新代码完成");
+    else if (res.code !== 0) ElMessage.error("获取最新代码失败，请查看日志");
+  } catch (e: any) {
+    printInfoLog(`获取最新代码异常：${e?.message ?? e}`, "log-error");
+    ElMessage.error("获取最新代码异常，请查看日志");
+  } finally {
+    pullingCode.value = false;
+  }
+};
+
 // 编辑发布配置信息
 const onOpenAppConfig = async (requestedMode?: string) => {
   if (uiLocked.value || showEmptyAppConfig.value) return;
@@ -1313,7 +1341,7 @@ const onOpenAppConfig = async (requestedMode?: string) => {
 // 获取默认项目
 // 获取默认项目并恢复环境
 const getProjectDefault = async (options?: { keepCurrentEnvironment?: boolean }) => {
-  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value) return;
+  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || pullingCode.value) return;
   if (isRefreshingProjectDefault.value) return;
   isRefreshingProjectDefault.value = true;
   try {
@@ -1388,7 +1416,7 @@ const onAppConfigEnvChange = (newEnv: number) => {
 
 // 获取发布的应用程序配置
 const getPublishAppconfigs = async () => {
-  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value) return;
+  if (rangeSaving.value || basicConfigSaving.value || configDialogOpening.value || pullingCode.value) return;
   const request = ++configLoadSequence;
   const projectId = state.publishData.projectId;
   const environment = state.publishData.environment;

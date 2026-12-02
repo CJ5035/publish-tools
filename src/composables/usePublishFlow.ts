@@ -26,6 +26,7 @@ import { loadBackupItems, backupRemoteServer } from "@/utils/backupAppconfig";
 import { formatSkippedFileLines } from "@/utils/remoteBackupCopy";
 import { safeJsonParse } from "@/utils/safeJsonParse";
 import { isPreflightEnabled, runPreflight } from "@/utils/preflight";
+import { isPullLatestEnabled, pullLatestCode } from "@/utils/sourceControl";
 import { collectActivePublishTargets, isTypeActive, APP_TYPE_ORDER, type PublishServerTarget } from "@/views/home/publishSections";
 import { decideSkipByFileCounts, type ServiceFileCount } from "@/views/home/publishSections";
 import { type PublishContext, type PublishFileSummary, type PublishFileItem } from "./publishFlowSupport";
@@ -146,6 +147,15 @@ async function runPublishPreflight(ctx: PublishContext, checkMsBuild: boolean): 
 export const oneClickPublishing = async (ctx: PublishContext) => {
   // 发布前预检
   if (!(await runPublishPreflight(ctx, true))) return false;
+
+  // 获取最新代码（TFS/Git；冲突或失败即中止；拉取完成后响应中途停止信号）
+  if (isPullLatestEnabled(ctx.appconfig.configItems)) {
+    const pullRes = await pullLatestCode(ctx.appconfig, {
+      log: (msg, type) => ctx.logger.print(msg, type ?? "log-info"),
+    });
+    if (pullRes.code !== 0) return false;
+  }
+  await checkCanContinueHome(ctx);
 
   // 编译项目
   const buildProjectsResult = await buildProjects(ctx);

@@ -2206,16 +2206,20 @@ pub async fn execute_local_command_with_working_dir(
     command: &str,
     args: Vec<String>,
     working_dir: &str,
+    retry_count: Option<u32>,
 ) -> Result<String, String> {
+    let max_attempts = retry_count.unwrap_or(MAX_RETRIES).max(1);
     let mut attempts = 0;
     let mut err_msg = String::new();
-    while attempts < MAX_RETRIES {
+    while attempts < max_attempts {
         match exec_local_command_with_working_dir(command, args.clone(), working_dir).await {
             Ok(output) => return Ok(output),
             Err(e) => {
                 eprintln!("尝试 {} 失败: {}，正在重试...", attempts + 1, e);
                 attempts += 1;
-                thread::sleep(RETRY_DELAY);
+                if attempts < max_attempts {
+                    thread::sleep(RETRY_DELAY);
+                }
                 err_msg = e.to_string();
             }
         }
