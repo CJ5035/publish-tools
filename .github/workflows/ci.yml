@@ -256,6 +256,8 @@ jobs:
         run: |
           # 先备份本步生成的 update.json（Python 步骤已写入新签名/版本）
           cp update.json /tmp/update.json.new
+          # 重置工作区 update.json，避免随后 checkout -B master FETCH_HEAD 时因本地未提交改动冲突中止
+          git checkout -- update.json
           gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
