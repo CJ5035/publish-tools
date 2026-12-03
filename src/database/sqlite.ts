@@ -2,16 +2,22 @@ import Database from "@tauri-apps/plugin-sql";
 import { formatDate } from "@/utils/formatTime";
 
 let database: Database | null = null;
-let schemaReady = false;
+let initPromise: Promise<Database> | null = null;
 
 // Sqlite数据库[smom.db]
 export async function db(): Promise<Database> {
-    if (!database) database = await Database.load("sqlite:smom.db");
-    if (!schemaReady) {
-        await ensureSchema(database);
-        schemaReady = true;
+    if (database) return database;
+    if (!initPromise) {
+        initPromise = (async () => {
+            const loaded = await Database.load("sqlite:smom.db");
+            await ensureSchema(loaded);
+            database = loaded;
+            return loaded;
+        })().finally(() => {
+            initPromise = null;
+        });
     }
-    return database;
+    return initPromise;
 }
 
 async function ensureSchema(database: Database) {
@@ -250,8 +256,11 @@ WHERE NOT EXISTS (SELECT 1 FROM t_scan_config WHERE is_global = 1 AND name = '�
 
 // 关闭数据库连接
 export async function closeDb() {
+    if (initPromise) {
+        await initPromise.catch(() => {});
+    }
     if (!database) return;
-    await database.close();
+    const current = database;
     database = null;
-    schemaReady = false;
+    await current.close();
 }
