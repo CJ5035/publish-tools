@@ -73,7 +73,7 @@ import { useAppconfigDb } from '@/database/appconfig';
 import { useSettingsDb } from '@/database/settings/index';
 import { useTfsDb } from '@/database/teamFoundationServer';
 import type { WizardDraft, EnvConfig } from './wizardTypes';
-import { SERVICE_NAMES, NORMAL_SERVICES, displayEnv, mergeConfigItems, resolveIdentity, resolveWpfServer } from './wizardTypes';
+import { SERVICE_NAMES, NORMAL_SERVICES, displayEnv, mergeConfigItems, resolveIdentity, resolveWpfServer, buildWizardServerGroup } from './wizardTypes';
 import { makeWpfServerArrEntry } from "@/utils/wpfClientConfig";
 
 const ENV_LIST = [1, 2, 3, 4];
@@ -283,11 +283,10 @@ function buildConfigItems(env: number): RowAppconfigType {
   const items: any = { isRebuild: 1, isBackup: 0, isNewVersion: draft.project.isNewVersion, backupBasePath: null };
   for (const name of NORMAL_SERVICES) {
     const svc = c.services.find((s) => s.name === name)!;
-    const arr = svc.enabled ? svc.targets.map((trow: any) => {
-      const srv = draft.servers.find((x) => `${x.ip}:${x.port}` === trow.serverKey)!;
-      return { id: srv.id, name: srv.name, serverPathArr: [{ label: '', value: [{ identity: trow.identity || trow.serverKey, path: trow.path }] }] };
-    }) : [];
-    items[name] = { clientPath: (draft.project.clientPaths as any)?.[name] ?? '', serverPath: '', serverIds: arr.map((a: any) => a.id), serverArr: arr };
+    const { serverIds, serverArr } = svc.enabled
+      ? buildWizardServerGroup(svc.targets, draft.servers)
+      : { serverIds: [], serverArr: [] };
+    items[name] = { clientPath: (draft.project.clientPaths as any)?.[name] ?? '', serverPath: '', serverIds, serverArr };
   }
   const wpf = c.services.find((s) => s.name === 'wpfClient')!;
   const wpfTarget = wpf.enabled ? wpf.targets[0] : null;

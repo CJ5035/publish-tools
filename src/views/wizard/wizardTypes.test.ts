@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { createEmptyDraft, defaultTfsName, deriveAnchors, deriveServerEnvTags, diffScanTargets, matchServices, rematchAll, mergeConfigItems, resolveIdentity, resolveWpfServer, serializeDraft, restoreDraft } from './wizardTypes';
-import type { WizardServer, RemoteServiceVo, WizardDraft, StoredWizardDraft } from './wizardTypes';
+import { createEmptyDraft, defaultTfsName, deriveAnchors, deriveServerEnvTags, diffScanTargets, matchServices, rematchAll, mergeConfigItems, resolveIdentity, resolveWpfServer, serializeDraft, restoreDraft, buildWizardServerGroup } from './wizardTypes';
+import type { WizardServer, RemoteServiceVo, WizardDraft, StoredWizardDraft, ServiceTarget } from './wizardTypes';
 // satisfy noUnusedLocals (brief requires these type imports; reference them so vue-tsc passes)
 const _typeCheck: WizardDraft | StoredWizardDraft | null = null;
 void _typeCheck;
@@ -411,5 +411,47 @@ describe('resolveWpfServer', () => {
     const b = wsrv('正式2', { isWpfServer: true, envTags: [3] });
     const c = wsrv('正式3', { envTags: [3] });
     expect(resolveWpfServer([a, b, c], 3)?.name).toBe('正式1');
+  });
+});
+
+describe('buildWizardServerGroup', () => {
+  const servers: WizardServer[] = [
+    { id: 1, name: '中恒-正式', os: 1, ip: '10.0.0.1', port: 22, account: 'a', pwd: 'p', scanRoot: 'D:\\', isNew: false, envTags: [3], isWpfServer: false },
+    { id: 2, name: '中恒-节点2', os: 1, ip: '10.0.0.2', port: 22, account: 'a', pwd: 'p', scanRoot: 'D:\\', isNew: false, envTags: [3], isWpfServer: false },
+  ];
+
+  it('同服务器多个目标合并为 1 条 serverArr（多条 serverPathArr）且 serverIds 去重', () => {
+    const targets: ServiceTarget[] = [
+      { serverKey: '10.0.0.1:22', identity: 'WebApi8031', path: 'D:\\SMOM\\WebApiHost8031' },
+      { serverKey: '10.0.0.1:22', identity: 'WebApi8032', path: 'D:\\SMOM\\WebApiHost8032' },
+      { serverKey: '10.0.0.2:22', identity: 'WebApi8033', path: 'D:\\SMOM\\WebApiHost8033' },
+      { serverKey: '10.0.0.1:22', path: 'D:\\SMOM\\WebApiHost8034' },
+    ];
+
+    const res = buildWizardServerGroup(targets, servers);
+
+    expect(res.serverIds).toEqual([1, 2]);
+    expect(res.serverArr).toEqual([
+      {
+        id: 1,
+        name: '中恒-正式',
+        serverPathArr: [
+          { label: '', value: [{ identity: 'WebApi8031', path: 'D:\\SMOM\\WebApiHost8031' }] },
+          { label: '', value: [{ identity: 'WebApi8032', path: 'D:\\SMOM\\WebApiHost8032' }] },
+          { label: '', value: [{ identity: '10.0.0.1:22', path: 'D:\\SMOM\\WebApiHost8034' }] },
+        ],
+      },
+      {
+        id: 2,
+        name: '中恒-节点2',
+        serverPathArr: [
+          { label: '', value: [{ identity: 'WebApi8033', path: 'D:\\SMOM\\WebApiHost8033' }] },
+        ],
+      },
+    ]);
+  });
+
+  it('空目标返回空 serverIds 与空 serverArr', () => {
+    expect(buildWizardServerGroup([], servers)).toEqual({ serverIds: [], serverArr: [] });
   });
 });

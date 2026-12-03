@@ -419,3 +419,39 @@ export function resolveWpfServer(servers: WizardServer[], env: number): WizardSe
   const untagged = checked.filter((s) => (s.envTags ?? []).length === 0);
   return untagged[0] ?? null;
 }
+
+/**
+ * 将向导中的服务目标列表按服务器（srv.id）聚合为标准 serverIds + serverArr 结构：
+ * 同一台服务器下的多个服务实例写入该服务器的 serverPathArr，serverIds 保持唯一且按首次出现顺序排列。
+ */
+export function buildWizardServerGroup(
+  targets: ServiceTarget[],
+  servers: WizardServer[]
+): { serverIds: number[]; serverArr: SelectServerType[] } {
+  const serverArr: SelectServerType[] = [];
+  const serverIds: number[] = [];
+  const byServerId = new Map<number, SelectServerType>();
+
+  for (const trow of targets) {
+    const srv = servers.find((x) => `${x.ip}:${x.port}` === trow.serverKey);
+    if (!srv || srv.id === undefined) continue;
+    const pathEntry: ServerOptionType = {
+      label: '',
+      value: [{ identity: trow.identity || trow.serverKey, path: trow.path }],
+    };
+    const existing = byServerId.get(srv.id);
+    if (existing) {
+      existing.serverPathArr.push(pathEntry);
+    } else {
+      const entry: SelectServerType = {
+        id: srv.id,
+        name: srv.name,
+        serverPathArr: [pathEntry],
+      };
+      byServerId.set(srv.id, entry);
+      serverIds.push(srv.id);
+      serverArr.push(entry);
+    }
+  }
+  return { serverIds, serverArr };
+}
