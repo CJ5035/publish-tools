@@ -544,6 +544,7 @@ import { ElMessage } from "element-plus";
 import { detectTfsForSln, saveTfsRecord, findTfsDuplicate } from "@/utils/tfsDetect";
 import type { TfsDetectInfo } from "@/utils/tfsDetect";
 import { normalizeWpfClientServer, syncWpfClientLegacyFields } from "@/utils/wpfClientConfig";
+import { normalizeConfigItemsServers } from "@/utils/serverArrNormalize";
 import { CirclePlus, Remove, Files } from "@element-plus/icons-vue";
 import { open } from "@tauri-apps/plugin-dialog";
 import _ from "lodash";
@@ -893,11 +894,10 @@ const onScheduleServerChange = async (val: number[]) => {
     return;
   }
   // 移除
-  for (let i = 0; i < state.ruleForm.configItems.scheduleServer.serverArr.length; i++) {
-    const scheduleServer = state.ruleForm.configItems.scheduleServer.serverArr[i];
-    if (val.includes(Number(scheduleServer.id))) continue;
-    state.ruleForm.configItems.scheduleServer.serverArr.splice(i, 1);
-  }
+  state.ruleForm.configItems.scheduleServer.serverArr =
+    state.ruleForm.configItems.scheduleServer.serverArr.filter((item: SelectServerType) =>
+      val.includes(Number(item.id))
+    );
   // 新增
   for (let i = 0; i < val.length; i++) {
     const scheduleServer = state.ruleForm.configItems.scheduleServer.serverArr.find(
@@ -933,11 +933,10 @@ const onWpfClientServerChange = async (val: number[]) => {
     return;
   }
   // 移除
-  for (let i = 0; i < state.ruleForm.configItems.wpfClient.serverArr.length; i++) {
-    const wpfServer = state.ruleForm.configItems.wpfClient.serverArr[i];
-    if (val.includes(Number(wpfServer.id))) continue;
-    state.ruleForm.configItems.wpfClient.serverArr.splice(i, 1);
-  }
+  state.ruleForm.configItems.wpfClient.serverArr =
+    state.ruleForm.configItems.wpfClient.serverArr.filter((item: SelectServerType) =>
+      val.includes(Number(item.id))
+    );
   // 新增
   for (let i = 0; i < val.length; i++) {
     const wpfServer = state.ruleForm.configItems.wpfClient.serverArr.find(
@@ -973,11 +972,10 @@ const onWebApiServerChange = async (val: number[]) => {
     return;
   }
   // 移除
-  for (let i = 0; i < state.ruleForm.configItems.webApiHost.serverArr.length; i++) {
-    const webApiServer = state.ruleForm.configItems.webApiHost.serverArr[i];
-    if (val.includes(Number(webApiServer.id))) continue;
-    state.ruleForm.configItems.webApiHost.serverArr.splice(i, 1);
-  }
+  state.ruleForm.configItems.webApiHost.serverArr =
+    state.ruleForm.configItems.webApiHost.serverArr.filter((item: SelectServerType) =>
+      val.includes(Number(item.id))
+    );
   // 新增
   for (let i = 0; i < val.length; i++) {
     const webApiServer = state.ruleForm.configItems.webApiHost.serverArr.find(
@@ -1014,11 +1012,10 @@ const onSpcMonitorServerChange = async (val: number[]) => {
   }
 
   // 移除
-  for (let i = 0; i < state.ruleForm.configItems.spcMonitor.serverArr.length; i++) {
-    const spcMonitorServer = state.ruleForm.configItems.spcMonitor.serverArr[i];
-    if (val.includes(Number(spcMonitorServer.id))) continue;
-    state.ruleForm.configItems.spcMonitor.serverArr.splice(i, 1);
-  }
+  state.ruleForm.configItems.spcMonitor.serverArr =
+    state.ruleForm.configItems.spcMonitor.serverArr.filter((item: SelectServerType) =>
+      val.includes(Number(item.id))
+    );
 
   // 新增
   for (let i = 0; i < val.length; i++) {
@@ -1056,11 +1053,10 @@ const onWebClientServerChange = async (val: number[]) => {
   }
 
   // 移除
-  for (let i = 0; i < state.ruleForm.configItems.webClient.serverArr.length; i++) {
-    const webClientServer = state.ruleForm.configItems.webClient.serverArr[i];
-    if (val.includes(Number(webClientServer.id))) continue;
-    state.ruleForm.configItems.webClient.serverArr.splice(i, 1);
-  }
+  state.ruleForm.configItems.webClient.serverArr =
+    state.ruleForm.configItems.webClient.serverArr.filter((item: SelectServerType) =>
+      val.includes(Number(item.id))
+    );
 
   // 新增
   for (let i = 0; i < val.length; i++) {
@@ -1372,6 +1368,7 @@ const applyAppconfigRow = (row: RowAppconfigType) => {
   state.dialog.editId = clonedRow?.id ?? null;
   Object.assign(state.ruleForm, clonedRow);
   normalizeWpfClientServer(state.ruleForm.configItems.wpfClient);
+  normalizeConfigItemsServers(state.ruleForm.configItems);
   if (state.ruleForm.configItems.isPreflight === null || state.ruleForm.configItems.isPreflight === undefined) {
     state.ruleForm.configItems.isPreflight = 1;
   }

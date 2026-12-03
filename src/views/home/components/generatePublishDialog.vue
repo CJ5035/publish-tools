@@ -45,7 +45,7 @@
                 <legend class="form-server-legend">{{ webApiHostName }}</legend>
                 <el-select class="mb10 mr10" placeholder="请选择发布服务器" size="default"
                   v-model="publishLocalServer.webApiHost.serverId" @change="onWebApiHostChange">
-                  <el-option v-for="server in state.ruleForm.configItems.webApiHost.serverArr" :key="server.id"
+                  <el-option v-for="server in webApiHostServers" :key="server.id"
                     :label="server.name" :value="server.id" />
                 </el-select>
                 <template v-if="publishLocalServer.webApiHost.serverId">
@@ -76,7 +76,7 @@
                 </legend>
                 <el-select class="mb10 mr10" placeholder="请选择发布服务器" size="default"
                   v-model="publishLocalServer.scheduleServer.serverId" @change="onScheduleServerChange">
-                  <el-option v-for="server in state.ruleForm.configItems.scheduleServer.serverArr" :key="server.id"
+                  <el-option v-for="server in scheduleServerServers" :key="server.id"
                     :label="server.name" :value="server.id" />
                 </el-select>
                 <template v-if="publishLocalServer.scheduleServer.serverId">
@@ -105,7 +105,7 @@
                 <legend class="form-server-legend">{{ webClientName }}</legend>
                 <el-select class="mb10 mr10" placeholder="请选择发布服务器" size="default"
                   v-model="publishLocalServer.webClient.serverId" @change="onWebClientChange">
-                  <el-option v-for="server in state.ruleForm.configItems.webClient.serverArr" :key="server.id"
+                  <el-option v-for="server in webClientServers" :key="server.id"
                     :label="server.name" :value="server.id" />
                 </el-select>
                 <template v-if="publishLocalServer.webClient.serverId">
@@ -134,7 +134,7 @@
                 <legend class="form-server-legend">{{ spcMonitorName }}</legend>
                 <el-select class="mb10 mr10" placeholder="请选择发布服务器" size="default"
                   v-model="publishLocalServer.spcMonitor.serverId" @change="onSpcMonitorChange">
-                  <el-option v-for="server in state.ruleForm.configItems.spcMonitor.serverArr" :key="server.id"
+                  <el-option v-for="server in spcMonitorServers" :key="server.id"
                     :label="server.name" :value="server.id" />
                 </el-select>
                 <template v-if="publishLocalServer.spcMonitor.serverId">
@@ -206,7 +206,7 @@
 </template>
 
 <script setup lang="ts" name="appconfigDialog">
-import { nextTick, reactive, ref, watch } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
 import type { FormInstance, FormRules } from "element-plus";
 import { ElMessage } from "element-plus";
 import { path } from "@tauri-apps/api";
@@ -224,6 +224,7 @@ import { outPublishContents } from "@/utils/outPublishInfo";
 import { getDefaultSubObject, removeSlash, displayEnvironment } from "@/utils/other";
 import { getTfsDllFiles, getGitDllFiles, getReadAllDlls } from "@/utils/backupAppconfig";
 import { normalizeWpfClientServer } from "@/utils/wpfClientConfig";
+import { mergeDuplicateServerArr } from "@/utils/serverArrNormalize";
 
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh", "exec-application-assembly", "exec-done"]);
@@ -405,10 +406,23 @@ const formRules = reactive<FormRules>({
   ],
 });
 
+const webApiHostServers = computed(() =>
+  mergeDuplicateServerArr(state.ruleForm.configItems.webApiHost.serverArr)
+);
+const scheduleServerServers = computed(() =>
+  mergeDuplicateServerArr(state.ruleForm.configItems.scheduleServer.serverArr)
+);
+const webClientServers = computed(() =>
+  mergeDuplicateServerArr(state.ruleForm.configItems.webClient.serverArr)
+);
+const spcMonitorServers = computed(() =>
+  mergeDuplicateServerArr(state.ruleForm.configItems.spcMonitor.serverArr)
+);
+
 // WebApi切换监听
 const webApiHostItems = ref<ServerOptionType[]>();
 const onWebApiHostChange = (serverId: number) => {
-  const serverPaths = state.ruleForm.configItems.webApiHost.serverArr.find(
+  const serverPaths = webApiHostServers.value.find(
     (x) => x.id === serverId
   )?.serverPathArr;
   webApiHostItems.value = serverPaths;
@@ -417,7 +431,7 @@ const onWebApiHostChange = (serverId: number) => {
 // WebClient切换监听
 const webClientItems = ref<ServerOptionType[]>();
 const onWebClientChange = (serverId: number) => {
-  const serverPaths = state.ruleForm.configItems.webClient.serverArr.find(
+  const serverPaths = webClientServers.value.find(
     (x) => x.id === serverId
   )?.serverPathArr;
   webClientItems.value = serverPaths;
@@ -426,7 +440,7 @@ const onWebClientChange = (serverId: number) => {
 // SpcMonitor切换监听
 const spcMonitorItems = ref<ServerOptionType[]>();
 const onSpcMonitorChange = (serverId: number) => {
-  const serverPaths = state.ruleForm.configItems.spcMonitor.serverArr.find(
+  const serverPaths = spcMonitorServers.value.find(
     (x) => x.id === serverId
   )?.serverPathArr;
   spcMonitorItems.value = serverPaths;
@@ -434,7 +448,7 @@ const onSpcMonitorChange = (serverId: number) => {
 
 // ScheduleServer切换监听
 const onScheduleServerChange = (serverId: number) => {
-  const serverPaths = state.ruleForm.configItems.scheduleServer.serverArr.find(
+  const serverPaths = scheduleServerServers.value.find(
     (x) => x.id === serverId
   )?.serverPathArr;
   scheduleServerItems.value = serverPaths;
@@ -1091,8 +1105,8 @@ const generateRemotePublish = async () => {
       const pathFile = removeSlash(webApiHostFile);
       webApiFiles.push(pathFile.substring(pathFile.lastIndexOf("/") + 1));
     }
-    for (let i = 0; i < state.ruleForm.configItems.webApiHost.serverArr.length; i++) {
-      const server = state.ruleForm.configItems.webApiHost.serverArr[i];
+    for (let i = 0; i < webApiHostServers.value.length; i++) {
+      const server = webApiHostServers.value[i];
       if (!server.id) continue;
       let serverConfigs = new Array<PublishServerConfigType>();
       for (let j = 0; j < server.serverPathArr.length; j++) {
@@ -1129,8 +1143,8 @@ const generateRemotePublish = async () => {
       const pathFile = removeSlash(webClientFile);
       pFiles.push(pathFile.substring(pathFile.lastIndexOf("/") + 1));
     }
-    for (let i = 0; i < state.ruleForm.configItems.webClient.serverArr.length; i++) {
-      const server = state.ruleForm.configItems.webClient.serverArr[i];
+    for (let i = 0; i < webClientServers.value.length; i++) {
+      const server = webClientServers.value[i];
       if (!server.id) continue;
       let serverConfigs = new Array<PublishServerConfigType>();
       for (let j = 0; j < server.serverPathArr.length; j++) {
@@ -1159,8 +1173,8 @@ const generateRemotePublish = async () => {
 
   remotePublishConfig.scheduleServer = [] as PublishServerType[];
   if (state.ruleForm.configItems.scheduleServer.clientPath) {
-    for (let i = 0; i < state.ruleForm.configItems.scheduleServer.serverArr.length; i++) {
-      const scheduleServer = state.ruleForm.configItems.scheduleServer.serverArr[i];
+    for (let i = 0; i < scheduleServerServers.value.length; i++) {
+      const scheduleServer = scheduleServerServers.value[i];
       if (!scheduleServer.id || !scheduleServer.serverPathArr || scheduleServer.serverPathArr.length < 1) continue;
 
       let serverConfigs = new Array<PublishServerConfigType>();
@@ -1216,8 +1230,8 @@ const generateRemotePublish = async () => {
       const pathFile = removeSlash(spcMonitorFile);
       spcFiles.push(pathFile.substring(pathFile.lastIndexOf("/") + 1));
     }
-    for (let i = 0; i < state.ruleForm.configItems.spcMonitor.serverArr.length; i++) {
-      const server = state.ruleForm.configItems.spcMonitor.serverArr[i];
+    for (let i = 0; i < spcMonitorServers.value.length; i++) {
+      const server = spcMonitorServers.value[i];
       if (!server.id) continue;
       let serverConfigs = new Array<PublishServerConfigType>();
       for (let j = 0; j < server.serverPathArr.length; j++) {
