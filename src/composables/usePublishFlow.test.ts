@@ -503,6 +503,98 @@ describe("发布前定向备份", () => {
     expect(setBackupId).toHaveBeenCalledTimes(1);
     expect(setBackupId).toHaveBeenCalledWith(101);
   });
+
+  it("备份项包含同 serverId 的多条拆分记录时，门禁聚合全部 backupPaths 校验不误判缺失", async () => {
+    const ctx = makeContext();
+    const splitBackups = [
+      {
+        serverId: 1,
+        serverName: "中恒-正式",
+        backupPaths: [{ identity: "s8031", publishPath: "D:/SMOM8.3/Publish/WebApiHost8031", backupPath: "D:/bk/8031", backFiles: ["A.dll"] }],
+      },
+      {
+        serverId: 1,
+        serverName: "中恒-正式",
+        backupPaths: [{ identity: "s8032", publishPath: "D:/SMOM8.3/Publish/WebApiHost8032", backupPath: "D:/bk/8032", backFiles: ["A.dll"] }],
+      },
+      {
+        serverId: 1,
+        serverName: "中恒-正式",
+        backupPaths: [{ identity: "s8035", publishPath: "D:/SMOM8.3/Publish/WebApiHost8035_看板", backupPath: "D:/bk/8035", backFiles: ["A.dll"] }],
+      },
+    ];
+    mocks.loadBackupItems.mockResolvedValueOnce({
+      id: 0,
+      projectId: 1,
+      projectName: "中恒-正式",
+      environment: 3,
+      backupDate: "2026-12-02 21:35:29",
+      remark: "发布前备份",
+      backupItemsJson: JSON.stringify({ webApiHost: splitBackups }),
+      backupItems: { dllMode: null, dllModeValue: null, webApiHost: splitBackups, scheduleServer: null, webClient: null, wpfClient: null, spcMonitor: null, isNewVersion: false },
+    });
+
+    const targets = [
+      {
+        key: "webApiHost",
+        id: 1,
+        name: "中恒-正式",
+        paths: [
+          "D:/SMOM8.3/Publish/WebApiHost8031",
+          "D:/SMOM8.3/Publish/WebApiHost8032",
+          "D:/SMOM8.3/Publish/WebApiHost8035_看板",
+        ],
+      },
+    ];
+
+    await expect(publishBeforeBackup(ctx, targets as any)).resolves.toBe(true);
+    expect(mocks.backupRemoteServer).toHaveBeenCalledTimes(1);
+    expect(mocks.backupRemoteServer.mock.calls[0][0]).toBe("WebApiHost");
+    const passedPaths = (mocks.backupRemoteServer.mock.calls[0][1] as any[])
+      .flatMap((s) => s.backupPaths.map((p: any) => p.publishPath));
+    expect(passedPaths).toEqual([
+      "D:/SMOM8.3/Publish/WebApiHost8031",
+      "D:/SMOM8.3/Publish/WebApiHost8032",
+      "D:/SMOM8.3/Publish/WebApiHost8035_看板",
+    ]);
+  });
+
+  it("存量重复 serverArr 经真实 loadBackupItems + publishBeforeBackup 端到端通过", async () => {
+    const { loadBackupItems: loadActualBackupItems } = await vi.importActual<typeof import("@/utils/backupAppconfig")>("@/utils/backupAppconfig");
+    const ctx = makeContext();
+    ctx.appconfig.configItems.webApiHost = {
+      clientPath: "D:/api",
+      serverIds: [1, 1, 1],
+      serverArr: [
+        { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s8031", path: "D:/SMOM8.3/Publish/WebApiHost8031" }] }] },
+        { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s8032", path: "D:/SMOM8.3/Publish/WebApiHost8032" }] }] },
+        { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s8035", path: "D:/SMOM8.3/Publish/WebApiHost8035_看板" }] }] },
+      ],
+    };
+    const targets = [
+      {
+        key: "webApiHost",
+        id: 1,
+        name: "中恒-正式",
+        paths: [
+          "D:/SMOM8.3/Publish/WebApiHost8031",
+          "D:/SMOM8.3/Publish/WebApiHost8032",
+          "D:/SMOM8.3/Publish/WebApiHost8035_看板",
+        ],
+      },
+    ];
+    mocks.loadBackupItems.mockImplementationOnce((...args: any[]) => (loadActualBackupItems as any)(...args));
+
+    await expect(publishBeforeBackup(ctx, targets as any)).resolves.toBe(true);
+    expect(mocks.backupRemoteServer).toHaveBeenCalledTimes(1);
+    const passedPaths = (mocks.backupRemoteServer.mock.calls[0][1] as any[])
+      .flatMap((s) => s.backupPaths.map((p: any) => p.publishPath));
+    expect(passedPaths).toEqual([
+      "D:/SMOM8.3/Publish/WebApiHost8031",
+      "D:/SMOM8.3/Publish/WebApiHost8032",
+      "D:/SMOM8.3/Publish/WebApiHost8035_看板",
+    ]);
+  });
 });
 
 describe("WpfClient 发布文件清单", () => {

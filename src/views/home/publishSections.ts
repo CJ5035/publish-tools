@@ -1,5 +1,6 @@
 // 发布页应用类型面板的数据模型（纯函数，供 home/index.vue 消费）
 import { safeJsonParse } from "@/utils/safeJsonParse";
+import { mergeDuplicateServerArr } from "@/utils/serverArrNormalize";
 
 // 应用类型 key = configItems 字段名
 export type AppTypeKey = "webApiHost" | "scheduleServer" | "webClient" | "wpfClient" | "spcMonitor";
@@ -75,15 +76,19 @@ export function collectActivePublishTargets(configItems: ConfigItemsType, status
       addIssue(key, "missing-target");
       continue;
     }
-    for (const server of item.serverArr) {
+    for (const server of mergeDuplicateServerArr(item.serverArr)) {
       if (!isPositiveSafeInteger(server?.id)) {
         addIssue(key, "invalid-id");
         continue;
       }
-      const paths = (Array.isArray(server.serverPathArr) ? server.serverPathArr : [])
-        .flatMap((serverPath: any) => Array.isArray(serverPath?.value) ? serverPath.value : [])
-        .map((pathValue: any) => String(pathValue?.path ?? "").replace(/\\/g, "/").replace(/\/+$/, ""))
-        .filter(Boolean);
+      const paths = Array.from(
+        new Set(
+          (Array.isArray(server.serverPathArr) ? server.serverPathArr : [])
+            .flatMap((serverPath: any) => Array.isArray(serverPath?.value) ? serverPath.value : [])
+            .map((pathValue: any) => String(pathValue?.path ?? "").replace(/\\/g, "/").replace(/\/+$/, ""))
+            .filter(Boolean)
+        )
+      );
       targets.push({ key, id: server.id, name: String(server.name ?? ""), paths });
     }
   }
@@ -177,7 +182,7 @@ export function buildAppSections(configItems: ConfigItemsType, status: PublishSt
       continue;
     }
 
-    const servers: AppSectionServer[] = (item.serverArr || []).map((s: any) => ({
+    const servers: AppSectionServer[] = mergeDuplicateServerArr(item.serverArr).map((s: any) => ({
       name: String(s.name || ""),
       paths: (s.serverPathArr || []).flatMap((p: any) =>
         (p.value || []).map((v: any) => ({ identity: String(v.identity || ""), path: String(v.path || "") }))

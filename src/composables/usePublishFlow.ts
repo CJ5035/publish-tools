@@ -372,8 +372,12 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
   if (!backupItem) return false;
   var backupData = backupItem as RowBackupType;
   const missingTargetPaths = targets.flatMap((target) => {
-    const server = (backupData.backupItems[target.key] ?? []).find((item) => item.serverId === target.id);
-    const availablePaths = new Set((server?.backupPaths ?? []).map((item) => item.publishPath.replace(/\\/g, "/").replace(/\/+$/, "")));
+    const matchedServers = (backupData.backupItems[target.key] ?? []).filter((item) => item.serverId === target.id);
+    const availablePaths = new Set(
+      matchedServers
+        .flatMap((server) => server.backupPaths ?? [])
+        .map((item) => item.publishPath.replace(/\\/g, "/").replace(/\/+$/, ""))
+    );
     const missingPaths = target.paths.filter((path) => !availablePaths.has(path.replace(/\\/g, "/").replace(/\/+$/, "")));
     return target.paths.length === 0 || missingPaths.length > 0
       ? [{ target, paths: target.paths.length === 0 ? ["(未配置发布路径)"] : missingPaths }]

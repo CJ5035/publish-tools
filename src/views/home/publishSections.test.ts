@@ -237,6 +237,34 @@ describe("collectActivePublishTargets", () => {
     expect(result.issues).not.toContainEqual({ key: "wpfClient", reason: "missing-target" });
     expect(result.issues).not.toContainEqual({ key: "spcMonitor", reason: "missing-target" });
   });
+
+  it("同服务器拆分为多条 serverArr 时按 server.id 合并路径并去重，同时保留非法 ID 检查", () => {
+    const items = makeConfigItems();
+    items.webApiHost.serverArr = [
+      { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s1", path: "D:\\SMOM\\WebApiHost8031\\" }] }] },
+      { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s2", path: "D:\\SMOM\\WebApiHost8032" }] }] },
+      { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s3", path: "D:/SMOM/WebApiHost8031" }] }] },
+      { id: 0, name: "非法服务器", serverPathArr: [{ label: "", value: [{ identity: "bad", path: "D:/SMOM/Bad" }] }] },
+    ];
+
+    const result = collectActivePublishTargets(items, {
+      ...allPending,
+      webClient: "removed",
+      wpfClient: "removed",
+    });
+
+    expect(result).toEqual({
+      targets: [
+        {
+          key: "webApiHost",
+          id: 1,
+          name: "中恒-正式",
+          paths: ["D:/SMOM/WebApiHost8031", "D:/SMOM/WebApiHost8032"],
+        },
+      ],
+      issues: [{ key: "webApiHost", reason: "invalid-id" }],
+    });
+  });
 });
 
 describe("buildAppSections", () => {
@@ -281,6 +309,24 @@ describe("buildAppSections", () => {
 
   it("configItems 为空对象时返回空数组", () => {
     expect(buildAppSections({} as any, allPending)).toEqual([]);
+  });
+
+  it("同服务器拆分为多条 serverArr 时按 server.id 聚合展示与计数", () => {
+    const items = makeConfigItems();
+    items.webApiHost.serverArr = [
+      { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s8031", path: "D:/8031" }] }] },
+      { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s8032", path: "D:/8032" }] }] },
+      { id: 1, name: "中恒-正式", serverPathArr: [{ label: "", value: [{ identity: "s8033", path: "D:/8033" }] }] },
+    ];
+
+    const api = buildAppSections(items, allPending).find((s) => s.key === "webApiHost")!;
+    expect(api.summary).toBe("1 台服务器 · 3 个发布路径");
+    expect(api.servers).toHaveLength(1);
+    expect(api.servers[0].paths).toEqual([
+      { identity: "s8031", path: "D:/8031" },
+      { identity: "s8032", path: "D:/8032" },
+      { identity: "s8033", path: "D:/8033" },
+    ]);
   });
 });
 
