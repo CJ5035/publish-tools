@@ -343,6 +343,7 @@ fn is_safe_status(status: &str) -> bool {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn wpf_archive_file(
     archive_root: &str,
     project_name: &str,
@@ -360,7 +361,7 @@ pub async fn wpf_archive_file(
     validate_file_name(file_name)?;
     validate_remote_path(remote_path)?;
     let remote_file_name = remote_path
-        .rsplit(|character| character == '/' || character == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("");
     if remote_file_name != file_name {
@@ -694,7 +695,7 @@ fn validate_remote_path(path: &str) -> Result<(), String> {
             .chars()
             .any(|character| character == '\0' || character == '\r' || character == '\n')
         || path
-            .split(|character| character == '/' || character == '\\')
+            .split(['/', '\\'])
             .any(|component| component == "..")
     {
         return Err(format!("远程路径无效：{}", path));
@@ -705,8 +706,7 @@ fn validate_remote_path(path: &str) -> Result<(), String> {
 fn remote_parent(path: &str) -> Result<(String, char), String> {
     let (index, separator) = path
         .char_indices()
-        .filter(|(_, character)| *character == '/' || *character == '\\')
-        .last()
+        .rfind(|(_, character)| *character == '/' || *character == '\\')
         .ok_or_else(|| format!("远程文件路径没有父目录：{}", path))?;
     let parent = if index == 0 {
         separator.to_string()
@@ -785,7 +785,7 @@ fn validate_staged_files(run_id: &str, files: &[StagedFile]) -> Result<String, S
         }
         let file_name = file
             .remote_path
-            .rsplit(|character| character == '/' || character == '\\')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or("");
         if file.is_manifest != file_name.eq_ignore_ascii_case("Manifest.xml") {

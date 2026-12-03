@@ -222,7 +222,7 @@ pub async fn scan_server_directories(
     scan_root: &str,
     exclude_patterns: Option<Vec<String>>,
 ) -> Result<Vec<RemoteDirectory>, String> {
-    let root = scan_root.trim_end_matches(|c| c == '/' || c == '\\');
+    let root = scan_root.trim_end_matches(['/', '\\']);
     if root.is_empty() {
         return Err("扫描根路径不能为空".to_string());
     }
@@ -247,7 +247,7 @@ pub async fn scan_server_directories(
             continue;
         }
         let name = match server_os {
-            1 => dir.rsplit(|c| c == '\\' || c == '/').next().unwrap_or("").to_string(),
+            1 => dir.rsplit(['\\', '/']).next().unwrap_or("").to_string(),
             2 => dir.rsplit('/').next().unwrap_or("").to_string(),
             _ => return Err(format!("暂不支持服务器系统类型：{}", server_os)),
         };
@@ -320,7 +320,7 @@ pub async fn scan_server_services(
 
 /// 取可执行文件路径的父目录（去引号/首尾空白），无目录分隔符或父目录为空返回 None
 fn exe_parent_dir(exe: &str) -> Option<String> {
-    let idx = exe.rfind(|c| c == '\\' || c == '/')?;
+    let idx = exe.rfind(['\\', '/'])?;
     let dir = exe[..idx]
         .trim()
         .trim_matches('"')

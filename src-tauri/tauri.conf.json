@@ -28,9 +28,9 @@
   "identifier": "com.smompublish.tool",
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIxMEQwM0Y3MjZENjk0RUQKUldUdGxOWW05d01OSVY2U29NN2Jqd3F4RjVEZ0ZPZWxtYTZtRXRYdzYrdDdhTCsvWG1qMS9HMWUK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMzRTVENTQ5QkMzMTRCQjIKUldTeVN6RzhTZFhsTTBVa1VwUjVMTlU5NFkwbDNKOVFKV1RjWGFqZHpsZVBORTZhRnRVUGVnbloK",
       "endpoints": [
-        "https://github.com/SIE-Operations-and-Maintenance-Team/publish-tools/raw/master/update.json"
+        "https://github.com/CJ5035/publish-tools/raw/master/update.json"
       ]
     }
   },

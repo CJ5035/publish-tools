@@ -129,7 +129,7 @@ pub fn find_tf_exe() -> Option<String> {
             }
         }
     }
-    version_dirs.sort_by(|a, b| b.1.cmp(&a.1));
+    version_dirs.sort_by_key(|b| std::cmp::Reverse(b.1));
     for (version_dir, _) in version_dirs {
         if let Ok(editions) = fs::read_dir(&version_dir) {
             for edition in editions.flatten() {
