@@ -8,11 +8,11 @@ const MULTI_PATH_MODULE_KEYS = [
 const isValidServerId = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
-const clonePathArr = (arr: any[] | null | undefined): any[] =>
+const clonePathArr = (arr: ServerOptionType[] | null | undefined): ServerOptionType[] =>
   Array.isArray(arr)
     ? arr.map((item) => ({
         ...item,
-        value: Array.isArray(item?.value) ? item.value.map((v: any) => ({ ...v })) : [],
+        value: Array.isArray(item?.value) ? item.value.map((v) => ({ ...v })) : [],
       }))
     : [];
 
@@ -21,15 +21,15 @@ const clonePathArr = (arr: any[] | null | undefined): any[] =>
  * 仅合并合法正安全整数 id；非法/空 id 与 falsy 脏项保留为非法条目，确保上游校验仍能报出 invalid-id。
  */
 export function mergeDuplicateServerArr(
-  serverArr: any[] | null | undefined
-): any[] {
+  serverArr: SelectServerType[] | null | undefined
+): SelectServerType[] {
   if (!Array.isArray(serverArr) || serverArr.length === 0) return [];
-  const merged: any[] = [];
-  const byId = new Map<number, any>();
+  const merged: SelectServerType[] = [];
+  const byId = new Map<number, SelectServerType>();
 
   for (const server of serverArr) {
     if (!server || typeof server !== "object") {
-      merged.push({ id: null, name: null, serverPathArr: [] });
+      merged.push({ id: null, name: null, serverPathArr: [] } as unknown as SelectServerType);
       continue;
     }
     const paths = clonePathArr(server.serverPathArr);
@@ -42,7 +42,7 @@ export function mergeDuplicateServerArr(
       existing.serverPathArr.push(...paths);
       if (!existing.name && server.name) existing.name = server.name;
     } else {
-      const entry: any = {
+      const entry: SelectServerType = {
         ...server,
         serverPathArr: paths,
       };
@@ -55,7 +55,7 @@ export function mergeDuplicateServerArr(
 
 /** 就地归一化 4 个多路径服务模块的 serverArr 与 serverIds（供编辑弹窗复用） */
 export function normalizeConfigItemsServers(
-  configItems: any | null | undefined
+  configItems: ConfigItemsType | null | undefined
 ): void {
   if (!configItems) return;
   for (const key of MULTI_PATH_MODULE_KEYS) {

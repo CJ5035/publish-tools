@@ -3,8 +3,6 @@ import {
   mergeDuplicateServerArr,
   normalizeConfigItemsServers,
 } from "./serverArrNormalize";
-import type { SelectServerType } from "@/types/server";
-import type { ConfigItemsType } from "@/types/appconfig";
 
 describe("mergeDuplicateServerArr", () => {
   it("将同 id 的重复服务器条目合并为单条并顺序拼接 serverPathArr，不修改原输入", () => {
