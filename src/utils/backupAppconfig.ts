@@ -13,6 +13,7 @@ import { useGitDb } from "@/database/git/index";
 import { getDllFilesByChangedItems, getTfsChangedPath } from "@/utils/outPublishInfo";
 import { classifyWpfDlls, type WpfDllClassifyResult } from "@/utils/wpfDllClassify";
 import { APP_TYPE_ORDER, type PublishServerTarget } from "@/views/home/publishSections";
+import { mergeDuplicateServerArr } from "@/utils/serverArrNormalize";
 
 // 查询Tfs信息
 const getTfsDetail = async (id: number) => {
@@ -182,12 +183,107 @@ export async function getReadAllDlls(clientPath: string) {
   return allDllFiles;
 };
 
+interface BackupVcsCache {
+  getTfsDllFiles: (item: SelectTfsType) => Promise<string[] | null>;
+  getGitDllFiles: (item: SelectGitType) => Promise<string[] | null>;
+}
+
+const createBackupVcsCache = (): BackupVcsCache => {
+  let tfsLoaded = false;
+  let tfsResult: string[] | null = null;
+  let gitLoaded = false;
+  let gitResult: string[] | null = null;
+  return {
+    async getTfsDllFiles(item: SelectTfsType) {
+      if (!tfsLoaded) {
+        tfsResult = await getTfsDllFiles(item);
+        tfsLoaded = true;
+      }
+      return tfsResult;
+    },
+    async getGitDllFiles(item: SelectGitType) {
+      if (!gitLoaded) {
+        gitResult = await getGitDllFiles(item);
+        gitLoaded = true;
+      }
+      return gitResult;
+    },
+  };
+};
+
+// 解析单个非 WPF 服务的备份文件清单（与远程路径无关，由调用方按服务懒缓存一次）
+const resolveServiceBackFiles = async (
+  appconfigData: any,
+  clientPath: string,
+  vcsCache: BackupVcsCache
+): Promise<string[] | null> => {
+  const backFiles = new Array<string>();
+  if (appconfigData.dllMode == "TFS") {
+    if (!appconfigData.dllModeValue) {
+      console.error("未配置TFS获取程序集的相关信息，请检查.");
+      return null;
+    }
+    const selectTfsItem = JSON.parse(appconfigData.dllModeValue) as SelectTfsType;
+    const dllFiles = await vcsCache.getTfsDllFiles(selectTfsItem);
+    if (dllFiles && dllFiles.length > 0) {
+      const allDllFiles = await getReadAllDlls(clientPath);
+      for (let m = 0; m < allDllFiles.length; m++) {
+        const dllFile = allDllFiles[m];
+        if (dllFiles.find((x) => x === dllFile)) {
+          backFiles.push(dllFile);
+        }
+      }
+    }
+  } else if (appconfigData.dllMode == "DLL名称") {
+    const dllNameBackFiles = await getDllNameBackFiles(clientPath, appconfigData);
+    if (!dllNameBackFiles) return null;
+    backFiles.push(...dllNameBackFiles);
+  } else if (appconfigData.dllMode == "Git") {
+    if (!appconfigData.dllModeValue) {
+      console.error("未配置Git获取程序集的相关信息，请检查.");
+      return null;
+    }
+    const selectGitItem = JSON.parse(appconfigData.dllModeValue) as SelectGitType;
+    const dllFiles = await vcsCache.getGitDllFiles(selectGitItem);
+    if (dllFiles && dllFiles.length > 0) {
+      const allDllFiles = await getReadAllDlls(clientPath);
+      for (let m = 0; m < allDllFiles.length; m++) {
+        const dllFile = allDllFiles[m];
+        if (dllFiles.find((x) => x === dllFile)) {
+          backFiles.push(dllFile);
+        }
+      }
+    }
+  } else {
+    const dllModeDateRange = getDllModeDateRange(appconfigData.dllMode, appconfigData.dllModeValue);
+    if (dllModeDateRange.length < 1) {
+      const allDllFiles = await getReadAllDlls(clientPath);
+      backFiles.push(...allDllFiles);
+    } else {
+      const readDllDateResult = await cmdInvoke("read_dlls_in_date_range", {
+        dir: clientPath,
+        startDate: dllModeDateRange[0],
+        endDate: dllModeDateRange[1],
+      });
+      if (readDllDateResult.code === 0 && readDllDateResult.data) {
+        backFiles.push(...readDllDateResult.data);
+      }
+    }
+    for (let m = 0; m < backFiles.length; m++) {
+      const dllFilePath = removeSlash(backFiles[m]);
+      backFiles[m] = dllFilePath.substring(dllFilePath.lastIndexOf("/") + 1);
+    }
+  }
+  return backFiles;
+};
+
 // 获取服务器备份项
 const getServerBackupItems = async (
   appconfigData: any,
   currentDate: string,
   itemName: string,
-  backupBasePath?: string | null
+  backupBasePath?: string | null,
+  vcsCache: BackupVcsCache = createBackupVcsCache()
 ) => {
   const serverConfigItem = appconfigData.configItems[itemName] as
     | WebApiHostConfigType
@@ -195,9 +291,11 @@ const getServerBackupItems = async (
     | SpcMonitorConfigType;
   if (!serverConfigItem) return null;
   var backupServer: BackupServerType[] = new Array<BackupServerType>();
-  for (let i = 0; i < serverConfigItem.serverArr.length; i++) {
+  const mergedServers = mergeDuplicateServerArr(serverConfigItem.serverArr);
+  let cachedBackFiles: string[] | null = null;
+  for (let i = 0; i < mergedServers.length; i++) {
     if (!serverConfigItem.clientPath) continue;
-    const server = serverConfigItem.serverArr[i];
+    const server = mergedServers[i];
     var backupPaths: BackupPathType[] = new Array<BackupPathType>();
     for (let j = 0; j < server.serverPathArr.length; j++) {
       const serverPath = server.serverPathArr[j];
@@ -213,80 +311,15 @@ const getServerBackupItems = async (
           .replace(/:/g, "")
           .replace(/\s+/g, "");
 
-        let backFiles = new Array<string>();
-        if (appconfigData.dllMode == "TFS") {
-          if (!appconfigData.dllModeValue) {
-            console.error("未配置TFS获取程序集的相关信息，请检查.");
-            return null;
-          }
-          const selectTfsItem = JSON.parse(
-            appconfigData.dllModeValue
-          ) as SelectTfsType;
-          const dllFiles = await getTfsDllFiles(selectTfsItem);
-          if (dllFiles && dllFiles.length > 0) {
-            let allDllFiles = await getReadAllDlls(serverConfigItem.clientPath);
-            for (let m = 0; m < allDllFiles.length; m++) {
-              const dllFile = allDllFiles[m];
-              const tfsDllFile = dllFiles.find((x) => x === dllFile);
-              if (tfsDllFile) {
-                backFiles.push(dllFile);
-              }
-            }
-          }
-        } else if (appconfigData.dllMode == "DLL名称") {
-          const dllNameBackFiles = await getDllNameBackFiles(
+        if (cachedBackFiles === null) {
+          cachedBackFiles = await resolveServiceBackFiles(
+            appconfigData,
             serverConfigItem.clientPath,
-            appconfigData
+            vcsCache
           );
-          if (!dllNameBackFiles) return null;
-          backFiles.push(...dllNameBackFiles);
-        } else if (appconfigData.dllMode == "Git") {
-          if (!appconfigData.dllModeValue) {
-            console.error("未配置Git获取程序集的相关信息，请检查.");
-            return null;
-          }
-          const selectGitItem = JSON.parse(
-            appconfigData.dllModeValue
-          ) as SelectGitType;
-          const dllFiles = await getGitDllFiles(selectGitItem);
-          if (dllFiles && dllFiles.length > 0) {
-            let allDllFiles = await getReadAllDlls(serverConfigItem.clientPath);
-            for (let m = 0; m < allDllFiles.length; m++) {
-              const dllFile = allDllFiles[m];
-              const gitDllFile = dllFiles.find((x) => x === dllFile);
-              if (gitDllFile) {
-                backFiles.push(dllFile);
-              }
-            }
-          }
-        } else {
-          let dllModeDateRange = getDllModeDateRange(
-            appconfigData.dllMode,
-            appconfigData.dllModeValue
-          );
-          if (dllModeDateRange.length < 1) {
-            let allDllFiles = await getReadAllDlls(serverConfigItem.clientPath);
-            backFiles.push(...allDllFiles);
-          } else {
-            const readDllDateResult = await cmdInvoke(
-              "read_dlls_in_date_range",
-              {
-                dir: serverConfigItem.clientPath,
-                startDate: dllModeDateRange[0],
-                endDate: dllModeDateRange[1],
-              }
-            );
-            if (readDllDateResult.code === 0 && readDllDateResult.data) {
-              backFiles.push(...readDllDateResult.data);
-            }
-          }
-          for (let m = 0; m < backFiles.length; m++) {
-            const dllFilePath = removeSlash(backFiles[m]);
-            backFiles[m] = dllFilePath.substring(
-              dllFilePath.lastIndexOf("/") + 1
-            );
-          }
+          if (!cachedBackFiles) return null;
         }
+        const backFiles = [...cachedBackFiles];
 
         // 发布路径
         const publishPath = removeSlash(String(pathValue.path));
@@ -322,17 +355,20 @@ const getScheduleServerBackupItems = async (
   appconfigData: any,
   currentDate: string,
   itemName: string,
-  backupBasePath?: string | null
+  backupBasePath?: string | null,
+  vcsCache: BackupVcsCache = createBackupVcsCache()
 ) => {
   const serverConfigItem = appconfigData.configItems[
     itemName
   ] as ScheduleServerConfigType;
   if (!serverConfigItem || !serverConfigItem.clientPath) return null;
   var backupServer: BackupServerType[] = new Array<BackupServerType>();
+  const mergedServers = mergeDuplicateServerArr(serverConfigItem.serverArr);
+  let cachedBackFiles: string[] | null = null;
 
   // 遍历所有服务器配置
-  for (let i = 0; i < serverConfigItem.serverArr.length; i++) {
-    const scheduleServer = serverConfigItem.serverArr[i];
+  for (let i = 0; i < mergedServers.length; i++) {
+    const scheduleServer = mergedServers[i];
     if (!scheduleServer.id) continue;
 
     var backupPaths: BackupPathType[] = new Array<BackupPathType>();
@@ -354,75 +390,15 @@ const getScheduleServerBackupItems = async (
           .replace(/:/g, "")
           .replace(/\s+/g, "");
 
-        let backFiles = new Array<string>();
-        if (appconfigData.dllMode == "TFS") {
-          if (!appconfigData.dllModeValue) {
-            console.error("未配置TFS获取程序集的相关信息，请检查.");
-            return null;
-          }
-          const selectTfsItem = JSON.parse(
-            appconfigData.dllModeValue
-          ) as SelectTfsType;
-          const dllFiles = await getTfsDllFiles(selectTfsItem);
-          if (dllFiles && dllFiles.length > 0) {
-            let allDllFiles = await getReadAllDlls(serverConfigItem.clientPath);
-            for (let m = 0; m < allDllFiles.length; m++) {
-              const dllFile = allDllFiles[m];
-              const tfsDllFile = dllFiles.find((x) => x === dllFile);
-              if (tfsDllFile) {
-                backFiles.push(dllFile);
-              }
-            }
-          }
-        } else if (appconfigData.dllMode == "DLL名称") {
-          const dllNameBackFiles = await getDllNameBackFiles(
+        if (cachedBackFiles === null) {
+          cachedBackFiles = await resolveServiceBackFiles(
+            appconfigData,
             serverConfigItem.clientPath,
-            appconfigData
+            vcsCache
           );
-          if (!dllNameBackFiles) return null;
-          backFiles.push(...dllNameBackFiles);
-        } else if (appconfigData.dllMode == "Git") {
-          if (!appconfigData.dllModeValue) {
-            console.error("未配置Git获取程序集的相关信息，请检查.");
-            return null;
-          }
-          const selectGitItem = JSON.parse(
-            appconfigData.dllModeValue
-          ) as SelectGitType;
-          const dllFiles = await getGitDllFiles(selectGitItem);
-          if (dllFiles && dllFiles.length > 0) {
-            let allDllFiles = await getReadAllDlls(serverConfigItem.clientPath);
-            for (let m = 0; m < allDllFiles.length; m++) {
-              const dllFile = allDllFiles[m];
-              const gitDllFile = dllFiles.find((x) => x === dllFile);
-              if (gitDllFile) {
-                backFiles.push(dllFile);
-              }
-            }
-          }
-        } else {
-          let dllModeDateRange = getDllModeDateRange(
-            appconfigData.dllMode,
-            appconfigData.dllModeValue
-          );
-          if (dllModeDateRange.length < 1) {
-            let allDllFiles = await getReadAllDlls(serverConfigItem.clientPath);
-            backFiles.push(...allDllFiles);
-          } else {
-            const readDllDateResult = await cmdInvoke("read_dlls_in_date_range", {
-              dir: serverConfigItem.clientPath,
-              startDate: dllModeDateRange[0],
-              endDate: dllModeDateRange[1],
-            });
-            if (readDllDateResult.code === 0 && readDllDateResult.data) {
-              backFiles.push(...readDllDateResult.data);
-            }
-          }
-          for (let m = 0; m < backFiles.length; m++) {
-            const dllFilePath = removeSlash(backFiles[m]);
-            backFiles[m] = dllFilePath.substring(dllFilePath.lastIndexOf("/") + 1);
-          }
+          if (!cachedBackFiles) return null;
         }
+        const backFiles = [...cachedBackFiles];
 
         // 发布路径
         const publishPath = removeSlash(String(pathValue.path));
@@ -463,7 +439,8 @@ const getWpfClientConfigType = async (
   appconfigData: any,
   currentDate: string,
   itemName: string,
-  backupBasePath?: string | null
+  backupBasePath?: string | null,
+  vcsCache: BackupVcsCache = createBackupVcsCache()
 ) => {
   const serverConfigItem = appconfigData.configItems[
     itemName
@@ -513,7 +490,7 @@ const getWpfClientConfigType = async (
       const selectTfsItem = JSON.parse(
         appconfigData.dllModeValue
       ) as SelectTfsType;
-      const dllFiles = await getTfsDllFiles(selectTfsItem);
+      const dllFiles = await vcsCache.getTfsDllFiles(selectTfsItem);
       var cBackFile = {} as any;
       cBackFile[generateDir] = [];
       if (dllFiles && dllFiles.length > 0) {
@@ -540,7 +517,7 @@ const getWpfClientConfigType = async (
       const selectGitItem = JSON.parse(
         appconfigData.dllModeValue
       ) as SelectGitType;
-      const dllFiles = await getGitDllFiles(selectGitItem);
+      const dllFiles = await vcsCache.getGitDllFiles(selectGitItem);
       var cBackFile = {} as any;
       cBackFile[generateDir] = [];
       if (dllFiles && dllFiles.length > 0) {
@@ -847,6 +824,7 @@ export async function loadBackupItems(
   }
 
   const backupBasePath = appConfigItem.configItems?.backupBasePath || null;
+  const vcsCache = createBackupVcsCache();
 
   var backupData: RowBackupType = {
     id: 0,
@@ -859,11 +837,11 @@ export async function loadBackupItems(
     backupItems: {
       dllMode,
       dllModeValue,
-      webApiHost: hasTarget("webApiHost") ? await getServerBackupItems(appConfigItem, currentDate, "webApiHost", backupBasePath) : null,
-      scheduleServer: hasTarget("scheduleServer") ? await getScheduleServerBackupItems(appConfigItem, currentDate, "scheduleServer", backupBasePath) : null,
-      webClient: hasTarget("webClient") ? await getServerBackupItems(appConfigItem, currentDate, "webClient", backupBasePath) : null,
-      wpfClient: hasTarget("wpfClient") ? await getWpfClientConfigType(appConfigItem, currentDate, "wpfClient", backupBasePath) : null,
-      spcMonitor: hasTarget("spcMonitor") ? await getServerBackupItems(appConfigItem, currentDate, "spcMonitor", backupBasePath) : null,
+      webApiHost: hasTarget("webApiHost") ? await getServerBackupItems(appConfigItem, currentDate, "webApiHost", backupBasePath, vcsCache) : null,
+      scheduleServer: hasTarget("scheduleServer") ? await getScheduleServerBackupItems(appConfigItem, currentDate, "scheduleServer", backupBasePath, vcsCache) : null,
+      webClient: hasTarget("webClient") ? await getServerBackupItems(appConfigItem, currentDate, "webClient", backupBasePath, vcsCache) : null,
+      wpfClient: hasTarget("wpfClient") ? await getWpfClientConfigType(appConfigItem, currentDate, "wpfClient", backupBasePath, vcsCache) : null,
+      spcMonitor: hasTarget("spcMonitor") ? await getServerBackupItems(appConfigItem, currentDate, "spcMonitor", backupBasePath, vcsCache) : null,
       isNewVersion: appConfigItem.configItems.isNewVersion
     },
   };
