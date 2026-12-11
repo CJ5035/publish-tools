@@ -370,7 +370,7 @@
       </el-col>
     </el-row>
     <appconfig-dialog ref="appconfigDialogRef" @environment-change="onAppConfigEnvChange" @refresh="getPublishAppconfigs()" />
-    <generate-publish-dialog :done="execApplicationAssemblyDone" @exec-application-assembly="onExecApplicationAssembly"
+    <generate-publish-dialog @exec-application-assembly="onExecApplicationAssembly"
       @exec-done="onExecDone" @refresh="getPublishAppconfigs()" ref="generatePublishDialogRef" />
     <scheduled-publish-dialog ref="scheduledPublishDialogRef" @refresh="getPublishAppconfigs()" />
     <publish-confirm-dialog ref="publishConfirmDialogRef" />
@@ -431,6 +431,7 @@
 </template>
 
 <script setup lang="ts" name="home">
+import { withPublishWorkspace } from "@/composables/usePublishFlow";
 import {
   reactive,
   ref,
@@ -1226,13 +1227,17 @@ const onStopPublish = () => {
 
 // 执行获取程序集
 const execApplicationAssemblyDone = ref(false);
-const onExecApplicationAssembly = async () => {
-  if (!state.publishData.appconfigData.id) return false;
-  const ctx = await buildManualCtx();
-  ctx.assemblyOutPath = await resolveAssemblyOutPath(ctx.projectId, ctx.projectName, ctx.environment, ctx.logger);
-  if (!(await getApplicationAssemblys(ctx))) return false;
-  execApplicationAssemblyDone.value = true;
-  return true;
+const onExecApplicationAssembly = async (id: string, done: (ok: boolean) => void) => {
+  let ok = false;
+  try {
+    if (!state.publishData.appconfigData.id) return;
+    const ctx = await buildManualCtx();
+    ctx.workspaceOperationId = id;
+    ctx.assemblyOutPath = await resolveAssemblyOutPath(ctx.projectId, ctx.projectName, ctx.environment, ctx.logger);
+    ok = await withPublishWorkspace(ctx, false, () => getApplicationAssemblys(ctx));
+  } finally {
+    done(ok);
+  }
 };
 
 // 执行[获取程序集]完成
@@ -1749,6 +1754,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
       environment: targetEnv,
       isScheduled: false,
       isMcp: true,
+      workspaceOwner: { ownerKind: "job", ownerRef: String(payload.job_id ?? requestId) },
       appconfig: cloneAppconfig(targetAppconfig),
       assemblyOutPath: "",
       logger: logStore,
@@ -1783,7 +1789,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
           ok = await oneClickPublishing(ctx);
           break;
         case "pullLatestCode":
-          ok = (await pullLatestCode(ctx.appconfig, { log: (m, t) => ctx.logger.print(m, t ?? "log-info") })).code === 0;
+          ok = (await pullLatestCode(ctx.appconfig, { workspaceOwner: ctx.workspaceOwner, log: (m, t) => ctx.logger.print(m, t ?? "log-info") })).code === 0;
           break;
         case "buildProjects":
           ok = await buildProjects(ctx);

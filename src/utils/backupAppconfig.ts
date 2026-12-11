@@ -1,3 +1,4 @@
+import { workspaceInvoke } from "@/utils/workspaceLease";
 import { ElLoading } from "element-plus";
 import { useAppconfigDb } from "@/database/appconfig/index";
 import { formatDate } from "@/utils/formatTime";
@@ -26,7 +27,7 @@ const getTfsDetail = async (id: number) => {
 };
 
 // 构造TFS命令
-export const getTfsDllFiles = async (selectTfsItem: SelectTfsType) => {
+export const getTfsDllFiles = async (selectTfsItem: SelectTfsType, operationId?: string) => {
   const tfsItem = await getTfsDetail(Number(selectTfsItem.id));
   if (!tfsItem) return null;
   // 构造命令行
@@ -57,7 +58,7 @@ export const getTfsDllFiles = async (selectTfsItem: SelectTfsType) => {
   execArgs.push("-F:detailed");
   console.log('execArgs',execArgs);
   
-  const execResult = await cmdInvoke("execute_local_command", {
+  const execResult = await workspaceInvoke(operationId, "execute_local_command", {
     command: tfsItem.tfvcPath,
     args: execArgs,
   });
@@ -72,6 +73,7 @@ export const getTfsDllFiles = async (selectTfsItem: SelectTfsType) => {
     .map((line: string) => getTfsChangedPath(line, tfsItem.tfsSourcePath))
     .filter((item: string) => item);
   return await getDllFilesByChangedItems(tfsItems, {
+    workspaceOperationId: operationId,
     repositoryPath: tfsItem.tfsLocalPath,
     sourcePath: tfsItem.tfsSourcePath,
   });
@@ -86,7 +88,7 @@ const getGitDetail = async (id: number) => {
   return dataResult.data.data;
 };
 
-export const getGitDllFiles = async (selectGitItem: SelectGitType) => {
+export const getGitDllFiles = async (selectGitItem: SelectGitType, operationId?: string) => {
   // 获取Git详情
   const gitItem = await getGitDetail(Number(selectGitItem.id));
   if (!gitItem) return null;
@@ -127,7 +129,7 @@ export const getGitDllFiles = async (selectGitItem: SelectGitType) => {
     }
   }
   execArgs.push(gitItem.branchName);
-  const execResult = await cmdInvoke("execute_local_command_with_working_dir", {
+  const execResult = await workspaceInvoke(operationId, "execute_local_command_with_working_dir", {
     command: gitItem.gitPath,
     args: execArgs,
     workingDir: gitItem.gitRepository
@@ -158,6 +160,7 @@ export const getGitDllFiles = async (selectGitItem: SelectGitType) => {
     currentLineIndex++;
   }
   return await getDllFilesByChangedItems(gitItems, {
+    workspaceOperationId: operationId,
     repositoryPath: gitItem.gitRepository,
   });
 };
@@ -167,9 +170,9 @@ export const getGitDllFiles = async (selectGitItem: SelectGitType) => {
  * @param clientPath 文件目录
  * @returns
  */
-export async function getReadAllDlls(clientPath: string) {
+export async function getReadAllDlls(clientPath: string, operationId?: string) {
   let allDllFiles = new Array<string>();
-  const readDllResult = await cmdInvoke("read_all_dlls", {
+  const readDllResult = await workspaceInvoke(operationId, "read_all_dlls", {
     dir: clientPath,
   });
   if (readDllResult.code === 0 && readDllResult.data) {
@@ -184,26 +187,28 @@ export async function getReadAllDlls(clientPath: string) {
 };
 
 interface BackupVcsCache {
+  operationId?: string;
   getTfsDllFiles: (item: SelectTfsType) => Promise<string[] | null>;
   getGitDllFiles: (item: SelectGitType) => Promise<string[] | null>;
 }
 
-const createBackupVcsCache = (): BackupVcsCache => {
+const createBackupVcsCache = (operationId?: string): BackupVcsCache => {
   let tfsLoaded = false;
   let tfsResult: string[] | null = null;
   let gitLoaded = false;
   let gitResult: string[] | null = null;
   return {
+    operationId,
     async getTfsDllFiles(item: SelectTfsType) {
       if (!tfsLoaded) {
-        tfsResult = await getTfsDllFiles(item);
+        tfsResult = await getTfsDllFiles(item, operationId);
         tfsLoaded = true;
       }
       return tfsResult;
     },
     async getGitDllFiles(item: SelectGitType) {
       if (!gitLoaded) {
-        gitResult = await getGitDllFiles(item);
+        gitResult = await getGitDllFiles(item, operationId);
         gitLoaded = true;
       }
       return gitResult;
@@ -226,7 +231,7 @@ const resolveServiceBackFiles = async (
     const selectTfsItem = JSON.parse(appconfigData.dllModeValue) as SelectTfsType;
     const dllFiles = await vcsCache.getTfsDllFiles(selectTfsItem);
     if (dllFiles && dllFiles.length > 0) {
-      const allDllFiles = await getReadAllDlls(clientPath);
+      const allDllFiles = await getReadAllDlls(clientPath, vcsCache.operationId);
       for (let m = 0; m < allDllFiles.length; m++) {
         const dllFile = allDllFiles[m];
         if (dllFiles.find((x) => x === dllFile)) {
@@ -235,7 +240,7 @@ const resolveServiceBackFiles = async (
       }
     }
   } else if (appconfigData.dllMode == "DLL名称") {
-    const dllNameBackFiles = await getDllNameBackFiles(clientPath, appconfigData);
+    const dllNameBackFiles = await getDllNameBackFiles(clientPath, appconfigData, vcsCache.operationId);
     if (!dllNameBackFiles) return null;
     backFiles.push(...dllNameBackFiles);
   } else if (appconfigData.dllMode == "Git") {
@@ -246,7 +251,7 @@ const resolveServiceBackFiles = async (
     const selectGitItem = JSON.parse(appconfigData.dllModeValue) as SelectGitType;
     const dllFiles = await vcsCache.getGitDllFiles(selectGitItem);
     if (dllFiles && dllFiles.length > 0) {
-      const allDllFiles = await getReadAllDlls(clientPath);
+      const allDllFiles = await getReadAllDlls(clientPath, vcsCache.operationId);
       for (let m = 0; m < allDllFiles.length; m++) {
         const dllFile = allDllFiles[m];
         if (dllFiles.find((x) => x === dllFile)) {
@@ -257,10 +262,10 @@ const resolveServiceBackFiles = async (
   } else {
     const dllModeDateRange = getDllModeDateRange(appconfigData.dllMode, appconfigData.dllModeValue);
     if (dllModeDateRange.length < 1) {
-      const allDllFiles = await getReadAllDlls(clientPath);
+      const allDllFiles = await getReadAllDlls(clientPath, vcsCache.operationId);
       backFiles.push(...allDllFiles);
     } else {
-      const readDllDateResult = await cmdInvoke("read_dlls_in_date_range", {
+      const readDllDateResult = await workspaceInvoke(vcsCache.operationId, "read_dlls_in_date_range", {
         dir: clientPath,
         startDate: dllModeDateRange[0],
         endDate: dllModeDateRange[1],
@@ -469,7 +474,7 @@ const getWpfClientConfigType = async (
     dirExists.Domain = domainRes.code === 0 && (domainRes.data as boolean) === true;
     dirExists.UI = uiRes.code === 0 && (uiRes.data as boolean) === true;
     if (!isNewVersion && (!dirExists.Domain || !dirExists.UI)) {
-      const topDlls = await getReadAllDlls(clientRoot);
+      const topDlls = await getReadAllDlls(clientRoot, vcsCache.operationId);
       flatGroups = classifyWpfDlls(topDlls);
     }
   } catch (_) {
@@ -498,7 +503,7 @@ const getWpfClientConfigType = async (
         if (isFlatFallback(generateDir) && flatGroups) {
           allDllFiles = (flatGroups as any)[generateDir] as string[];
         } else {
-          allDllFiles = await getReadAllDlls(cPath);
+          allDllFiles = await getReadAllDlls(cPath, vcsCache.operationId);
         }
         for (let m = 0; m < allDllFiles.length; m++) {
           const dllFile = allDllFiles[m];
@@ -525,7 +530,7 @@ const getWpfClientConfigType = async (
         if (isFlatFallback(generateDir) && flatGroups) {
           allDllFiles = (flatGroups as any)[generateDir] as string[];
         } else {
-          allDllFiles = await getReadAllDlls(cPath);
+          allDllFiles = await getReadAllDlls(cPath, vcsCache.operationId);
         }
         for (let m = 0; m < allDllFiles.length; m++) {
           const dllFile = allDllFiles[m];
@@ -538,7 +543,7 @@ const getWpfClientConfigType = async (
       backFiles.push(cBackFile);
     } else if (appconfigData.dllMode == "DLL名称") {
       if (isFlatFallback(generateDir) && flatGroups) {
-        const rawFiles = await getDllNameBackFiles(clientRoot, appconfigData);
+        const rawFiles = await getDllNameBackFiles(clientRoot, appconfigData, vcsCache.operationId);
         if (!rawFiles) return null;
         // 交集：pattern 匹配结果 ∩ 扁平分选到该桶的结果
         const allowed = new Set(((flatGroups as any)[generateDir] as string[]).map((f) => f.toLowerCase()));
@@ -556,7 +561,7 @@ const getWpfClientConfigType = async (
         cBackFile[generateDir] = normalized;
         backFiles.push(cBackFile);
       } else {
-        const dllNameBackFiles = await getDllNameBackFiles(cPath, appconfigData);
+        const dllNameBackFiles = await getDllNameBackFiles(cPath, appconfigData, vcsCache.operationId);
         if (!dllNameBackFiles) return null;
         var cBackFile = {} as any;
         cBackFile[generateDir] = dllNameBackFiles;
@@ -573,13 +578,13 @@ const getWpfClientConfigType = async (
         if (isFlatFallback(generateDir) && flatGroups) {
           cBackFile[generateDir].push(...((flatGroups as any)[generateDir] as string[]));
         } else {
-          let allDllFiles = await getReadAllDlls(cPath);
+          let allDllFiles = await getReadAllDlls(cPath, vcsCache.operationId);
           cBackFile[generateDir].push(...allDllFiles);
         }
         backFiles.push(cBackFile);
       } else {
         if (isFlatFallback(generateDir) && flatGroups) {
-          const readDllDateResult = await cmdInvoke("read_dlls_in_date_range", {
+          const readDllDateResult = await workspaceInvoke(vcsCache.operationId, "read_dlls_in_date_range", {
             dir: clientRoot,
             startDate: dllModeDateRange[0],
             endDate: dllModeDateRange[1],
@@ -601,7 +606,7 @@ const getWpfClientConfigType = async (
             backFiles.push(cBackFile);
           }
         } else {
-          const readDllDateResult = await cmdInvoke("read_dlls_in_date_range", {
+          const readDllDateResult = await workspaceInvoke(vcsCache.operationId, "read_dlls_in_date_range", {
             dir: cPath,
             startDate: dllModeDateRange[0],
             endDate: dllModeDateRange[1],
@@ -727,7 +732,7 @@ const getDllModePatterns = (dllMode: string, dllModeValue: string) => {
 };
 
 // 按DLL名称模式读取匹配的DLL文件名列表
-const getDllNameBackFiles = async (clientPath: string, appconfigData: any) => {
+const getDllNameBackFiles = async (clientPath: string, appconfigData: any, operationId?: string) => {
   const patterns = getDllModePatterns(
     appconfigData.dllMode,
     appconfigData.dllModeValue
@@ -736,7 +741,7 @@ const getDllNameBackFiles = async (clientPath: string, appconfigData: any) => {
     console.error("未配置DLL名称获取程序集的相关信息，请检查.");
     return null;
   }
-  const readDllNameResult = await cmdInvoke<string[]>("read_dlls_by_name", {
+  const readDllNameResult = await workspaceInvoke<string[]>(operationId, "read_dlls_by_name", {
     dir: clientPath,
     patterns,
   });
@@ -773,7 +778,7 @@ export async function loadBackupItems(
   appconfigId: number,
   remark: string = "",
   showLoading: boolean = true,
-  options?: { snapshot: RowAppconfigType; targets: PublishServerTarget[] }
+  options?: { workspaceOperationId?: string; snapshot: RowAppconfigType; targets: PublishServerTarget[] }
 ) {
   let appConfigItem: RowAppconfigType;
   if (options?.snapshot) {
@@ -824,7 +829,7 @@ export async function loadBackupItems(
   }
 
   const backupBasePath = appConfigItem.configItems?.backupBasePath || null;
-  const vcsCache = createBackupVcsCache();
+  const vcsCache = createBackupVcsCache(options?.workspaceOperationId);
 
   var backupData: RowBackupType = {
     id: 0,
@@ -898,7 +903,8 @@ export async function backupRemoteServer(
   serverName: string,
   backupServers: BackupServerType[] | null,
   callback: Function | null = null,
-  isNewVision: boolean = false
+  isNewVision: boolean = false,
+  operationId?: string
 ) {
   // data 回传「远程不存在被跳过」的文件清单，供调用方展示跳过摘要
   let execResult: DataResultType<string[]> = {
@@ -938,7 +944,7 @@ export async function backupRemoteServer(
       } else {
         createDirCmd = `mkdir -p "${backupPath}"`;
       }
-      await cmdInvoke("execute_remote_command", {
+      await workspaceInvoke(operationId, "execute_remote_command", {
         username,
         password,
         server,
@@ -956,7 +962,7 @@ export async function backupRemoteServer(
             bPath,
             backupPath
           );
-          const execRemoteCmdResult = await cmdInvoke(
+          const execRemoteCmdResult = await workspaceInvoke(operationId,
             "execute_remote_command",
             {
               username,
@@ -992,7 +998,7 @@ export async function backupRemoteServer(
             } else {
               createDirCmd = `mkdir -p "${backupPath}/${bfDir}"`;
             }
-            await cmdInvoke("execute_remote_command", {
+            await workspaceInvoke(operationId, "execute_remote_command", {
               username,
               password,
               server,
@@ -1020,7 +1026,7 @@ export async function backupRemoteServer(
             } else {
               cacheDirCmd = `mkdir -p "${cacheDir}"`;
             }
-            await cmdInvoke("execute_remote_command", {
+            await workspaceInvoke(operationId, "execute_remote_command", {
               username,
               password,
               server,
@@ -1042,7 +1048,7 @@ export async function backupRemoteServer(
             } else {
               unZipCmd = `unzip -o ${publishPath}/${zipFileName} -d ${cacheDir}`;
             }
-            const unZipCmdResult = await cmdInvoke("execute_remote_command", {
+            const unZipCmdResult = await workspaceInvoke(operationId, "execute_remote_command", {
               username,
               password,
               server,
@@ -1067,7 +1073,7 @@ export async function backupRemoteServer(
                 bPath,
                 `${backupPath}/${bfDir}`
               );
-              const execRemoteCmdResult = await cmdInvoke(
+              const execRemoteCmdResult = await workspaceInvoke(operationId,
                 "execute_remote_command",
                 {
                   username,
@@ -1103,7 +1109,7 @@ export async function backupRemoteServer(
       } else {
         removeTempDirCmd = `rm -rf ${publishPath}/cacheDir`;
       }
-      await cmdInvoke("execute_remote_command", {
+      await workspaceInvoke(operationId, "execute_remote_command", {
         username,
         password,
         server,

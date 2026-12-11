@@ -1,4 +1,4 @@
-import { cmdInvoke } from "@/utils/command";
+import { workspaceInvoke } from "@/utils/workspaceLease";
 import { useDeployTask } from "@/composables/useDeployTask";
 import type { PublishContext } from "@/composables/publishFlowSupport";
 import { removeSlash } from "@/utils/other";
@@ -6,6 +6,7 @@ import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
 import type { ArchivedFile, PromotionResult, PruneReport, RunInfo, StagedFile } from "@/types/wpfRelease";
 
 export const wpfArchiveFile = (args: {
+  workspaceOperationId?: string;
   archiveRoot: string;
   projectName: string;
   environment: number;
@@ -15,28 +16,30 @@ export const wpfArchiveFile = (args: {
   role: "previous" | "candidate";
   sourcePath: string;
   fileName: string;
-}) => cmdInvoke<ArchivedFile>("wpf_archive_file", args);
+}) => workspaceInvoke<ArchivedFile>(args.workspaceOperationId, "wpf_archive_file", args);
 
 export const wpfFinishArchiveRun = (args: {
+  workspaceOperationId?: string;
   archiveRoot: string;
   serverId: number;
   runId: string;
   status: "inProgress" | "success" | "failed" | "needsAttention";
   recoveryPaths?: string[];
-}) => cmdInvoke<RunInfo>("wpf_finish_archive_run", args);
+}) => workspaceInvoke<RunInfo>(args.workspaceOperationId, "wpf_finish_archive_run", args);
 
 export const wpfPinArchiveRun = (args: {
+  workspaceOperationId?: string;
   archiveRoot: string;
   serverId: number;
   runId: string;
   pinned: boolean;
-}) => cmdInvoke<RunInfo>("wpf_pin_archive_run", args);
+}) => workspaceInvoke<RunInfo>(args.workspaceOperationId, "wpf_pin_archive_run", args);
 
-export const wpfPruneArchive = (archiveRoot: string) =>
-  cmdInvoke<PruneReport>("wpf_prune_archive", { archiveRoot });
+export const wpfPruneArchive = (archiveRoot: string, operationId?: string) =>
+  workspaceInvoke<PruneReport>(operationId, "wpf_prune_archive", { archiveRoot });
 
-export const wpfListArchiveRuns = (archiveRoot: string, serverId: number) =>
-  cmdInvoke<RunInfo[]>("wpf_list_archive_runs", { archiveRoot, serverId });
+export const wpfListArchiveRuns = (archiveRoot: string, serverId: number, operationId?: string) =>
+  workspaceInvoke<RunInfo[]>(operationId, "wpf_list_archive_runs", { archiveRoot, serverId });
 
 export const notifyWpfArchiveReady = (ctx: PublishContext, info: RunInfo) => {
   try {
@@ -51,12 +54,13 @@ export const notifyWpfArchiveReady = (ctx: PublishContext, info: RunInfo) => {
 };
 
 export const wpfVerifyPromote = (args: {
+  workspaceOperationId?: string;
   server: string;
   username: string;
   password: string;
   runId: string;
   files: StagedFile[];
-}) => cmdInvoke<PromotionResult>("wpf_verify_promote", args);
+}) => workspaceInvoke<PromotionResult>(args.workspaceOperationId, "wpf_verify_promote", args);
 
 export async function prepareWpfReleaseArchive(
   ctx: PublishContext,
@@ -70,7 +74,7 @@ export async function prepareWpfReleaseArchive(
   if (!/^[A-Za-z0-9_-]+$/.test(runId)) throw new Error("发布批次号格式无效");
   const targetPath = removeSlash(remotePath);
 
-  const existing = await wpfListArchiveRuns(archiveRoot, serverId);
+  const existing = await wpfListArchiveRuns(archiveRoot, serverId, ctx.workspaceOperationId);
   if (existing.code !== 0) throw new Error(`读取 WpfClient 归档批次失败：${String(existing.data)}`);
   const interrupted = existing.data.find((run) =>
     removeSlash(run.remotePath) === targetPath && (run.status === "inProgress" || run.status === "needsAttention")
@@ -84,7 +88,7 @@ export async function prepareWpfReleaseArchive(
     throw new Error(`WpfClient 发布批次号已存在：${runId}`);
   }
 
-  const prune = await wpfPruneArchive(archiveRoot);
+  const prune = await wpfPruneArchive(archiveRoot, ctx.workspaceOperationId);
   if (prune.code !== 0) {
     ctx.logger.print(`WpfClient 归档清理失败（继续发布前检查空间）：${String(prune.data)}`, "log-warning");
   } else {
@@ -98,7 +102,7 @@ export async function prepareWpfReleaseArchive(
   try {
     for (const fileName of fileNames) {
       const remoteFilePath = `${targetPath}/${fileName}`;
-      const archiveResult = await wpfArchiveFile({
+      const archiveResult = await wpfArchiveFile({ workspaceOperationId: ctx.workspaceOperationId,
         archiveRoot,
         projectName: ctx.projectName,
         environment: ctx.environment,
@@ -114,7 +118,7 @@ export async function prepareWpfReleaseArchive(
       }
       archived.push(archiveResult.data);
     }
-    const runs = await wpfListArchiveRuns(archiveRoot, serverId);
+    const runs = await wpfListArchiveRuns(archiveRoot, serverId, ctx.workspaceOperationId);
     if (runs.code !== 0) throw new Error(`读取归档批次元数据失败：${String(runs.data)}`);
     const runInfo = runs.data.find((run) => run.runId === runId);
     if (!runInfo || runInfo.files.length !== archived.length) {
@@ -124,7 +128,7 @@ export async function prepareWpfReleaseArchive(
     return runInfo;
   } catch (error) {
     if (archived.length > 0) {
-      const finish = await wpfFinishArchiveRun({ archiveRoot, serverId, runId, status: "failed" });
+      const finish = await wpfFinishArchiveRun({ workspaceOperationId: ctx.workspaceOperationId, archiveRoot, serverId, runId, status: "failed" });
       if (finish.code === 0 && finish.data) notifyWpfArchiveReady(ctx, finish.data);
     }
     throw error;
@@ -141,7 +145,7 @@ export async function commitWpfRelease(
     [connection.username, connection.password]
       .filter((secret) => secret.length > 0)
       .reduce((safeText, secret) => safeText.split(secret).join("[已隐藏]"), text);
-  const runs = await wpfListArchiveRuns(archiveRoot, runInfo.serverId);
+  const runs = await wpfListArchiveRuns(archiveRoot, runInfo.serverId, ctx.workspaceOperationId);
   const currentRun = runs.code === 0 ? runs.data.find((run) => run.runId === runInfo.runId) : undefined;
   const files = currentRun?.files ?? runInfo.files;
   const candidates = files.filter((file) => file.role === "candidate").sort((left, right) => Number(left.fileName === "Manifest.xml") - Number(right.fileName === "Manifest.xml"));
@@ -161,7 +165,7 @@ export async function commitWpfRelease(
     warnings: [],
   });
   const finishArchive = async (result: PromotionResult, status: "success" | "failed" | "needsAttention") => {
-    const finish = await wpfFinishArchiveRun({
+    const finish = await wpfFinishArchiveRun({ workspaceOperationId: ctx.workspaceOperationId,
       archiveRoot,
       serverId: runInfo.serverId,
       runId: runInfo.runId,
@@ -219,6 +223,7 @@ export async function commitWpfRelease(
     const stagedPath = `${candidate.remotePath}.uploading.${runInfo.runId}`;
     const upload = await uploadServerFilesWithRetry(
       {
+        workspaceOperationId: ctx.workspaceOperationId,
         localPaths: [candidate.path],
         remotePaths: [stagedPath],
         username: connection.username,
@@ -246,7 +251,7 @@ export async function commitWpfRelease(
     });
   }
 
-  const promotion = await wpfVerifyPromote({
+  const promotion = await wpfVerifyPromote({ workspaceOperationId: ctx.workspaceOperationId,
     server: connection.server,
     username: connection.username,
     password: connection.password,
@@ -268,7 +273,7 @@ export async function commitWpfRelease(
       : "failed";
   await finishArchive(result, archiveStatus);
   if (result.status === "success") {
-    const prune = await wpfPruneArchive(archiveRoot);
+    const prune = await wpfPruneArchive(archiveRoot, ctx.workspaceOperationId);
     if (prune.code !== 0) {
       result.warnings.push(`归档清理失败：${String(prune.data)}`);
     } else {

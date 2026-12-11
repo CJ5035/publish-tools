@@ -1,6 +1,6 @@
 // 发布引擎：原 src/views/home/index.vue 发布流程的 ctx 参数化搬运（等价重构，见方案 §4.3 3a）
 // 纪律：除下方《替换映射》外逐字保留原判断分支/日志文案/执行顺序
-import { cmdInvoke } from "@/utils/command";
+import { buildWorkspaceScopes, workspaceInvoke, workspaceScope, withWorkspaceLease } from "@/utils/workspaceLease";
 import { path } from "@tauri-apps/api";
 import { removeSlash, displayEnvironment, displayOs } from "@/utils/other";
 import { formatDate } from "@/utils/formatTime";
@@ -90,6 +90,7 @@ export const getConfigItemHosts = (ctx: PublishContext) => {
   ).map(({ key, csprojFile }) => ({
     hostItem: (ctx.appconfig.configItems as any)[key],
     csprojFile,
+    projectPath: `${removeSlash(String((ctx.appconfig.configItems as any)[key]?.clientPath || "").split("bin")[0])}/${csprojFile}`,
   }));
 };
 
@@ -144,13 +145,50 @@ async function runPublishPreflight(ctx: PublishContext, checkMsBuild: boolean): 
 }
 
 // 一健发布
-export const oneClickPublishing = async (ctx: PublishContext) => {
+export async function withPublishWorkspace(
+  ctx: PublishContext, build: boolean, action: () => Promise<boolean>,
+): Promise<boolean> {
+  try {
+    const hosts = getConfigItemHosts(ctx);
+    const scopes = workspaceScope(ctx.assemblyOutPath, "write");
+    for (const { hostItem } of hosts) {
+      scopes.push(...workspaceScope(hostItem.clientPath, build || hostItem === ctx.appconfig.configItems.wpfClient ? "write" : "read"));
+    }
+    if (build) {
+      scopes.push(...await buildWorkspaceScopes(hosts.map(({ projectPath }) => projectPath)));
+    }
+    const source = safeJsonParse<{ id?: number } | null>(ctx.appconfig.dllModeValue || "", null);
+    if (source?.id && ctx.appconfig.dllMode === "TFS") {
+      scopes.push(...workspaceScope((await getTfsDetail(ctx, source.id))?.tfsLocalPath, "write"));
+    }
+    if (source?.id && ctx.appconfig.dllMode === "Git") {
+      scopes.push(...workspaceScope((await getGitDetail(ctx, source.id))?.gitRepository, "write"));
+    }
+    const parentId = ctx.workspaceOperationId;
+    return await withWorkspaceLease(scopes, parentId, async (id) => {
+      ctx.workspaceOperationId = id;
+      try {
+        return await action();
+      } finally {
+        ctx.workspaceOperationId = parentId;
+      }
+    }, ctx.workspaceOwner);
+  } catch (error) {
+    if (error instanceof Error && error.message === "PUBLISH_STOPPED") throw error;
+    ctx.logger.print(String(error), "log-error");
+    return false;
+  }
+}
+
+export const oneClickPublishing = async (ctx: PublishContext): Promise<boolean> => {
+  if (!ctx.workspaceOperationId) return withPublishWorkspace(ctx, true, () => oneClickPublishing(ctx));
   // 发布前预检
   if (!(await runPublishPreflight(ctx, true))) return false;
 
   // 获取最新代码（TFS/Git；冲突或失败即中止；拉取完成后响应中途停止信号）
   if (isPullLatestEnabled(ctx.appconfig.configItems)) {
     const pullRes = await pullLatestCode(ctx.appconfig, {
+      workspaceOperationId: ctx.workspaceOperationId,
       log: (msg, type) => ctx.logger.print(msg, type ?? "log-info"),
     });
     if (pullRes.code !== 0) return false;
@@ -170,7 +208,8 @@ export const oneClickPublishing = async (ctx: PublishContext) => {
 };
 
 // 项目发布
-export const projectPublish = async (ctx: PublishContext) => {
+export const projectPublish = async (ctx: PublishContext): Promise<boolean> => {
+  if (!ctx.workspaceOperationId) return withPublishWorkspace(ctx, false, () => projectPublish(ctx));
   if (!ctx.appconfig.id) return false;
   const configItems = ctx.appconfig.configItems;
   if (!configItems) {
@@ -367,6 +406,7 @@ export const projectPublish = async (ctx: PublishContext) => {
 export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishServerTarget[]) => {
   var backupItem = await loadBackupItems(ctx.appconfig.id!, "发布前备份", false, {
     snapshot: ctx.appconfig,
+    workspaceOperationId: ctx.workspaceOperationId,
     targets,
   });
   if (!backupItem) return false;
@@ -405,7 +445,7 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
           uploadFile.currNumber;
         currLog.content.uploadFile.totalNumber =
           uploadFile.totalNumber;
-      }
+      }, false, ctx.workspaceOperationId
     );
     if (backupWebApiHostResult.code !== 0) {
       ctx.logger.print(
@@ -435,7 +475,7 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
           uploadFile.currNumber;
         currLog.content.uploadFile.totalNumber =
           uploadFile.totalNumber;
-      }
+      }, false, ctx.workspaceOperationId
     );
     if (backupScheduleServerResult.code !== 0) {
       ctx.logger.print(
@@ -462,7 +502,7 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
           uploadFile.currNumber;
         currLog.content.uploadFile.totalNumber =
           uploadFile.totalNumber;
-      }
+      }, false, ctx.workspaceOperationId
     );
     if (backupWebClientResult.code !== 0) {
       ctx.logger.print(
@@ -490,7 +530,7 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
         currLog.content.uploadFile.totalNumber =
           uploadFile.totalNumber;
       },
-      Boolean(ctx.appconfig.configItems.isNewVersion)
+      Boolean(ctx.appconfig.configItems.isNewVersion), ctx.workspaceOperationId
     );
     if (backupWpfClientResult.code !== 0) {
       ctx.logger.print(
@@ -513,7 +553,7 @@ export const publishBeforeBackup = async (ctx: PublishContext, targets: PublishS
       backupData.backupItems.spcMonitor,
       (uploadFileNumber: UploadFileNumberType) => {
         currLog.content.uploadFile = uploadFileNumber;
-      }
+      }, false, ctx.workspaceOperationId
     );
     if (backupSpcMonitorResult.code !== 0) {
       ctx.logger.print(
@@ -807,15 +847,15 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
 
   // 创建一个临时发布目录
   const tempPublishDir = `${ctx.assemblyOutPath}/${wpfClientName}/tempPublish`;
-  const tempPublishDirExists = await cmdInvoke("exists", {
+  const tempPublishDirExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
     path: tempPublishDir,
   });
   if (tempPublishDirExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
       paths: [tempPublishDir],
     });
   }
-  let createTempPathResult = await createDir(tempPublishDir);
+  let createTempPathResult = await createDir(ctx, tempPublishDir);
   if (!createTempPathResult) {
     ctx.logger.print(`创建临时发布目录失败：${tempPublishDir}`, "log-error");
     return false;
@@ -862,7 +902,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     localFiles.push(localFile);
   }
   ctx.logger.print(`正在获取远程服务文件：${remoteFileNames.join("、")}`);
-  const downloadServerFileResult = await cmdInvoke("download_server_files", {
+  const downloadServerFileResult = await workspaceInvoke(ctx.workspaceOperationId, "download_server_files", {
     username: uName,
     password: uPwd,
     server: serverAddress,
@@ -909,13 +949,13 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
 
     // 进行解压
     const unzipPath = `${removeSlash(tempPublishDir)}/previous/${dirName}`;
-    if (!(await createDir(unzipPath))) {
+    if (!(await createDir(ctx, unzipPath))) {
       ctx.logger.print(`创建旧包解压目录失败：${unzipPath}`, "log-error");
       return false;
     }
     ctx.logger.print(`正在解压 ${fileName}.`);
 
-    const unzipResult = await cmdInvoke("un_zip", {
+    const unzipResult = await workspaceInvoke(ctx.workspaceOperationId, "un_zip", {
       filePaths: [localFile],
       destination: unzipPath,
     });
@@ -926,16 +966,16 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     ctx.logger.print(`解压 ${fileName} 成功.`, "log-success");
 
     // 将压缩文件删除
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
       paths: [localFile],
     });
 
     const mergeDir = `${removeSlash(tempPublishDir)}/merged/${dirName}`;
-    if (!(await createDir(mergeDir))) {
+    if (!(await createDir(ctx, mergeDir))) {
       ctx.logger.print(`创建候选包目录失败：${mergeDir}`, "log-error");
       return false;
     }
-    const copyOldResult = await cmdInvoke("copy_path", {
+    const copyOldResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
       source: unzipPath,
       destination: mergeDir,
       ...getRetryArgs("copy"),
@@ -946,7 +986,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     }
 
     const sourcePath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/${dirName}`;
-    const sourceExists = await cmdInvoke("exists", { path: sourcePath });
+    const sourceExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sourcePath });
     if (sourceExists.code !== 0 || sourceExists.data !== true) {
       ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${sourcePath}`, "log-error");
       return false;
@@ -956,7 +996,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     if (dirName !== "Plugins" && dirName !== "Lib") {
       destinationPath = `${mergeDir}/${dirName}`;
     }
-    const copyResult = await cmdInvoke("copy_path", {
+    const copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
       source: sourcePath,
       destination: destinationPath,
       ...getRetryArgs("copy"),
@@ -970,12 +1010,12 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     ctx.logger.print(`正在构造 ${dirName}.zip 候选包.`);
     let compresseResult;
     if (dirName == "Plugins" || dirName == "Lib") {
-      compresseResult = await cmdInvoke("zip_dir", {
+      compresseResult = await workspaceInvoke(ctx.workspaceOperationId, "zip_dir", {
         srcDir: mergeDir,
         dstFile: `${removeSlash(tempPublishDir)}/${dirName}.zip`,
       });
     } else {
-      compresseResult = await cmdInvoke("compress_zip", {
+      compresseResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
         filePaths: [destinationPath],
         dstFile: `${removeSlash(tempPublishDir)}/${dirName}.zip`,
       });
@@ -989,7 +1029,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
     // 升级版本号
     ctx.logger.print(`正在更新 ${dirName}.zip 版本号.`);
     const localManifestFile = `${removeSlash(tempPublishDir)}/Manifest.xml`;
-    const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
+    const upgradePluginsVersionResult = await workspaceInvoke(ctx.workspaceOperationId, "upgrade_module_version", {
       filePath: localManifestFile,
       moduleName: dirName,
     });
@@ -1007,7 +1047,7 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
   }
 
   if (zipNames.length === 0) {
-    const finish = await wpfFinishArchiveRun({ archiveRoot, serverId, runId: runInfo.runId, status: "success" });
+    const finish = await wpfFinishArchiveRun({ workspaceOperationId: ctx.workspaceOperationId, archiveRoot, serverId, runId: runInfo.runId, status: "success" });
     if (finish.code !== 0) {
       ctx.logger.print(`保存 WpfClient 批次状态失败：${finish.data}`, "log-error");
       return false;
@@ -1018,12 +1058,12 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
       ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=success；原因=没有需要发布的 ZIP 文件。`, "log-success");
     }
     archiveFinalized = true;
-    await cmdInvoke("delete_paths", { paths: [tempPublishDir] });
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", { paths: [tempPublishDir] });
     return true;
   }
 
   for (const fileName of [...zipNames, "Manifest.xml"]) {
-    const archive = await wpfArchiveFile({
+    const archive = await wpfArchiveFile({ workspaceOperationId: ctx.workspaceOperationId,
       archiveRoot,
       projectName: ctx.projectName,
       environment: ctx.environment,
@@ -1056,13 +1096,13 @@ export const newPublishWpfClient = async (ctx: PublishContext) => {
   }
   ctx.logger.print(`WpfClient 发布成功，归档目录：${runInfo.archiveDir}`, "log-success");
   for (const warning of promotion.warnings) ctx.logger.print(`WpfClient 归档警告：${warning}`, "log-warning");
-  await cmdInvoke("delete_paths", {
+  await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
     paths: [tempPublishDir],
   });
   return true;
   } finally {
     if (!archiveFinalized) {
-      const finish = await wpfFinishArchiveRun({
+      const finish = await wpfFinishArchiveRun({ workspaceOperationId: ctx.workspaceOperationId,
         archiveRoot,
         serverId,
         runId: runInfo.runId,
@@ -1105,15 +1145,15 @@ export const publishWpfClient = async (ctx: PublishContext) => {
 
   // 创建一个临时发布目录
   const tempPublishDir = `${ctx.assemblyOutPath}/${wpfClientName}/tempPublish`;
-  const tempPublishDirExists = await cmdInvoke("exists", {
+  const tempPublishDirExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
     path: tempPublishDir,
   });
   if (tempPublishDirExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
       paths: [tempPublishDir],
     });
   }
-  let createTempPathResult = await createDir(tempPublishDir);
+  let createTempPathResult = await createDir(ctx, tempPublishDir);
   if (!createTempPathResult) {
     ctx.logger.print(`创建临时发布目录失败：${tempPublishDir}`, "log-error");
     return false;
@@ -1164,7 +1204,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
     localFiles.push(localFile);
   }
   ctx.logger.print(`正在获取远程服务文件：${remoteFileNames.join("、")}`);
-  const downloadServerFileResult = await cmdInvoke("download_server_files", {
+  const downloadServerFileResult = await workspaceInvoke(ctx.workspaceOperationId, "download_server_files", {
     username: uName,
     password: uPwd,
     server: serverAddress,
@@ -1211,12 +1251,12 @@ export const publishWpfClient = async (ctx: PublishContext) => {
     // 进行解压
     const dirName = fileName.replace(".zip", "");
     const unzipPath = `${removeSlash(tempPublishDir)}/previous/${dirName}`;
-    if (!(await createDir(unzipPath))) {
+    if (!(await createDir(ctx, unzipPath))) {
       ctx.logger.print(`创建旧包解压目录失败：${unzipPath}`, "log-error");
       return false;
     }
     ctx.logger.print(`正在解压 ${fileName}.`);
-    const unzipResult = await cmdInvoke("un_zip", {
+    const unzipResult = await workspaceInvoke(ctx.workspaceOperationId, "un_zip", {
       filePaths: [localFile],
       destination: unzipPath,
     });
@@ -1227,7 +1267,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
     ctx.logger.print(`解压 ${fileName} 成功.`, "log-success");
 
     // 将压缩文件删除
-    const deleteOldZip = await cmdInvoke("delete_paths", {
+    const deleteOldZip = await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
       paths: [localFile],
     });
     if (deleteOldZip.code !== 0) {
@@ -1241,11 +1281,11 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       const domainPath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/Domain`;
       const uiPath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/UI`;
       const mergeDir = `${removeSlash(tempPublishDir)}/merged/Plugins`;
-      if (!(await createDir(mergeDir))) {
+      if (!(await createDir(ctx, mergeDir))) {
         ctx.logger.print(`创建候选 Plugins 目录失败：${mergeDir}`, "log-error");
         return false;
       }
-      const copyOld = await cmdInvoke("copy_path", {
+      const copyOld = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
         source: unzipPath,
         destination: mergeDir,
         ...getRetryArgs("copy"),
@@ -1257,12 +1297,12 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       // Domain
       const destinationDomainPath = `${mergeDir}/Domain`;
       if (generateDirs.includes("Domain")) {
-        const sourceExists = await cmdInvoke("exists", { path: domainPath });
+        const sourceExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: domainPath });
         if (sourceExists.code !== 0 || sourceExists.data !== true) {
           ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${domainPath}`, "log-error");
           return false;
         }
-        const copyDomainResult = await cmdInvoke("copy_path", {
+        const copyDomainResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
           source: domainPath,
           destination: destinationDomainPath,
           ...getRetryArgs("copy"),
@@ -1276,12 +1316,12 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       // UI
       const destinationUiPath = `${mergeDir}/UI`;
       if (generateDirs.includes("UI")) {
-        const sourceExists = await cmdInvoke("exists", { path: uiPath });
+        const sourceExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: uiPath });
         if (sourceExists.code !== 0 || sourceExists.data !== true) {
           ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${uiPath}`, "log-error");
           return false;
         }
-        const copyUiResult = await cmdInvoke("copy_path", {
+        const copyUiResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
           source: uiPath,
           destination: destinationUiPath,
           ...getRetryArgs("copy"),
@@ -1295,14 +1335,14 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       // 重新打包压缩
       const pluginDirectories: string[] = [];
       for (const path of [destinationDomainPath, destinationUiPath]) {
-        const exists = await cmdInvoke("exists", { path });
+        const exists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path });
         if (exists.code === 0 && exists.data === true) pluginDirectories.push(path);
       }
       if (pluginDirectories.length === 0) {
         ctx.logger.print("Plugins.zip 没有可打包的 Domain/UI 目录。", "log-error");
         return false;
       }
-      const compressePluginsResult = await cmdInvoke("compress_zip", {
+      const compressePluginsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
         filePaths: pluginDirectories,
         dstFile: `${removeSlash(tempPublishDir)}/Plugins.zip`,
       });
@@ -1316,11 +1356,11 @@ export const publishWpfClient = async (ctx: PublishContext) => {
 
     } else {
       const mergeDir = `${removeSlash(tempPublishDir)}/merged/${dirName}`;
-      if (!(await createDir(mergeDir))) {
+      if (!(await createDir(ctx, mergeDir))) {
         ctx.logger.print(`创建候选 ${dirName} 目录失败：${mergeDir}`, "log-error");
         return false;
       }
-      const copyOld = await cmdInvoke("copy_path", {
+      const copyOld = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
         source: unzipPath,
         destination: mergeDir,
         ...getRetryArgs("copy"),
@@ -1330,13 +1370,13 @@ export const publishWpfClient = async (ctx: PublishContext) => {
         return false;
       }
       const sourcePath = `${removeSlash(ctx.assemblyOutPath)}/${wpfClientName}/${dirName}`;
-      const sourceExists = await cmdInvoke("exists", { path: sourcePath });
+      const sourceExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sourcePath });
       if (sourceExists.code !== 0 || sourceExists.data !== true) {
         ctx.logger.print(`筛选后的 WpfClient 输出目录不存在：${sourcePath}`, "log-error");
         return false;
       }
       const destinationPath = `${mergeDir}/${dirName}`;
-      const copyResult = await cmdInvoke("copy_path", {
+      const copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
         source: sourcePath,
         destination: destinationPath,
         ...getRetryArgs("copy"),
@@ -1350,7 +1390,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       ctx.logger.print(
         `正在构造 ${dirName}.zip 候选包.`
       );
-      const compresseResult = await cmdInvoke("compress_zip", {
+      const compresseResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
         filePaths: [destinationPath],
         dstFile: `${removeSlash(tempPublishDir)}/${dirName}.zip`,
       });
@@ -1364,7 +1404,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
     ctx.logger.print(`正在更新 ${dirName}.zip 版本号.`);
     const localManifestFile =
       removeSlash(localFile.substring(0, lastIndex + 1)) + "/Manifest.xml";
-    const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
+    const upgradePluginsVersionResult = await workspaceInvoke(ctx.workspaceOperationId, "upgrade_module_version", {
       filePath: localManifestFile,
       moduleName: dirName,
     });
@@ -1382,7 +1422,7 @@ export const publishWpfClient = async (ctx: PublishContext) => {
   }
 
   if (zipNames.length === 0) {
-    const finish = await wpfFinishArchiveRun({ archiveRoot, serverId, runId: runInfo.runId, status: "success" });
+    const finish = await wpfFinishArchiveRun({ workspaceOperationId: ctx.workspaceOperationId, archiveRoot, serverId, runId: runInfo.runId, status: "success" });
     if (finish.code !== 0) {
       ctx.logger.print(`保存 WpfClient 批次状态失败：${finish.data}`, "log-error");
       return false;
@@ -1393,12 +1433,12 @@ export const publishWpfClient = async (ctx: PublishContext) => {
       ctx.logger.print(`WpfClient 发布批次：归档目录=${runInfo.archiveDir}；远程目标=${runInfo.remotePath}；批次=${runInfo.runId}；状态=success；原因=没有需要发布的 ZIP 文件。`, "log-success");
     }
     archiveFinalized = true;
-    await cmdInvoke("delete_paths", { paths: [tempPublishDir] });
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", { paths: [tempPublishDir] });
     return true;
   }
 
   for (const fileName of [...zipNames, "Manifest.xml"]) {
-    const archive = await wpfArchiveFile({
+    const archive = await wpfArchiveFile({ workspaceOperationId: ctx.workspaceOperationId,
       archiveRoot,
       projectName: ctx.projectName,
       environment: ctx.environment,
@@ -1431,11 +1471,11 @@ export const publishWpfClient = async (ctx: PublishContext) => {
   }
   ctx.logger.print(`WpfClient 发布成功，归档目录：${runInfo.archiveDir}`, "log-success");
   for (const warning of promotion.warnings) ctx.logger.print(`WpfClient 归档警告：${warning}`, "log-warning");
-  await cmdInvoke("delete_paths", { paths: [tempPublishDir] });
+  await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", { paths: [tempPublishDir] });
   return true;
   } finally {
     if (!archiveFinalized) {
-      const finish = await wpfFinishArchiveRun({
+      const finish = await wpfFinishArchiveRun({ workspaceOperationId: ctx.workspaceOperationId,
         archiveRoot,
         serverId,
         runId: runInfo.runId,
@@ -1479,6 +1519,7 @@ async function uploadServiceDir(
   const force = !isIncrementalUploadEnabled();
   const syncResult = await syncDirWithRetry(
     {
+      workspaceOperationId: ctx.workspaceOperationId,
       localDir: localPath,
       remoteDir: remotePath,
       username,
@@ -1660,12 +1701,12 @@ export const switchWinService = async (
   serviceName: string,
   action: "stop" | "start"
 ) => {
-  const isStop = await isWinServiceStop(username, password, server, serviceName);
+  const isStop = await isWinServiceStop(ctx, username, password, server, serviceName);
   if (action == "stop" && isStop) return true;
   if (action == "start" && !isStop) return true;
 
   // 使用 sc stop/start 代替 net stop/start，避免 SSH 会话中执行不彻底的问题
-  const switchServerResult = await cmdInvoke("execute_remote_command", {
+  const switchServerResult = await workspaceInvoke(ctx.workspaceOperationId, "execute_remote_command", {
     username,
     password,
     server,
@@ -1684,7 +1725,7 @@ export const switchWinService = async (
   const retryInterval = 2000;
   for (let i = 0; i < maxRetries; i++) {
     await new Promise((resolve) => setTimeout(resolve, retryInterval));
-    const stopped = await isWinServiceStop(username, password, server, serviceName);
+    const stopped = await isWinServiceStop(ctx, username, password, server, serviceName);
     if (action === "stop" && stopped) return true;
     if (action === "start" && !stopped) return true;
     // 每 10 次迭代（约每 20s）输出一次等待进度
@@ -1713,7 +1754,7 @@ export const switchDockerService = async (
   serviceName: string,
   action: "stop" | "start"
 ) => {
-  const switchServerResult = await cmdInvoke("execute_remote_command", {
+  const switchServerResult = await workspaceInvoke(ctx.workspaceOperationId, "execute_remote_command", {
     username,
     password,
     server,
@@ -1725,12 +1766,13 @@ export const switchDockerService = async (
 
 // 验证[Windows]服务是否已关闭
 const isWinServiceStop = async (
+  ctx: PublishContext,
   username: string,
   password: string,
   server: string,
   serviceName: string
 ) => {
-  const invokeResult = await cmdInvoke<string>("execute_remote_command", {
+  const invokeResult = await workspaceInvoke<string>(ctx.workspaceOperationId, "execute_remote_command", {
     username,
     password,
     server,
@@ -1744,7 +1786,7 @@ const isWinServiceStop = async (
 
 // 读取目录中的文件
 const readDirFiles = async (ctx: PublishContext, dirPath: string) => {
-  const readFilesResult = await cmdInvoke("read_files", { path: dirPath });
+  const readFilesResult = await workspaceInvoke(ctx.workspaceOperationId, "read_files", { path: dirPath });
   if (readFilesResult.code !== 0) {
     ctx.logger.print(readFilesResult.data, "log-error");
     return [];
@@ -1753,7 +1795,8 @@ const readDirFiles = async (ctx: PublishContext, dirPath: string) => {
 };
 
 // 编译项目
-export const buildProjects = async (ctx: PublishContext) => {
+export const buildProjects = async (ctx: PublishContext): Promise<boolean> => {
+  if (!ctx.workspaceOperationId) return withPublishWorkspace(ctx, true, () => buildProjects(ctx));
   // MSBuild编译
   let msBuildPath = removeSlash(String(ctx.appconfig.msBuildPath));
   let isRebuild = ctx.appconfig.configItems.isRebuild == 1;
@@ -1761,7 +1804,7 @@ export const buildProjects = async (ctx: PublishContext) => {
     ctx.logger.print("[MsBuild路径]不能为空，请检查.", "log-error");
     return false;
   }
-  const msBuildPathExists = await cmdInvoke("exists", {
+  const msBuildPathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
     path: msBuildPath,
   });
   if (msBuildPathExists.code !== 0) {
@@ -1777,20 +1820,19 @@ export const buildProjects = async (ctx: PublishContext) => {
     if (!projectHost.hostItem.clientPath) continue;
 
     // 删除生成目录
-    const clientPathExists = await cmdInvoke("exists", {
+    const clientPathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
       path: projectHost.hostItem.clientPath,
     });
     if (clientPathExists.code === 0) {
-      await cmdInvoke("delete_paths", {
+      await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
         paths: [projectHost.hostItem.clientPath],
       });
     }
 
     // 编译中
     ctx.logger.print(`正在编译 ${projectHost.csprojFile} 项目.`);
-    let clientPath = projectHost.hostItem.clientPath.split("bin")[0];
-    let webApiHostPath = `${removeSlash(clientPath)}/${projectHost.csprojFile}`;
-    const buildResult = await cmdInvoke("build_project_release", {
+    const webApiHostPath = projectHost.projectPath;
+    const buildResult = await workspaceInvoke(ctx.workspaceOperationId, "build_project_release", {
       projectFilePath: webApiHostPath,
       msbuildPath: msBuildPath,
       isRebuild,
@@ -1836,7 +1878,8 @@ export const resolveAssemblyOutPath = async (
 };
 
 // 获取应用程序集
-export const getApplicationAssemblys = async (ctx: PublishContext, isOpenDir: boolean = false) => {
+export const getApplicationAssemblys = async (ctx: PublishContext, isOpenDir: boolean = false): Promise<boolean> => {
+  if (!ctx.workspaceOperationId) return withPublishWorkspace(ctx, false, () => getApplicationAssemblys(ctx, isOpenDir));
   // 获取项目输出路径
   let projectOutPath = ctx.assemblyOutPath;
   let isSuccess = true;
@@ -1932,7 +1975,7 @@ export const getApplicationAssemblys = async (ctx: PublishContext, isOpenDir: bo
     if (patterns) {
       const content = `DLL名称匹配模式：\n${patterns}`;
       const logFilePath = `${removeSlash(ctx.assemblyOutPath)}/SMOM发布日志_${formatDate(new Date(), "YYYYmmddHHMMSS")}.log`;
-      const saveResult = await cmdInvoke("save_content_to_file", {
+      const saveResult = await workspaceInvoke(ctx.workspaceOperationId, "save_content_to_file", {
         content,
         filePath: logFilePath
       });
@@ -1943,7 +1986,7 @@ export const getApplicationAssemblys = async (ctx: PublishContext, isOpenDir: bo
   }
 
   // 打开输出目录
-  if (isOpenDir) await cmdInvoke("open_dir", { path: projectOutPath });
+  if (isOpenDir) await workspaceInvoke(ctx.workspaceOperationId, "open_dir", { path: projectOutPath });
   return isSuccess;
 };
 
@@ -1954,7 +1997,7 @@ export const collectServiceFileSummary = async (ctx: PublishContext): Promise<Pu
   for (const { key, pascal } of APP_TYPE_ORDER) {
     if (!isTypeActive((ctx.appconfig.configItems as any)[key]?.clientPath, ctx.status.map[key])) continue;
     const dirPath = `${removeSlash(ctx.assemblyOutPath)}/${pascal}`;
-    const result = await cmdInvoke("list_files_with_meta", { path: dirPath, recursive: key === "wpfClient" });
+    const result = await workspaceInvoke(ctx.workspaceOperationId, "list_files_with_meta", { path: dirPath, recursive: key === "wpfClient" });
     if (result.code !== 0 || !Array.isArray(result.data)) {
       scanFailed.push(pascal);
       continue;
@@ -2033,15 +2076,15 @@ export const newCopyWpfAssemblyFile = async (
 
   // 删除项目输出目录
   let outPath = `${projectOutPath}/${wpfClientName}`;
-  const projectOutPathExists = await cmdInvoke("exists", {
+  const projectOutPathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
     path: outPath,
   });
   if (projectOutPathExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
       paths: [outPath],
     });
   }
-  let createPathResult = await createDir(outPath);
+  let createPathResult = await createDir(ctx, outPath);
   if (!createPathResult) {
     ctx.logger.print(`创建目录失败：${outPath}`, "log-error");
     return false;
@@ -2068,12 +2111,12 @@ export const newCopyWpfAssemblyFile = async (
       // 验证目录是否存在
       const dirPath = `${removeSlash(appConfig.clientPath)}/${generateDir}`;
       if (generateDir == "Plugins" || generateDir == "Lib") {
-        await cmdInvoke("delete_paths", {
+        await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
           paths: [dirPath],
         });
-        await createDir(dirPath);
+        await createDir(ctx, dirPath);
         let cmdName = generateDir == "Plugins" ? "copy_sie_dlls" : "copy_non_sie_dlls";
-        let copyDllFileResult = await cmdInvoke(cmdName, {
+        let copyDllFileResult = await workspaceInvoke(ctx.workspaceOperationId, cmdName, {
           srcDir: removeSlash(appConfig.clientPath),
           destDir: dirPath,
         });
@@ -2085,7 +2128,7 @@ export const newCopyWpfAssemblyFile = async (
           return false;
         }
       }
-      const dirPathExists = await cmdInvoke("exists", { path: dirPath });
+      const dirPathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: dirPath });
       if (dirPathExists.code !== 0) {
         ctx.logger.print(`${generateDir}目录不存在，请检查路径或编译项目试试.`, "log-error");
         return false;
@@ -2098,7 +2141,7 @@ export const newCopyWpfAssemblyFile = async (
         data: null,
       };
       const toGenerateDir = `${removeSlash(outPath)}/${generateDir}`;
-      await createDir(toGenerateDir);
+      await createDir(ctx, toGenerateDir);
 
       if (ctx.appconfig.dllMode == "TFS") {
         if (!ctx.appconfig.dllModeValue) {
@@ -2119,7 +2162,7 @@ export const newCopyWpfAssemblyFile = async (
         for (let j = 0; j < tfsDllFiles.length; j++) {
           const tfsDllFile = tfsDllFiles[j];
           const clientPath = removeSlash(dirPath);
-          copyResult = await cmdInvoke("copy_path", {
+          copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
             source: `${clientPath}/${tfsDllFile}`,
             destination: `${toGenerateDir}/${tfsDllFile}`,
             ...getRetryArgs("copy"),
@@ -2132,20 +2175,20 @@ export const newCopyWpfAssemblyFile = async (
           ctx.logger.print(`未配置DLL名称获取程序集的相关信息，请检查.`, "log-error");
           return false;
         }
-        copyResult = await cmdInvoke("copy_dll_files_by_name", {
+        copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_dll_files_by_name", {
           source: dirPath,
           destination: `${outPath}/${generateDir}`,
           patterns: patterns,
         });
       } else {
         if (dllModeDateRange.length < 1) {
-          copyResult = await cmdInvoke("copy_path", {
+          copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
             source: dirPath,
             destination: `${outPath}/${generateDir}`,
             ...getRetryArgs("copy"),
           });
         } else {
-          copyResult = await cmdInvoke("copy_path_by_time", {
+          copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path_by_time", {
             source: dirPath,
             destination: `${outPath}/${generateDir}`,
             startTime: dllModeDateRange[0],
@@ -2160,7 +2203,7 @@ export const newCopyWpfAssemblyFile = async (
       }
 
       // 验证文件是否存在
-      const isDirEmpty = await cmdInvoke("is_dir_empty", {
+      const isDirEmpty = await workspaceInvoke(ctx.workspaceOperationId, "is_dir_empty", {
         path: `${outPath}/${generateDir}`,
       });
       if (isDirEmpty.code !== 0) {
@@ -2185,7 +2228,7 @@ export const newCopyWpfAssemblyFile = async (
       }
       if (compressFileArr.includes("Plugins.zip")) {
         const pluginsPath = `${removeSlash(appConfig.clientPath)}/Plugins`;
-        const pluginsZipResult = await cmdInvoke("zip_dir", {
+        const pluginsZipResult = await workspaceInvoke(ctx.workspaceOperationId, "zip_dir", {
           srcDir: pluginsPath,
           dstFile: `${outPath}/Plugins.zip`,
         });
@@ -2197,7 +2240,7 @@ export const newCopyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Lib.zip")) {
         const libPath = `${removeSlash(appConfig.clientPath)}/Lib`;
-        const libZipResult = await cmdInvoke("zip_dir", {
+        const libZipResult = await workspaceInvoke(ctx.workspaceOperationId, "zip_dir", {
           srcDir: libPath,
           dstFile: `${outPath}/Lib.zip`,
         });
@@ -2211,19 +2254,19 @@ export const newCopyWpfAssemblyFile = async (
         const tempRuntimesPath = `${removeSlash(
           appConfig.clientPath
         )}/tmp_runtimes/runtimes`;
-        await cmdInvoke("delete_paths", {
+        await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
           paths: [tempRuntimesPath],
         });
-        await createDir(tempRuntimesPath);
+        await createDir(ctx, tempRuntimesPath);
 
         const addRuntimesPath = `${removeSlash(appConfig.clientPath)}/runtimes`;
-        await cmdInvoke("copy_path", {
+        await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
           source: addRuntimesPath,
           destination: tempRuntimesPath,
           ...getRetryArgs("copy"),
         });
 
-        const zipRuntimesResult = await cmdInvoke("zip_dir", {
+        const zipRuntimesResult = await workspaceInvoke(ctx.workspaceOperationId, "zip_dir", {
           srcDir: `${removeSlash(appConfig.clientPath)}/tmp_runtimes`,
           dstFile: `${outPath}/runtimes.zip`,
         });
@@ -2232,14 +2275,14 @@ export const newCopyWpfAssemblyFile = async (
           return false;
         }
 
-        await cmdInvoke("delete_paths", {
+        await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
           paths: [tempRuntimesPath],
         });
       }
 
       if (compressFileArr.includes("AddIns.zip")) {
         const addInsPath = `${removeSlash(appConfig.clientPath)}/AddIns`;
-        const compresseAddInsResult = await cmdInvoke("compress_zip", {
+        const compresseAddInsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [addInsPath],
           dstFile: `${outPath}/AddIns.zip`,
         });
@@ -2254,7 +2297,7 @@ export const newCopyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Localization.zip")) {
         const localizationPath = `${removeSlash(appConfig.clientPath)}/Localization`;
-        const compresseAddInsResult = await cmdInvoke("compress_zip", {
+        const compresseAddInsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [localizationPath],
           dstFile: `${outPath}/Localization.zip`,
         });
@@ -2269,7 +2312,7 @@ export const newCopyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Templates.zip")) {
         const templatesPath = `${removeSlash(appConfig.clientPath)}/Templates`;
-        const compresseAddInsResult = await cmdInvoke("compress_zip", {
+        const compresseAddInsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [templatesPath],
           dstFile: `${outPath}/Templates.zip`,
         });
@@ -2285,7 +2328,7 @@ export const newCopyWpfAssemblyFile = async (
       if (compressFileArr.includes("Config.zip")) {
         // 将log4net.config、SIE.MOM.deps.json、SIE.MOM.runtimeconfig.json、RazorTemplate.txt、appsettings.json打包 -->  Config.zip
         const log4netConfigFile = `${removeSlash(appConfig.clientPath)}/log4net.config`;
-        const log4netConfigFileExists = await cmdInvoke("exists", {
+        const log4netConfigFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: log4netConfigFile,
         });
         if (log4netConfigFileExists.code !== 0) {
@@ -2297,7 +2340,7 @@ export const newCopyWpfAssemblyFile = async (
         }
 
         const sieMomDepsFile = `${removeSlash(appConfig.clientPath)}/SIE.MOM.deps.json`;
-        const sieMomDepsFileExists = await cmdInvoke("exists", {
+        const sieMomDepsFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: sieMomDepsFile,
         });
         if (sieMomDepsFileExists.code !== 0) {
@@ -2311,7 +2354,7 @@ export const newCopyWpfAssemblyFile = async (
         const sieMomRuntimeconfigFile = `${removeSlash(
           appConfig.clientPath
         )}/SIE.MOM.runtimeconfig.json`;
-        const sieMomRuntimeconfigFileExists = await cmdInvoke("exists", {
+        const sieMomRuntimeconfigFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: sieMomRuntimeconfigFile,
         });
         if (sieMomRuntimeconfigFileExists.code !== 0) {
@@ -2325,7 +2368,7 @@ export const newCopyWpfAssemblyFile = async (
         const sieMomRazorTemplateFile = `${removeSlash(
           appConfig.clientPath
         )}/RazorTemplate.txt`;
-        const sieMomRazorTemplateFileExists = await cmdInvoke("exists", {
+        const sieMomRazorTemplateFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: sieMomRazorTemplateFile,
         });
         if (sieMomRazorTemplateFileExists.code !== 0) {
@@ -2337,7 +2380,7 @@ export const newCopyWpfAssemblyFile = async (
         }
 
         const appsettingsFile = `${removeSlash(appConfig.clientPath)}/appsettings.json`;
-        const appsettingsFileExists = await cmdInvoke("exists", {
+        const appsettingsFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: appsettingsFile,
         });
         if (appsettingsFileExists.code !== 0) {
@@ -2348,7 +2391,7 @@ export const newCopyWpfAssemblyFile = async (
           return false;
         }
 
-        const compresseConfigResult = await cmdInvoke("compress_zip", {
+        const compresseConfigResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [
             log4netConfigFile,
             sieMomDepsFile,
@@ -2370,27 +2413,27 @@ export const newCopyWpfAssemblyFile = async (
       if (compressFileArr.includes("Main.zip")) {
         // 将SIE.dll、SIE.MOM.exe、SIE.Wpf.dll打包 -->  Main.zip
         const sieDllFile = `${removeSlash(appConfig.clientPath)}/SIE.dll`;
-        const sieDllFileExists = await cmdInvoke("exists", { path: sieDllFile });
+        const sieDllFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sieDllFile });
         if (sieDllFileExists.code !== 0) {
           ctx.logger.print("未找到SIE.dll文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
         const sieMomExeFile = `${removeSlash(appConfig.clientPath)}/SIE.MOM.exe`;
-        const sieMomExeFileExists = await cmdInvoke("exists", { path: sieMomExeFile });
+        const sieMomExeFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sieMomExeFile });
         if (sieMomExeFileExists.code !== 0) {
           ctx.logger.print("未找到SIE.MOM.exe文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
         const sieWpfDllFile = `${removeSlash(appConfig.clientPath)}/SIE.Wpf.dll`;
-        const sieWpfDllFileExists = await cmdInvoke("exists", { path: sieWpfDllFile });
+        const sieWpfDllFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sieWpfDllFile });
         if (sieWpfDllFileExists.code !== 0) {
           ctx.logger.print("未找到SIE.Wpf.dll文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
-        const compresseMainResult = await cmdInvoke("compress_zip", {
+        const compresseMainResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [sieDllFile, sieMomExeFile, sieWpfDllFile],
           dstFile: `${outPath}/Main.zip`,
         });
@@ -2421,15 +2464,15 @@ export const copyWpfAssemblyFile = async (
 
   // 删除项目输出目录
   let outPath = `${projectOutPath}/${wpfClientName}`;
-  const projectOutPathExists = await cmdInvoke("exists", {
+  const projectOutPathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
     path: outPath,
   });
   if (projectOutPathExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
       paths: [outPath],
     });
   }
-  let createPathResult = await createDir(outPath);
+  let createPathResult = await createDir(ctx, outPath);
   if (!createPathResult) {
     ctx.logger.print(`创建目录失败：${outPath}`, "log-error");
     return false;
@@ -2452,7 +2495,7 @@ export const copyWpfAssemblyFile = async (
       let flatGroups: { Domain: string[]; UI: string[]; skipped: string[] } | null = null;
       const ensureFlatGroups = async () => {
         if (flatGroups) return flatGroups;
-        const readRes = await cmdInvoke("read_all_dlls", { dir: clientRoot });
+        const readRes = await workspaceInvoke(ctx.workspaceOperationId, "read_all_dlls", { dir: clientRoot });
         if (readRes.code !== 0 || !Array.isArray(readRes.data)) {
           ctx.logger.print(`读取目录顶层DLL失败：${readRes.data}，无法执行扁平自愈兜底.`, "log-error");
           return null;
@@ -2462,12 +2505,12 @@ export const copyWpfAssemblyFile = async (
       };
       for (const healDir of ["Domain", "UI"] as const) {
         const healPath = `${clientRoot}/${healDir}`;
-        const healExistsRes = await cmdInvoke("exists", { path: healPath });
+        const healExistsRes = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: healPath });
         if (healExistsRes.code === 0) continue;
         const groups = await ensureFlatGroups();
         if (!groups) return false;
-        await cmdInvoke("create_dir", { path: healPath });
-        const healCopyRes = await cmdInvoke("copy_dll_files_by_names", {
+        await workspaceInvoke(ctx.workspaceOperationId, "create_dir", { path: healPath });
+        const healCopyRes = await workspaceInvoke(ctx.workspaceOperationId, "copy_dll_files_by_names", {
           source: clientRoot,
           fileNames: groups[healDir],
           destination: healPath,
@@ -2492,7 +2535,7 @@ export const copyWpfAssemblyFile = async (
       const generateDir = generateDirArr[i];
       // 验证目录是否存在
       const dirPath = `${removeSlash(appConfig.clientPath)}/${generateDir}`;
-      const dirPathExists = await cmdInvoke("exists", { path: dirPath });
+      const dirPathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: dirPath });
       if (dirPathExists.code !== 0) {
         ctx.logger.print(`${generateDir}目录不存在，请检查路径或编译项目试试.`, "log-error");
         return false;
@@ -2505,7 +2548,7 @@ export const copyWpfAssemblyFile = async (
         data: null,
       };
       const toGenerateDir = `${removeSlash(outPath)}/${generateDir}`;
-      await createDir(toGenerateDir);
+      await createDir(ctx, toGenerateDir);
 
       if (ctx.appconfig.dllMode == "TFS") {
         if (!ctx.appconfig.dllModeValue) {
@@ -2526,7 +2569,7 @@ export const copyWpfAssemblyFile = async (
         for (let j = 0; j < tfsDllFiles.length; j++) {
           const tfsDllFile = tfsDllFiles[j];
           const clientPath = removeSlash(dirPath);
-          copyResult = await cmdInvoke("copy_path", {
+          copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
             source: `${clientPath}/${tfsDllFile}`,
             destination: `${toGenerateDir}/${tfsDllFile}`,
             ...getRetryArgs("copy"),
@@ -2539,20 +2582,20 @@ export const copyWpfAssemblyFile = async (
           ctx.logger.print(`未配置DLL名称获取程序集的相关信息，请检查.`, "log-error");
           return false;
         }
-        copyResult = await cmdInvoke("copy_dll_files_by_name", {
+        copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_dll_files_by_name", {
           source: dirPath,
           destination: `${outPath}/${generateDir}`,
           patterns: patterns,
         });
       } else {
         if (dllModeDateRange.length < 1) {
-          copyResult = await cmdInvoke("copy_path", {
+          copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
             source: dirPath,
             destination: `${outPath}/${generateDir}`,
             ...getRetryArgs("copy"),
           });
         } else {
-          copyResult = await cmdInvoke("copy_path_by_time", {
+          copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path_by_time", {
             source: dirPath,
             destination: `${outPath}/${generateDir}`,
             startTime: dllModeDateRange[0],
@@ -2567,7 +2610,7 @@ export const copyWpfAssemblyFile = async (
       }
 
       // 验证文件是否存在
-      const isDirEmpty = await cmdInvoke("is_dir_empty", {
+      const isDirEmpty = await workspaceInvoke(ctx.workspaceOperationId, "is_dir_empty", {
         path: `${outPath}/${generateDir}`,
       });
       if (isDirEmpty.code !== 0) {
@@ -2592,7 +2635,7 @@ export const copyWpfAssemblyFile = async (
       if (compressFileArr.includes("Plugins.zip")) {
         const domainPath = `${removeSlash(appConfig.clientPath)}/Domain`;
         const uiPath = `${removeSlash(appConfig.clientPath)}/UI`;
-        const compressePluginsResult = await cmdInvoke("compress_zip", {
+        const compressePluginsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [domainPath, uiPath],
           dstFile: `${outPath}/Plugins.zip`,
         });
@@ -2607,7 +2650,7 @@ export const copyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("AddIns.zip")) {
         const addInsPath = `${removeSlash(appConfig.clientPath)}/AddIns`;
-        const compresseAddInsResult = await cmdInvoke("compress_zip", {
+        const compresseAddInsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [addInsPath],
           dstFile: `${outPath}/AddIns.zip`,
         });
@@ -2622,7 +2665,7 @@ export const copyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Lib.zip")) {
         const libPath = `${removeSlash(appConfig.clientPath)}/Lib`;
-        const compresseAddInsResult = await cmdInvoke("compress_zip", {
+        const compresseAddInsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [libPath],
           dstFile: `${outPath}/Lib.zip`,
         });
@@ -2634,7 +2677,7 @@ export const copyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Localization.zip")) {
         const localizationPath = `${removeSlash(appConfig.clientPath)}/Localization`;
-        const compresseAddInsResult = await cmdInvoke("compress_zip", {
+        const compresseAddInsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [localizationPath],
           dstFile: `${outPath}/Localization.zip`,
         });
@@ -2649,7 +2692,7 @@ export const copyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Templates.zip")) {
         const templatesPath = `${removeSlash(appConfig.clientPath)}/Templates`;
-        const compresseAddInsResult = await cmdInvoke("compress_zip", {
+        const compresseAddInsResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [templatesPath],
           dstFile: `${outPath}/Templates.zip`,
         });
@@ -2665,7 +2708,7 @@ export const copyWpfAssemblyFile = async (
       if (compressFileArr.includes("Config.zip")) {
         // 将log4net.config、SIE.MOM.exe.config、appsettings.json打包 -->  Config.zip
         const log4netConfigFile = `${removeSlash(appConfig.clientPath)}/log4net.config`;
-        const log4netConfigFileExists = await cmdInvoke("exists", {
+        const log4netConfigFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: log4netConfigFile,
         });
         if (log4netConfigFileExists.code !== 0) {
@@ -2679,7 +2722,7 @@ export const copyWpfAssemblyFile = async (
         const sieMomExeConfigFile = `${removeSlash(
           appConfig.clientPath
         )}/SIE.MOM.exe.config`;
-        const sieMomExeConfigFileExists = await cmdInvoke("exists", {
+        const sieMomExeConfigFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: sieMomExeConfigFile,
         });
         if (sieMomExeConfigFileExists.code !== 0) {
@@ -2691,7 +2734,7 @@ export const copyWpfAssemblyFile = async (
         }
 
         const appsettingsFile = `${removeSlash(appConfig.clientPath)}/appsettings.json`;
-        const appsettingsFileExists = await cmdInvoke("exists", {
+        const appsettingsFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
           path: appsettingsFile,
         });
         if (appsettingsFileExists.code !== 0) {
@@ -2702,7 +2745,7 @@ export const copyWpfAssemblyFile = async (
           return false;
         }
 
-        const compresseConfigResult = await cmdInvoke("compress_zip", {
+        const compresseConfigResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [log4netConfigFile, sieMomExeConfigFile, appsettingsFile],
           dstFile: `${outPath}/Config.zip`,
         });
@@ -2718,27 +2761,27 @@ export const copyWpfAssemblyFile = async (
       if (compressFileArr.includes("Main.zip")) {
         // 将SIE.dll、SIE.MOM.exe、SIE.Wpf.dll打包 -->  Main.zip
         const sieDllFile = `${removeSlash(appConfig.clientPath)}/SIE.dll`;
-        const sieDllFileExists = await cmdInvoke("exists", { path: sieDllFile });
+        const sieDllFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sieDllFile });
         if (sieDllFileExists.code !== 0) {
           ctx.logger.print("未找到SIE.dll文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
         const sieMomExeFile = `${removeSlash(appConfig.clientPath)}/SIE.MOM.exe`;
-        const sieMomExeFileExists = await cmdInvoke("exists", { path: sieMomExeFile });
+        const sieMomExeFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sieMomExeFile });
         if (sieMomExeFileExists.code !== 0) {
           ctx.logger.print("未找到SIE.MOM.exe文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
         const sieWpfDllFile = `${removeSlash(appConfig.clientPath)}/SIE.Wpf.dll`;
-        const sieWpfDllFileExists = await cmdInvoke("exists", { path: sieWpfDllFile });
+        const sieWpfDllFileExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path: sieWpfDllFile });
         if (sieWpfDllFileExists.code !== 0) {
           ctx.logger.print("未找到SIE.Wpf.dll文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
-        const compresseMainResult = await cmdInvoke("compress_zip", {
+        const compresseMainResult = await workspaceInvoke(ctx.workspaceOperationId, "compress_zip", {
           filePaths: [sieDllFile, sieMomExeFile, sieWpfDllFile],
           dstFile: `${outPath}/Main.zip`,
         });
@@ -2774,15 +2817,15 @@ export const copyAssemblyFile = async (
 
   // 删除项目输出目录
   let outPath = `${projectOutPath}/${appTypeName}`;
-  const projectOutPathExists = await cmdInvoke("exists", {
+  const projectOutPathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", {
     path: outPath,
   });
   if (projectOutPathExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(ctx.workspaceOperationId, "delete_paths", {
       paths: [outPath],
     });
   }
-  let createPathResult = await createDir(outPath);
+  let createPathResult = await createDir(ctx, outPath);
   if (!createPathResult) {
     ctx.logger.print(`创建目录失败：${outPath}`, "log-error");
     return false;
@@ -2815,7 +2858,7 @@ export const copyAssemblyFile = async (
       for (let o = 0; o < tfsDllFiles.length; o++) {
         const tfsDllFile = tfsDllFiles[o];
         const clientPath = removeSlash(appConfig.clientPath);
-        copyResult = await cmdInvoke("copy_path", {
+        copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
           source: `${clientPath}/${tfsDllFile}`,
           destination: `${removeSlash(outPath)}/${tfsDllFile}`,
           ...getRetryArgs("copy"),
@@ -2841,7 +2884,7 @@ export const copyAssemblyFile = async (
       for (let o = 0; o < gitDllFiles.length; o++) {
         const gitDllFile = gitDllFiles[o];
         const clientPath = removeSlash(appConfig.clientPath);
-        copyResult = await cmdInvoke("copy_path", {
+        copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_path", {
           source: `${clientPath}/${gitDllFile}`,
           destination: `${removeSlash(outPath)}/${gitDllFile}`,
           ...getRetryArgs("copy"),
@@ -2855,7 +2898,7 @@ export const copyAssemblyFile = async (
         ctx.logger.print(`未配置DLL名称获取程序集的相关信息，请检查.`, "log-error");
         return false;
       }
-      copyResult = await cmdInvoke("copy_dll_files_by_name", {
+      copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_dll_files_by_name", {
         source: appConfig.clientPath,
         destination: outPath,
         patterns: patterns,
@@ -2864,13 +2907,13 @@ export const copyAssemblyFile = async (
     else {
       let dllModeDateRange = getDllModeDateRange(ctx);
       if (dllModeDateRange.length < 1) {
-        copyResult = await cmdInvoke("copy_dll_files", {
+        copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_dll_files", {
           source: appConfig.clientPath,
           destination: outPath,
           delDestination: true,
         });
       } else {
-        copyResult = await cmdInvoke("copy_dll_files_by_time", {
+        copyResult = await workspaceInvoke(ctx.workspaceOperationId, "copy_dll_files_by_time", {
           source: appConfig.clientPath,
           destination: outPath,
           delDestination: true,
@@ -2888,7 +2931,7 @@ export const copyAssemblyFile = async (
     return false;
   }
   // 验证是否为空文件夹
-  const dirEmptyResult = await cmdInvoke("is_dir_empty", {
+  const dirEmptyResult = await workspaceInvoke(ctx.workspaceOperationId, "is_dir_empty", {
     path: outPath,
   });
   if (dirEmptyResult.code !== 0) {
@@ -2931,7 +2974,7 @@ export const getTfsDllFiles = async (ctx: PublishContext, selectTfsItem: SelectT
     execArgs.push("-R");
     execArgs.push("-F:detailed");
     console.log('execArgs',execArgs);
-    const execResult = await cmdInvoke("execute_local_command", {
+    const execResult = await workspaceInvoke(ctx.workspaceOperationId, "execute_local_command", {
       command: tfsItem.tfvcPath,
       args: execArgs,
     });
@@ -2954,7 +2997,7 @@ export const getTfsDllFiles = async (ctx: PublishContext, selectTfsItem: SelectT
       case "仅发布内容":
         generateResult = await outPublishContents(
           ctx.generatePublishLog.data,
-          ctx.assemblyOutPath
+          ctx.assemblyOutPath, true, { workspaceOperationId: ctx.workspaceOperationId }
         );
         break;
       case "按日期":
@@ -2996,6 +3039,7 @@ export const getTfsDllFiles = async (ctx: PublishContext, selectTfsItem: SelectT
     .map((line: string) => getTfsChangedPath(line, tfsItem.tfsSourcePath))
     .filter((item: string) => item);
   return await getDllFilesByChangedItems(tfsItems, {
+    workspaceOperationId: ctx.workspaceOperationId,
     repositoryPath: tfsItem.tfsLocalPath,
     sourcePath: tfsItem.tfsSourcePath,
   });
@@ -3043,7 +3087,7 @@ export const getGitDllFiles = async (ctx: PublishContext, selectGitItem: SelectG
     }
     // console.log('execArgs', execArgs)
     execArgs.push(gitItem.branchName);
-    const execResult = await cmdInvoke("execute_local_command_with_working_dir", {
+    const execResult = await workspaceInvoke(ctx.workspaceOperationId, "execute_local_command_with_working_dir", {
       command: gitItem.gitPath,
       args: execArgs,
       workingDir: gitItem.gitRepository
@@ -3068,7 +3112,7 @@ export const getGitDllFiles = async (ctx: PublishContext, selectGitItem: SelectG
       case "仅发布内容":
         generateResult = await outPublishContents(
           ctx.generatePublishLog.data,
-          ctx.assemblyOutPath
+          ctx.assemblyOutPath, true, { workspaceOperationId: ctx.workspaceOperationId }
         );
         break;
       case "按日期":
@@ -3125,6 +3169,7 @@ export const getGitDllFiles = async (ctx: PublishContext, selectGitItem: SelectG
     currentLineIndex++;
   }
   return await getDllFilesByChangedItems(gitItems, {
+    workspaceOperationId: ctx.workspaceOperationId,
     repositoryPath: gitItem.gitRepository,
   });
 };
@@ -3140,6 +3185,7 @@ export const getPublishLogResolveOptions = async (ctx: PublishContext): Promise<
     if (!selectTfsItem) return {};
     const tfsItem = await getTfsDetail(ctx, Number(selectTfsItem.id));
     return {
+      workspaceOperationId: ctx.workspaceOperationId,
       repositoryPath: tfsItem?.tfsLocalPath,
       sourcePath: tfsItem?.tfsSourcePath,
     };
@@ -3151,7 +3197,7 @@ export const getPublishLogResolveOptions = async (ctx: PublishContext): Promise<
     );
     if (!selectGitItem) return {};
     const gitItem = await getGitDetail(ctx, Number(selectGitItem.id));
-    return { repositoryPath: gitItem?.gitRepository };
+    return { workspaceOperationId: ctx.workspaceOperationId, repositoryPath: gitItem?.gitRepository };
   }
   return {};
 };
@@ -3177,10 +3223,10 @@ const getGitDetail = async (ctx: PublishContext, id: number) => {
 };
 
 // 创建目录
-const createDir = async (path: string) => {
-  const pathExists = await cmdInvoke("exists", { path });
+const createDir = async (ctx: PublishContext, path: string) => {
+  const pathExists = await workspaceInvoke(ctx.workspaceOperationId, "exists", { path });
   if (pathExists.code !== 0) {
-    return await cmdInvoke("create_dir", { path });
+    return await workspaceInvoke(ctx.workspaceOperationId, "create_dir", { path });
   }
   return true;
 };

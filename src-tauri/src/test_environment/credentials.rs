@@ -9,12 +9,27 @@ pub(super) fn active_business_targets() -> std::collections::HashSet<String> {
         .collect()
 }
 
-#[cfg(any(windows, test))]
-const BUSINESS_PREFIX: &str = "SmomPublish/testenv/";
+static NAMESPACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(super) fn initialize_namespace(app_id: &str) {
+    if app_id != "com.smompublish.tool" {
+        let _ = NAMESPACE.set(format!("SmomPublish/{app_id}/testenv/"));
+    }
+}
+
+fn business_prefix() -> &'static str {
+    NAMESPACE
+        .get()
+        .map_or("SmomPublish/testenv/", String::as_str)
+}
+
+pub(super) fn target(suffix: &str) -> String {
+    format!("{}{suffix}", business_prefix())
+}
 
 #[cfg(any(windows, test))]
 fn is_business_target(target: &str) -> bool {
-    let Some(relative) = target.strip_prefix(BUSINESS_PREFIX) else {
+    let Some(relative) = target.strip_prefix(business_prefix()) else {
         return false;
     };
     let relative = relative.strip_prefix("connectors/").unwrap_or(relative);
@@ -28,7 +43,7 @@ fn is_business_target(target: &str) -> bool {
 
 #[cfg(windows)]
 mod platform {
-    use super::{is_business_target, TestEnvError, BUSINESS_PREFIX};
+    use super::{business_prefix, is_business_target, TestEnvError};
     use std::{ffi::c_void, ptr, slice};
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_NOT_FOUND},
@@ -128,7 +143,7 @@ mod platform {
     }
 
     pub(crate) fn list_business_targets() -> Result<Vec<String>, TestEnvError> {
-        let filter = wide_target(&format!("{BUSINESS_PREFIX}*"))?;
+        let filter = wide_target(&format!("{}*", business_prefix()))?;
         let mut count = 0;
         let mut raw = ptr::null_mut();
         // SAFETY: filter is terminated and both out pointers refer to live variables.

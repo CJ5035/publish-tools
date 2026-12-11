@@ -1,11 +1,12 @@
 import { path } from "@tauri-apps/api";
-import { cmdInvoke } from "@/utils/command";
+import { workspaceInvoke } from "@/utils/workspaceLease";
 import { formatDate,formatGitDate } from "@/utils/formatTime";
 import {
   removeSlash
 } from "@/utils/other";
 
 export type DllResolveOptions = {
+    workspaceOperationId?: string;
     repositoryPath?: string | null;
     sourcePath?: string | null;
 };
@@ -54,9 +55,9 @@ const getChangedSieDirectoryInfo = (item: string) => {
     };
 };
 
-const getAssemblyName = async (projectPath: string) => {
+const getAssemblyName = async (projectPath: string, operationId?: string) => {
     if (!projectPath) return "";
-    const assemblyNameResult = await cmdInvoke<string | null>("find_assembly_name", {
+    const assemblyNameResult = await workspaceInvoke<string | null>(operationId, "find_assembly_name", {
         projectPath,
     });
     if (assemblyNameResult.code !== 0 || !assemblyNameResult.data) return "";
@@ -65,12 +66,12 @@ const getAssemblyName = async (projectPath: string) => {
 
 const getDllFileByCsprojInfo = async (csprojInfo: NonNullable<ReturnType<typeof getChangedCsprojInfo>>, options: DllResolveOptions = {}) => {
     const projectPath = getChangedCsprojPath(csprojInfo.projectPath, options);
-    const assemblyName = await getAssemblyName(projectPath);
+    const assemblyName = await getAssemblyName(projectPath, options.workspaceOperationId);
     return `${assemblyName || csprojInfo.projectName}.dll`;
 };
 
-const getCsprojInfoFromDirectory = async (directoryPath: string, directoryName: string) => {
-    const readFilesResult = await cmdInvoke<string[]>("read_files", {
+const getCsprojInfoFromDirectory = async (directoryPath: string, directoryName: string, operationId?: string) => {
+    const readFilesResult = await workspaceInvoke<string[]>(operationId, "read_files", {
         path: directoryPath,
     });
     if (readFilesResult.code !== 0 || !readFilesResult.data) return null;
@@ -93,7 +94,7 @@ const getDllFileBySieDirectory = async (item: string, options: DllResolveOptions
 
     const directoryPath = getChangedCsprojPath(sieDirectoryInfo.directoryPath, options);
     if (directoryPath) {
-        const csprojInfo = await getCsprojInfoFromDirectory(directoryPath, sieDirectoryInfo.directoryName);
+        const csprojInfo = await getCsprojInfoFromDirectory(directoryPath, sieDirectoryInfo.directoryName, options.workspaceOperationId);
         if (csprojInfo) return await getDllFileByCsprojInfo(csprojInfo, options);
     }
 
@@ -140,7 +141,7 @@ export async function outPublishContentByUsers(content: string, displayPublishFi
         outPath = await path.desktopDir();
     }
     if(isDelOldFile) {
-        await cmdInvoke("delete_files_with_prefix", {
+        await workspaceInvoke(options.workspaceOperationId, "delete_files_with_prefix", {
             dirPath: outPath,
             prefix: 'SMOM发布日志'
         });
@@ -192,7 +193,7 @@ export async function outPublishContentByUsers(content: string, displayPublishFi
         publishContents = publishContents.concat(userConntens);
     }
     let outContent = publishContents.join('') ?? "";
-    const saveResult = await cmdInvoke("save_content_to_file", {
+    const saveResult = await workspaceInvoke(options.workspaceOperationId, "save_content_to_file", {
         content: outContent,
         filePath
     });
@@ -215,7 +216,7 @@ export async function outPublishContentByDates(content: string, displayPublishFi
         outPath = await path.desktopDir();
     }
     if(isDelOldFile) {
-        await cmdInvoke("delete_files_with_prefix", {
+        await workspaceInvoke(options.workspaceOperationId, "delete_files_with_prefix", {
             dirPath: outPath,
             prefix: 'SMOM发布日志'
         });
@@ -270,7 +271,7 @@ export async function outPublishContentByDates(content: string, displayPublishFi
         publishContents = publishContents.concat(dateConntens);
     }
     let outContent = publishContents.join('') ?? "";
-    const saveResult = await cmdInvoke("save_content_to_file", {
+    const saveResult = await workspaceInvoke(options.workspaceOperationId, "save_content_to_file", {
         content: outContent,
         filePath
     });
@@ -287,12 +288,12 @@ export async function outPublishContentByDates(content: string, displayPublishFi
  * @param outPath 输出路径(默认为桌面目录)
  * @param isDelOldFile 删除旧文件
  */
-export async function outPublishContents(content: string, outPath: string = "", isDelOldFile = true): Promise<DataResultType> {
+export async function outPublishContents(content: string, outPath: string = "", isDelOldFile = true, options: DllResolveOptions = {}): Promise<DataResultType> {
     if (!outPath) {
         outPath = await path.desktopDir();
     }
     if(isDelOldFile) {
-        await cmdInvoke("delete_files_with_prefix", {
+        await workspaceInvoke(options.workspaceOperationId, "delete_files_with_prefix", {
             dirPath: outPath,
             prefix: 'SMOM发布日志'
         });
@@ -310,7 +311,7 @@ export async function outPublishContents(content: string, outPath: string = "", 
         publishContents.push(`${(i+1)}.${publishInfo.commentText}\n`);
     }
     let outContent = publishContents.join('') ?? "";
-    const saveResult = await cmdInvoke("save_content_to_file", {
+    const saveResult = await workspaceInvoke(options.workspaceOperationId, "save_content_to_file", {
         content: outContent,
         filePath
     });
@@ -333,7 +334,7 @@ export async function outDetaultPublishContents(content: string, displayPublishF
         outPath = await path.desktopDir();
     }
     if(isDelOldFile) {
-        await cmdInvoke("delete_files_with_prefix", {
+        await workspaceInvoke(options.workspaceOperationId, "delete_files_with_prefix", {
             dirPath: outPath,
             prefix: 'SMOM发布日志'
         });
@@ -366,7 +367,7 @@ export async function outDetaultPublishContents(content: string, displayPublishF
         publishContents.push("\n");
     }
     let outContent = publishContents.join('') ?? "";
-    const saveResult = await cmdInvoke("save_content_to_file", {
+    const saveResult = await workspaceInvoke(options.workspaceOperationId, "save_content_to_file", {
         content: outContent,
         filePath
     });

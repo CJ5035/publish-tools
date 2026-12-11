@@ -5,6 +5,39 @@ export type HostChoice = { projectFile: string; launchProfile: string };
 export type Account = { alias: string; username: string; expectedOrg: string; credentialRef?: string };
 export type Backend = { source: 'runApi' | 'existingApi'; url?: string; identityEvidence?: string };
 
+export type StartRequest = {
+	profileId: string;
+	requestId: string;
+	components: Component[];
+	webClientMode?: NonNullable<ProfileConfig['web']>['mode'];
+	webAccountAlias?: string;
+	pdaAccountAlias?: string;
+};
+
+export type RunStatus = 'Accepted' | 'Preflighting' | 'Starting' | 'Verifying' | 'Ready' | 'Stopping' | 'Stopped' | 'Failed' | 'NeedsAttention';
+export type RunMessage = { code: string; message: string };
+export type RunSummary = {
+	runId: string;
+	profileId: string;
+	status: RunStatus;
+	stage: string;
+	components: Component[];
+	checks: RunMessage[];
+	error: RunMessage | null;
+	cleanup: string;
+	updatedUtc: string;
+};
+export type RunLog = RunMessage & { seq: number; stage: string; createdUtc: string };
+export type LogPage = { items: RunLog[]; nextCursor: number };
+export type FileEvidence = { currentExists: boolean | null; currentIdentity: string | null; currentHash: string | null };
+export type RecoveryDetail = FileEvidence & {
+	mutationId: string; displayPath: string; originalExists: boolean; phase: string; decisionRev: number;
+};
+export type WorkspaceHold = {
+	operationId: string; ownerKind: string; ownerRef: string; appInstance: string;
+	displayPath: string; access: string; ownerState: string; resolution: string | null; canConfirm: boolean;
+};
+
 export interface ProfileConfig {
 	components: Component[];
 	csharp?: { root: string; solution: string; buildConfig: string; platform?: string };

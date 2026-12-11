@@ -6,8 +6,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
-enum Component {
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+    schemars::JsonSchema,
+)]
+pub(super) enum Component {
     WebClient,
     WebApiHost,
     PDA,
@@ -54,8 +66,8 @@ struct Backend {
     identity_evidence: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
-enum WebMode {
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, schemars::JsonSchema)]
+pub(super) enum WebMode {
     Local,
     Remote,
 }
@@ -465,11 +477,17 @@ pub(super) fn list(
         validate_environment(environment)?;
     }
     let mut query = db.prepare(
-        "SELECT id,project_id,environment,name,revision,config_json FROM t_test_env_profile
-         WHERE archived=0 AND (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR environment=?2)
-         ORDER BY name COLLATE NOCASE, id",
+        "SELECT p.id,p.project_id,p.environment,p.name,p.revision,p.config_json,
+           (SELECT r.status FROM t_test_env_run r WHERE r.profile_id=p.id ORDER BY r.created_utc DESC,r.id DESC LIMIT 1)
+         FROM t_test_env_profile p
+         WHERE p.archived=0 AND (?1 IS NULL OR p.project_id=?1) AND (?2 IS NULL OR p.environment=?2)
+         ORDER BY p.name COLLATE NOCASE, p.id",
     )?;
-    let rows = query.query_map(params![filter.project_id, filter.environment], profile_row)?;
+    let rows = query.query_map(params![filter.project_id, filter.environment], |row| {
+        let (mut item, raw) = profile_row(row)?;
+        item.last_status = row.get(6)?;
+        Ok((item, raw))
+    })?;
     let targets = credentials::active_business_targets();
     rows.map(|row| {
         let mut profile = decode_profile(row?)?;
@@ -486,6 +504,130 @@ pub(super) fn get(db: &Connection, id: &str) -> Result<ProfileDetail, TestEnvErr
         [id], profile_row,
     ).optional()?.ok_or_else(TestEnvError::invalid_profile)?;
     decode_profile(row)
+}
+
+pub(super) fn snapshot(
+    db: &Connection,
+    request: &super::run::StartRequest,
+) -> Result<super::run::Snapshot, TestEnvError> {
+    let ProfileDetail { item, mut config } = get(db, &request.profile_id)?;
+    validate_project(db, item.project_id)?;
+    let project_name: String = db.query_row(
+        "SELECT coalesce(name,'') FROM t_project WHERE id=?1",
+        [item.project_id],
+        |row| row.get(0),
+    )?;
+    let has = |component| request.components.contains(&component);
+    if !has(Component::WebClient) {
+        config.web = None;
+    }
+    if !has(Component::PDA) {
+        config.pda = None;
+    }
+    if !has(Component::WebApiHost) {
+        config.api = None;
+    }
+    if !has(Component::WebClient) && !has(Component::WebApiHost) {
+        config.csharp = None;
+        config.tfs_connector_id = None;
+    }
+    config.components.clone_from(&request.components);
+
+    if let Some(web) = &mut config.web {
+        web.mode = request.web_client_mode.unwrap_or(web.mode);
+        if web.mode == WebMode::Local {
+            web.backend = None;
+        }
+        if let Some(alias) = request.web_account_alias.as_deref() {
+            if web
+                .account
+                .as_ref()
+                .is_none_or(|account| account.alias.trim() != alias)
+            {
+                return Err(TestEnvError::new(
+                    "InvalidAccount",
+                    "配置中没有此 Web 账户别名",
+                ));
+            }
+        } else if !web.auto_login {
+            web.account = None;
+        }
+    } else if request.web_account_alias.is_some() {
+        return Err(invalid_input());
+    }
+
+    if let Some(pda) = &mut config.pda {
+        if let Some(alias) = request.pda_account_alias.as_deref() {
+            pda.accounts.retain(|account| account.alias.trim() == alias);
+            if pda.accounts.is_empty() {
+                return Err(TestEnvError::new(
+                    "InvalidAccount",
+                    "配置中没有此 PDA 账户别名",
+                ));
+            }
+        } else if pda.accounts.len() > 1 {
+            return Err(TestEnvError::new(
+                "InvalidAccount",
+                "请选择一个 PDA 账户别名",
+            ));
+        }
+    } else if request.pda_account_alias.is_some() {
+        return Err(invalid_input());
+    }
+
+    for backend in config
+        .web
+        .iter_mut()
+        .filter_map(|web| web.backend.as_mut())
+        .chain(config.pda.iter_mut().filter_map(|pda| pda.backend.as_mut()))
+    {
+        if backend.source == BackendSource::RunApi && !has(Component::WebApiHost) {
+            return Err(TestEnvError::new(
+                "MissingDependency",
+                "使用本轮 API 时必须同时选择 WebApiHost",
+            ));
+        }
+        backend.identity_evidence = None;
+        if let Some(url) = &mut backend.url {
+            *url = public_endpoint(url)?;
+        }
+    }
+    let mut credential_refs: Vec<_> = config
+        .web
+        .iter()
+        .filter_map(|web| web.account.as_ref())
+        .chain(config.pda.iter().flat_map(|pda| &pda.accounts))
+        .filter_map(|account| account.credential_ref.clone())
+        .collect();
+    let mut connectors = Vec::new();
+    for id in config
+        .database
+        .iter()
+        .map(|db| &db.connector_id)
+        .chain(config.tfs_connector_id.iter())
+    {
+        if !id.is_empty() {
+            let (connector, credential) = super::connector::get(db, id)?;
+            credential_refs.extend(credential.iter().cloned());
+            connectors.push(super::run::SnapshotConnector {
+                item: connector,
+                credential_ref: credential,
+            });
+        }
+    }
+    credential_refs.sort_unstable();
+    credential_refs.dedup();
+    Ok(super::run::Snapshot {
+        revision: item.revision,
+        project_id: item.project_id,
+        project_name,
+        environment: item.environment,
+        profile_name: item.name,
+        components: request.components.clone(),
+        config: serde_json::to_value(config).map_err(|_| TestEnvError::unavailable())?,
+        connectors,
+        credential_refs,
+    })
 }
 
 pub(super) fn save(
@@ -683,7 +825,7 @@ fn bind_account(
         if !filled(&account.alias) || !filled(&account.username) {
             return Err(invalid_input());
         }
-        let target = format!("SmomPublish/testenv/{id}/{}", Uuid::new_v4());
+        let target = credentials::target(&format!("{id}/{}", Uuid::new_v4()));
         credentials::write(&target, password.as_bytes())?;
         account.credential_ref = Some(target.clone());
         created.push(target);
@@ -711,15 +853,8 @@ pub(super) fn collect_unused_credentials(db: &Connection) {
     }
 }
 
-fn committed_references(db: &Connection) -> Result<HashSet<String>, TestEnvError> {
-    let version: i64 = db.query_row(
-        "SELECT version FROM t_test_env_schema_version WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?;
-    if version != 1 {
-        return Err(TestEnvError::unavailable());
-    }
+pub(super) fn committed_references(db: &Connection) -> Result<HashSet<String>, TestEnvError> {
+    super::store::validate_v2(db)?;
     let mut references = HashSet::new();
     let mut profiles = db.prepare("SELECT config_json FROM t_test_env_profile")?;
     for raw in profiles.query_map([], |row| row.get::<_, String>(0))? {
@@ -744,6 +879,13 @@ fn committed_references(db: &Connection) -> Result<HashSet<String>, TestEnvError
     )?;
     for target in connectors.query_map([], |row| row.get::<_, String>(0))? {
         references.insert(target?);
+    }
+    let mut runs =
+        db.prepare("SELECT snapshot_json FROM t_test_env_run WHERE cleanup != 'Complete'")?;
+    for raw in runs.query_map([], |row| row.get::<_, String>(0))? {
+        let snapshot: super::run::SnapshotReferences =
+            serde_json::from_str(&raw?).map_err(|_| TestEnvError::unavailable())?;
+        references.extend(snapshot.credential_refs);
     }
     Ok(references)
 }

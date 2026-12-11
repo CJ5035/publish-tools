@@ -3,12 +3,16 @@ mod connector;
 mod credentials;
 mod helper;
 pub(crate) mod mcp_handler;
+mod mutation;
+mod run;
 mod scan;
-mod store;
+pub(crate) mod store;
 
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::Mutex;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
+use tokio_util::sync::CancellationToken;
 
 pub use config_profile::{ProfileDetail, ProfileFilter, ProfileItem};
 
@@ -35,21 +39,20 @@ impl TestEnvError {
     }
 }
 
-const MCP_TOKEN_TARGET: &str = "SmomPublish/testenv/mcp-token";
-
 fn token_unavailable() -> TestEnvError {
     TestEnvError::new("CredentialUnavailable", "无法读取本机测试 MCP 令牌")
 }
 
 pub(crate) fn read_mcp_token() -> Result<String, TestEnvError> {
-    credentials::read(MCP_TOKEN_TARGET)?
+    credentials::read(&credentials::target("mcp-token"))?
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or_else(token_unavailable)
 }
 
 pub(crate) fn ensure_mcp_token(allow_create: bool) -> Result<(), TestEnvError> {
-    match credentials::read(MCP_TOKEN_TARGET)? {
+    let target = credentials::target("mcp-token");
+    match credentials::read(&target)? {
         Some(bytes) if bytes.len() == 64 && bytes.iter().all(u8::is_ascii_hexdigit) => Ok(()),
         Some(_) => Err(token_unavailable()),
         None if !allow_create => Err(token_unavailable()),
@@ -59,7 +62,7 @@ pub(crate) fn ensure_mcp_token(allow_create: bool) -> Result<(), TestEnvError> {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            credentials::write(MCP_TOKEN_TARGET, token.as_bytes())
+            credentials::write(&target, token.as_bytes())
         }
     }
 }
@@ -67,10 +70,12 @@ pub(crate) fn ensure_mcp_token(allow_create: bool) -> Result<(), TestEnvError> {
 pub struct TestEnvironmentManager {
     initialization: Result<(), TestEnvError>,
     config_write: Mutex<()>,
+    workers: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl TestEnvironmentManager {
     pub fn new(app: &AppHandle) -> Self {
+        credentials::initialize_namespace(&app.config().identifier);
         let initialization = crate::mcp::db::open_db(app)
             .map_err(|_| TestEnvError::unavailable())
             .and_then(|mut db| {
@@ -81,6 +86,7 @@ impl TestEnvironmentManager {
         Self {
             initialization,
             config_write: Mutex::new(()),
+            workers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -100,6 +106,128 @@ impl TestEnvironmentManager {
         let mut profile = config_profile::get(&self.open(app)?, id)?;
         profile.reflect_credential_availability(&credentials::active_business_targets());
         Ok(profile)
+    }
+
+    fn start(
+        &self,
+        app: &AppHandle,
+        request: run::StartRequest,
+    ) -> Result<run::RunSummary, TestEnvError> {
+        let (accepted, newly_accepted) = {
+            let _guard = self
+                .config_write
+                .lock()
+                .map_err(|_| TestEnvError::unavailable())?;
+            run::accept(&mut self.open(app)?, request)?
+        };
+        if newly_accepted {
+            let id = accepted.run_id.clone();
+            let token = CancellationToken::new();
+            self.workers
+                .lock()
+                .map_err(|_| TestEnvError::unavailable())?
+                .insert(id.clone(), token.clone());
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let manager = app.state::<Self>();
+                if let Err(error) = manager.execute(&app, &id, token) {
+                    eprintln!("测试运行 {} 清理未完成，错误码 {}", id, error.code);
+                }
+                if let Ok(mut workers) = manager.workers.lock() {
+                    workers.remove(&id);
+                };
+            });
+        }
+        Ok(accepted)
+    }
+
+    fn stop(&self, app: &AppHandle, id: &str) -> Result<run::RunSummary, TestEnvError> {
+        let stopped = run::stop(&mut self.open(app)?, id)?;
+        if let Some(token) = self
+            .workers
+            .lock()
+            .map_err(|_| TestEnvError::unavailable())?
+            .get(&stopped.run_id)
+        {
+            token.cancel();
+        }
+        Ok(stopped)
+    }
+
+    fn execute(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        token: CancellationToken,
+    ) -> Result<(), TestEnvError> {
+        let mut db = self.open(app)?;
+        let workspace = app.state::<crate::workspace::WorkspaceManager>();
+        if run::execute(&mut db, &workspace.instance, id, &token, None)? {
+            self.complete_cleanup(&mut db, id)?;
+        }
+        Ok(())
+    }
+
+    // Runs before MCP and the publishing queue are started. An unreachable file keeps its hold.
+    pub fn recover_startup(&self, app: &AppHandle) -> Result<(), TestEnvError> {
+        let mut db = self.open(app)?;
+        for id in run::unfinished(&db)? {
+            let result = run::claim_cleanup(&mut db, &id, None, true)
+                .and_then(|_| self.complete_cleanup(&mut db, &id));
+            if let Err(error) = result {
+                eprintln!("测试运行 {} 恢复未完成，错误码 {}", id, error.code);
+            }
+        }
+        Ok(())
+    }
+
+    fn complete_cleanup(
+        &self,
+        db: &mut rusqlite::Connection,
+        id: &str,
+    ) -> Result<(), TestEnvError> {
+        let restored = mutation::restore_run(db, id);
+        self.settle_cleanup(db, id)?;
+        match restored {
+            Err(error) if error.code != "RestoreConflict" => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn settle_cleanup(&self, db: &mut rusqlite::Connection, id: &str) -> Result<(), TestEnvError> {
+        run::finish_cleanup(db, id)?;
+        let _guard = self
+            .config_write
+            .lock()
+            .map_err(|_| TestEnvError::unavailable())?;
+        config_profile::collect_unused_credentials(db);
+        Ok(())
+    }
+
+    fn with_recovery<T>(
+        &self,
+        id: &str,
+        action: impl FnOnce() -> Result<T, TestEnvError>,
+    ) -> Result<T, TestEnvError> {
+        {
+            let mut workers = self
+                .workers
+                .lock()
+                .map_err(|_| TestEnvError::unavailable())?;
+            if workers.contains_key(id) {
+                return Err(TestEnvError::new(
+                    "RunBusy",
+                    "本轮正在处理工作区，请稍后刷新",
+                ));
+            }
+            workers.insert(id.to_owned(), CancellationToken::new());
+        }
+        let result = action();
+        self.workers
+            .lock()
+            .map_err(|_| TestEnvError::unavailable())?
+            .remove(id);
+        result
     }
 
     fn open(&self, app: &AppHandle) -> Result<rusqlite::Connection, TestEnvError> {

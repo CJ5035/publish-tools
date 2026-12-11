@@ -14,6 +14,7 @@ const HEARTBEAT_CHECK_INTERVAL_SECS: u64 = 60;
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionPayload {
     pub request_id: String,
+    pub job_id: Option<i64>,
     pub action: String,
     pub appconfig: Option<Value>,
     pub backup: Option<Value>,
@@ -81,8 +82,9 @@ pub async fn dispatch(
     appconfig: Option<Value>,
     backup: Option<Value>,
     timeout_secs: u64,
+    job_id: i64,
 ) -> ActionResult {
-    dispatch_for(app_handle, action, appconfig, backup, Duration::from_secs(timeout_secs)).await
+    dispatch_event(app_handle, action, appconfig, backup, Duration::from_secs(timeout_secs), Some(job_id)).await
 }
 
 pub(crate) async fn dispatch_for(
@@ -91,6 +93,17 @@ pub(crate) async fn dispatch_for(
     appconfig: Option<Value>,
     backup: Option<Value>,
     timeout: Duration,
+) -> ActionResult {
+    dispatch_event(app_handle, action, appconfig, backup, timeout, None).await
+}
+
+async fn dispatch_event(
+    app_handle: &tauri::AppHandle,
+    action: &str,
+    appconfig: Option<Value>,
+    backup: Option<Value>,
+    timeout: Duration,
+    job_id: Option<i64>,
 ) -> ActionResult {
     struct PendingCleanup<'a>(&'a str);
     impl Drop for PendingCleanup<'_> {
@@ -123,6 +136,7 @@ pub(crate) async fn dispatch_for(
 
     let payload = ActionPayload {
         request_id: request_id.clone(),
+        job_id,
         action: action.to_string(),
         appconfig,
         backup,

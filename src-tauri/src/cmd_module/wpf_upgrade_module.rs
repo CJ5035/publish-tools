@@ -11,7 +11,6 @@ use std::io::Cursor;
 ///
 /// # Returns
 /// * `Result<String, String>` - 成功时返回累加后的新版本号，失败返回错误描述
-#[tauri::command]
 pub async fn upgrade_module_version(file_path: &str, module_name: &str) -> Result<String, String> {
     let content = match std::fs::read_to_string(file_path) {
         Ok(content) => content,

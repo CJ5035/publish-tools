@@ -80,7 +80,7 @@
 import { ref, nextTick, reactive } from "vue";
 import { CircleClose } from "@element-plus/icons-vue";
 import _ from "lodash";
-import { cmdInvoke } from "@/utils/command";
+import { acquireWorkspace, finishWorkspace, workspaceInvoke, workspaceScope, type WorkspaceOwner } from "@/utils/workspaceLease";
 import {
   getDefaultSubObject,
   displayOs,
@@ -125,12 +125,23 @@ const state = reactive<FormDialogType<BackupLocalPublishType>>({
 });
 
 // 还原
-const onRestore = async (): Promise<{ success: boolean; message: string }> => {
+let restoreOperationId: string | undefined;
+let restoring = false;
+const onRestore = async (owner?: WorkspaceOwner): Promise<{ success: boolean; message: string }> => {
   if (!state.ruleForm.projectName) return { success: false, message: "备份数据未就绪" };
+  if (restoring) return { success: false, message: "正在还原" };
+  restoring = true;
   state.dialog.submitTxt = "还原中";
   // 还原结果
   let restoreResult = true;
   try {
+    const form = state.ruleForm;
+    const dirs = [form.webApiHost, form.scheduleServer, form.webClient, form.spcMonitor]
+      .flatMap((server) => server?.serverConfigs ?? []);
+    const scopes = [...dirs, form.wpfClient].flatMap((dir) => [
+      ...workspaceScope(dir?.backupPath, "read"), ...workspaceScope(dir?.publishPath, "write"),
+    ]);
+    restoreOperationId = await acquireWorkspace(scopes, undefined, owner?.ownerKind ? owner : undefined);
     // 加载发布设置缓存（供后续 copy_path / 服务停止启动 调用点 getRetryArgs 使用）
     await loadPublishSettings();
     onRemoveLogs();
@@ -171,6 +182,12 @@ const onRestore = async (): Promise<{ success: boolean; message: string }> => {
     restoreResult = false;
     printInfoLog(`还原执行异常：${e?.message ?? e}`, "log-error");
   } finally {
+    try {
+      if (restoreOperationId) await finishWorkspace(restoreOperationId, restoreResult ? "completed" : "failed");
+    } finally {
+      restoreOperationId = undefined;
+      restoring = false;
+    }
     state.dialog.submitTxt = "还 原";
   }
 
@@ -222,7 +239,7 @@ const restoreLocalServer = async (
       const dllFile = serverConfig.publishFiles[cp];
       const source = `${rPath}/${dllFile}`;
       const destination = `${pPath}/${dllFile}`;
-      const copyResult = await cmdInvoke("copy_path", {
+      const copyResult = await workspaceInvoke(restoreOperationId, "copy_path", {
         source,
         destination,
         ...getRetryArgs("copy"),
@@ -306,7 +323,7 @@ const restoreLocalWpfServer = async (
       }
 
       const unzipFile = `${pPath}/${zipFileName}`;
-      const unzipResult = await cmdInvoke("un_zip", {
+      const unzipResult = await workspaceInvoke(restoreOperationId, "un_zip", {
         filePaths: [unzipFile],
         destination: tempRestoreDirPath,
       });
@@ -326,7 +343,7 @@ const restoreLocalWpfServer = async (
       ) {
         destination = `${tempRestoreDirPath}/${publishFile.files[m]}`;
       }
-      const execCopyResult = await cmdInvoke("copy_path", {
+      const execCopyResult = await workspaceInvoke(restoreOperationId, "copy_path", {
         source,
         destination,
         ...getRetryArgs("copy"),
@@ -342,7 +359,7 @@ const restoreLocalWpfServer = async (
   moduleNames = _.uniq(moduleNames);
   for (let n = 0; n < moduleNames.length; n++) {
     const moduleName = moduleNames[n];
-    const zipResult = await cmdInvoke("zip_dir", {
+    const zipResult = await workspaceInvoke(restoreOperationId, "zip_dir", {
       srcDir: `${tempRestoreDir}/${moduleName}`,
       dstFile: `${pPath}/${moduleName}.zip`,
     });
@@ -353,7 +370,7 @@ const restoreLocalWpfServer = async (
 
     // 更新版本号
     printInfoLog(`正在更新 ${moduleName} 模块版本号.`);
-    const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
+    const upgradePluginsVersionResult = await workspaceInvoke(restoreOperationId, "upgrade_module_version", {
       filePath: `${pPath}/Manifest.xml`,
       moduleName: moduleName,
     });
@@ -371,7 +388,7 @@ const restoreLocalWpfServer = async (
   }
 
   // 删除一个临时还原目录
-  await cmdInvoke("delete_paths", {
+  await workspaceInvoke(restoreOperationId, "delete_paths", {
     paths: [tempRestoreDir],
   });
 
@@ -393,7 +410,7 @@ const switchWinService = async (serviceName: string, action: "stop" | "start") =
   if (action == "start" && !isStop) return true;
 
   // 使用 sc stop/start 代替 net stop/start，避免命令执行不彻底的问题
-  const switchServerResult = await cmdInvoke("execute_local_command", {
+  const switchServerResult = await workspaceInvoke(restoreOperationId, "execute_local_command", {
     command: "sc",
     args: [action, serviceName],
     ...getRetryArgs("service"),
@@ -422,7 +439,7 @@ const switchWinService = async (serviceName: string, action: "stop" | "start") =
 
 // 切换Docker服务
 const switchDockerService = async (serviceName: string, action: "stop" | "start") => {
-  const switchServerResult = await cmdInvoke("execute_local_command", {
+  const switchServerResult = await workspaceInvoke(restoreOperationId, "execute_local_command", {
     command: "docker",
     args: [action, serviceName],
   });
@@ -432,7 +449,7 @@ const switchDockerService = async (serviceName: string, action: "stop" | "start"
 
 // 验证[Windows]服务是否已关闭
 const isWinServiceStop = async (serviceName: string) => {
-  const invokeResult = await cmdInvoke<string>("execute_local_command", {
+  const invokeResult = await workspaceInvoke<string>(restoreOperationId, "execute_local_command", {
     command: "sc",
     args: ["query", serviceName],
   });
@@ -479,13 +496,13 @@ const onRemoveLogs = () => {
 
 // 创建目录
 const createDir = async (path: string) => {
-  const pathExists = await cmdInvoke("exists", { path });
+  const pathExists = await workspaceInvoke(restoreOperationId, "exists", { path });
   if (pathExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(restoreOperationId, "delete_paths", {
       paths: [path],
     });
   }
-  return await cmdInvoke("create_dir", { path });
+  return await workspaceInvoke(restoreOperationId, "create_dir", { path });
 };
 
 // 打开弹窗

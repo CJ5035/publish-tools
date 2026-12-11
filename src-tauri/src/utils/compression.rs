@@ -2,7 +2,7 @@ use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::{BufReader, BufWriter, Error, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use walkdir::WalkDir;
 use zip::{write::FileOptions, CompressionMethod, ZipArchive};
 
@@ -83,6 +83,28 @@ pub fn unzip_files(file_paths: &[&str], destination: &str) -> Result<bool, Error
         // 打开 zip 文件
         let file = File::open(file_path)?;
         let mut archive = ZipArchive::new(BufReader::new(file))?;
+
+        let invalid_path =
+            || Error::new(io::ErrorKind::InvalidData, "压缩包包含无法核对的目标路径");
+        let destination_path = std::path::absolute(destination)?;
+        let root_key =
+            crate::workspace::physical_key(&destination_path, true).map_err(|_| invalid_path())?;
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index)?;
+            let name = Path::new(entry.name());
+            if name.as_os_str().is_empty()
+                || name
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return Err(invalid_path());
+            }
+            let key = crate::workspace::physical_key(&destination_path.join(name), true)
+                .map_err(|_| invalid_path())?;
+            if !Path::new(&key).starts_with(Path::new(&root_key)) {
+                return Err(invalid_path());
+            }
+        }
 
         // 遍历 archive 中的所有文件
         for i in 0..archive.len() {

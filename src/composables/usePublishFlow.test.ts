@@ -3,6 +3,7 @@ import { createPublishSignal, createStatusCtl } from "./publishFlowSupport";
 
 const mocks = vi.hoisted(() => ({
   cmdInvoke: vi.fn(),
+  leaseCommand: vi.fn(),
   createDeployRecorder: vi.fn(),
   getServerById: vi.fn(),
   loadBackupItems: vi.fn(),
@@ -26,7 +27,10 @@ const mocks = vi.hoisted(() => ({
   pullLatestCode: vi.fn(),
 }));
 
-vi.mock("@/utils/command", () => ({ cmdInvoke: mocks.cmdInvoke }));
+vi.mock("@/utils/command", () => ({
+  cmdInvoke: (name: string, args: unknown) => name.startsWith("workspace_")
+    ? mocks.leaseCommand(name, args) : mocks.cmdInvoke(name, args),
+}));
 vi.mock("@tauri-apps/api", () => ({ path: { appDataDir: vi.fn() } }));
 vi.mock("@tauri-apps/plugin-notification", () => ({ sendNotification: mocks.sendNotification }));
 vi.mock("@/utils/other", () => ({
@@ -80,6 +84,7 @@ vi.mock("@/utils/sourceControl", () => ({
 }));
 
 import {
+  buildProjects,
   checkCanContinueHome,
   collectServiceFileSummary,
   getServerDetail,
@@ -125,6 +130,10 @@ const successServer = (id: number) => ({ code: 0, msg: "", data: { data: { id, n
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.leaseCommand.mockImplementation(async (command: string) => ({
+    code: 0, data: command === "workspace_acquire" ? "00000000-0000-4000-8000-000000000001"
+      : command === "workspace_build_scopes" ? [] : null,
+  }));
   mocks.cmdInvoke.mockResolvedValue({ code: 0, msg: "", data: [] });
   mocks.createDeployRecorder.mockResolvedValue({ step: vi.fn(), done: vi.fn(), finish: vi.fn(), setBackupId: vi.fn() });
   mocks.getServerById.mockImplementation(async (id: number) => successServer(id));
@@ -1283,4 +1292,49 @@ describe("MCP 无头发布上下文（isMcp）", () => {
       })
     );
   });
+});
+
+it("成组认领失败时拉代码、删除和构建的调用数均为零", async () => {
+  mocks.leaseCommand.mockImplementation(async (command: string) => command === "workspace_acquire"
+    ? { code: -1, data: "WorkspaceBusy 路径已占用" } : { code: 0, data: [] });
+  mocks.isPullLatestEnabled.mockReturnValue(true);
+  expect(await oneClickPublishing(makeContext())).toBe(false);
+  expect(mocks.leaseCommand.mock.calls.some(([name]) => name === "workspace_acquire")).toBe(true);
+  expect(mocks.pullLatestCode).not.toHaveBeenCalled();
+  expect(mocks.cmdInvoke.mock.calls.filter(([name]) => ["delete_paths", "build_project_release"].includes(name))).toHaveLength(0);
+});
+
+it.each(["publish", "schedule", "job"] as const)("%s 来源只申请一次，构建前的扩租冲突保留失败状态", async (ownerKind) => {
+  const id = "00000000-0000-4000-8000-000000000001";
+  const ctx = makeContext({
+    isScheduled: ownerKind === "schedule", isMcp: ownerKind === "job",
+    workspaceOwner: { ownerKind, ownerRef: "42" },
+  });
+  ctx.appconfig.msBuildPath = "D:/msbuild.exe";
+  mocks.cmdInvoke.mockImplementation(async (command) => command === "build_project_release"
+    ? { code: -1, data: "WorkspaceBusy: path D:/dependency held by other" }
+    : { code: 0, data: true });
+  expect(await oneClickPublishing(ctx)).toBe(false);
+  expect(mocks.leaseCommand.mock.calls.filter(([command]) => command === "workspace_acquire")).toHaveLength(1);
+  expect(mocks.leaseCommand).toHaveBeenCalledWith("workspace_acquire", {
+    request: expect.objectContaining({ ownerKind, ownerRef: "42" }),
+  });
+  expect(mocks.pullLatestCode).toHaveBeenCalledTimes(1);
+  expect(mocks.cmdInvoke).toHaveBeenCalledWith("delete_paths", expect.objectContaining({ workspaceOperationId: id }));
+  expect(mocks.cmdInvoke.mock.calls.filter(([command]) => command === "build_project_release")).toHaveLength(1);
+  expect(mocks.leaseCommand).toHaveBeenCalledWith("workspace_finish", { request: { operationId: id, outcome: "failed" } });
+  expect(ctx.logger.print).toHaveBeenCalledWith(expect.stringContaining("WorkspaceBusy"), "log-error");
+});
+
+it.each(["publish", "schedule", "job"] as const)("%s 来源在空闲目录构建成功后释放原租约", async (ownerKind) => {
+  const operationId = "00000000-0000-4000-8000-000000000001";
+  const ctx = makeContext({ workspaceOwner: { ownerKind, ownerRef: "42" } });
+  ctx.appconfig.msBuildPath = "D:/msbuild.exe";
+  mocks.cmdInvoke.mockResolvedValue({ code: 0, msg: "", data: true });
+
+  await expect(buildProjects(ctx)).resolves.toBe(true);
+
+  expect(mocks.leaseCommand.mock.calls.filter(([name]) => name === "workspace_acquire")).toHaveLength(1);
+  expect(mocks.cmdInvoke).toHaveBeenCalledWith("build_project_release", expect.objectContaining({ workspaceOperationId: operationId }));
+  expect(mocks.leaseCommand).toHaveBeenCalledWith("workspace_finish", { request: { operationId, outcome: "completed" } });
 });

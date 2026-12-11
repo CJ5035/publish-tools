@@ -1,4 +1,4 @@
-use crate::cmd_module::{file_module, parse_sln_module, wpf_upgrade_module};
+use crate::cmd_module::{file_module, parse_sln_module, workspace_commands};
 use crate::mcp::audit::{AuditEntry, AuditLogger};
 use crate::mcp::types::*;
 use rmcp::ErrorData;
@@ -127,13 +127,14 @@ impl McpHandler {
     /// 读取文件内容
     #[tool(description = "读取文件内容（UTF-8 编码）")]
     async fn file_read(&self, Parameters(params): Parameters<FilePathParam>) -> Result<CallToolResult, ErrorData> {
-        Self::to_result(file_module::read_content_to_file(&params.path).await)
+        Self::to_result(workspace_commands::read_content_to_file(self.app_handle.clone(), None, params.path).await)
     }
 
     /// 写入内容到文件
     #[tool(description = "将内容写入文件（会覆盖已存在的文件）")]
     async fn file_write(&self, Parameters(params): Parameters<FileWriteParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::save_content_to_file(&params.content, &params.file_path).await;
+        let content_len = params.content.len();
+        let result = workspace_commands::save_content_to_file(self.app_handle.clone(), None, params.content, params.file_path.clone()).await;
         let result_str = match &result {
             Ok(_) => "ok",
             Err(_) => "error",
@@ -141,7 +142,7 @@ impl McpHandler {
         self.audit(
             AuditEntry::new("file_write", result_str)
                 .with_file_path(&params.file_path)
-                .with_content_len(params.content.len()),
+                .with_content_len(content_len),
         );
         Self::to_result(result)
     }
@@ -155,7 +156,7 @@ impl McpHandler {
     /// 删除文件或目录
     #[tool(description = "删除指定的文件或目录路径列表（目录会递归删除）")]
     async fn file_delete(&self, Parameters(params): Parameters<FileDeleteParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::delete_paths(params.paths.clone()).await;
+        let result = workspace_commands::delete_paths(self.app_handle.clone(), None, params.paths.clone()).await;
         let result_str = match &result {
             Ok(_) => "ok",
             Err(_) => "error",
@@ -170,7 +171,7 @@ impl McpHandler {
     /// 压缩文件或目录为 ZIP
     #[tool(description = "将指定文件或目录列表压缩为 ZIP 文件")]
     async fn file_compress(&self, Parameters(params): Parameters<FileCompressParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::compress_zip(params.src_paths.clone(), &params.dst_file).await;
+        let result = workspace_commands::compress_zip(self.app_handle.clone(), None, params.src_paths.clone(), params.dst_file.clone()).await;
         let result_str = match &result {
             Ok(_) => "ok",
             Err(_) => "error",
@@ -215,9 +216,10 @@ impl McpHandler {
     /// 上传文件到远程服务器
     #[tool(description = "通过 SFTP 将本地文件或目录上传到远程服务器")]
     async fn file_upload(&self, Parameters(params): Parameters<FileTransferParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::upload_server_files(
+        let result = workspace_commands::upload_server_files(
+            self.app_handle.clone(), None,
             params.remote_paths.clone(), params.local_paths.clone(),
-            &params.username, &params.password, &params.server, None, None,
+            params.username, params.password, params.server.clone(), None, None,
         ).await;
         let result_str = match &result {
             Ok(_) => "ok",
@@ -234,9 +236,10 @@ impl McpHandler {
     /// 从远程服务器下载文件
     #[tool(description = "通过 SFTP 从远程服务器下载文件或目录到本地")]
     async fn file_download(&self, Parameters(params): Parameters<FileTransferParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::download_server_files(
+        let result = workspace_commands::download_server_files(
+            self.app_handle.clone(), None,
             params.local_paths.clone(), params.remote_paths.clone(),
-            &params.username, &params.password, &params.server,
+            params.username, params.password, params.server.clone(),
         ).await;
         let result_str = match &result {
             Ok(_) => "ok",
@@ -272,7 +275,9 @@ impl McpHandler {
     /// 升级 WPF 模块版本号
     #[tool(description = "升级 Manifest.xml 中指定模块的版本号（第四位自增）")]
     async fn upgrade_module_version(&self, Parameters(params): Parameters<UpgradeModuleVersionParam>) -> Result<CallToolResult, ErrorData> {
-        let result = wpf_upgrade_module::upgrade_module_version(&params.file_path, &params.module_name).await;
+        let result = workspace_commands::upgrade_module_version(
+            self.app_handle.clone(), None, params.file_path.clone(), params.module_name.clone(),
+        ).await;
         let result_str = match &result {
             Ok(_) => "ok",
             Err(_) => "error",
@@ -288,8 +293,8 @@ impl McpHandler {
     /// 复制 DLL 文件
     #[tool(description = "复制源目录中的所有 .dll 文件到目标目录")]
     async fn copy_dll_files(&self, Parameters(params): Parameters<CopyDllFilesParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::copy_dll_files(
-            &params.source_dir, &params.target_dir, params.del_destination,
+        let result = workspace_commands::copy_dll_files(
+            self.app_handle.clone(), None, params.source_dir.clone(), params.target_dir.clone(), params.del_destination,
         ).await;
         let result_str = match &result {
             Ok(_) => "ok",
@@ -306,9 +311,9 @@ impl McpHandler {
     /// 构建项目
     #[tool(description = "使用 MSBuild 构建项目（Release 模式）")]
     async fn project_build(&self, Parameters(params): Parameters<ProjectBuildParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::build_project_release(
-            &params.project_file_path, &params.msbuild_path,
-            params.is_rebuild, &params.build_mode,
+        let result = workspace_commands::build_project_release(
+            self.app_handle.clone(), None, params.project_file_path.clone(), params.msbuild_path.clone(),
+            params.is_rebuild, params.build_mode.clone(),
         ).await;
         let result_str = match &result {
             Ok(_) => "ok",

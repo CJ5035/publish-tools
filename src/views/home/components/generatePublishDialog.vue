@@ -206,13 +206,15 @@
 </template>
 
 <script setup lang="ts" name="appconfigDialog">
-import { computed, nextTick, reactive, ref, watch } from "vue";
+import { computed, nextTick, reactive, ref } from "vue";
 import type { FormInstance, FormRules } from "element-plus";
 import { ElMessage } from "element-plus";
 import { path } from "@tauri-apps/api";
 import { open } from "@tauri-apps/plugin-dialog";
 import _ from "lodash";
-import { cmdInvoke } from "@/utils/command";
+import { useGitDb } from "@/database/git/index";
+import { useTfsDb } from "@/database/teamFoundationServer/index";
+import { withWorkspaceLease, workspaceInvoke, acquireWorkspace, workspaceScope } from "@/utils/workspaceLease";
 import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
 import { createDeployRecorder } from "@/utils/deployTaskRecorder";
 import type { DeployRecorder } from "@/utils/deployTaskRecorder";
@@ -229,9 +231,7 @@ import { mergeDuplicateServerArr } from "@/utils/serverArrNormalize";
 // 定义子组件向父组件传值/事件
 const emit = defineEmits(["refresh", "exec-application-assembly", "exec-done"]);
 
-const props = defineProps({
-  done: Boolean,
-});
+
 
 // 引入应用配置管理数据库
 const projectDb = useProjectDb();
@@ -457,13 +457,9 @@ const onScheduleServerChange = (serverId: number) => {
 // 提交验证
 const submitValidate = async (formEl: FormInstance | undefined) => {
   if (!formEl) return;
-  await formEl.validate((valid, fields) => {
+  await formEl.validate(async (valid, fields) => {
     if (valid) {
-      if (resetApplicationAssembly.value) {
-        emit("exec-application-assembly");
-        return;
-      }
-      onSubmit();
+      await onSubmit();
     } else {
       ElMessage.warning("未验证通过，请检查！");
       console.warn("未验证通过!", fields);
@@ -583,20 +579,67 @@ const closeDialog = () => {
 
 // 取消
 const onCancel = () => {
+  if (generationPending) {
+    cancelGeneration = true;
+    return;
+  }
   closeDialog();
 };
 
-watch(
-  () => props.done,
-  (newVal) => {
-    if (newVal) {
-      onSubmit();
-    }
-  }
-);
-
-// 提交
+let generationId: string | undefined;
+let generationPending = false;
+let cancelGeneration = false;
+let generationZipName = "";
 const onSubmit = async () => {
+  if (generationPending) return;
+  generationPending = true;
+  cancelGeneration = false;
+  try {
+    const config = state.ruleForm.configItems;
+    const dataDir = removeSlash(await path.appDataDir());
+    const local = publishMode.value === 1;
+    const mode = local ? "本机发布" : "远程发布";
+    generationZipName = `${state.ruleForm.projectName}_${displayEnvironment(Number(state.ruleForm.environment))}_${mode}_${formatDate(new Date(), "YYYYmmddHHMMSS")}.smom`;
+    const scopes = [
+      ...workspaceScope(`${dataDir}/${local ? "tempLocalPublish" : "tempRemotePublish"}`, "write"),
+      ...workspaceScope(`${dataDir}/${generationZipName}`, "write"),
+      ...[config.webApiHost, config.scheduleServer, config.webClient, config.spcMonitor, config.wpfClient]
+        .flatMap((service) => workspaceScope(service?.clientPath, "read")),
+    ];
+    if (resetApplicationAssembly.value) {
+      const project = projectList.value?.find((item) => item.id === state.ruleForm.projectId);
+      const out = project?.assemblyOutPath || await path.appLocalDataDir();
+      scopes.push(...workspaceScope(`${removeSlash(out)}/${state.ruleForm.projectName}/${displayEnvironment(Number(state.ruleForm.environment))}`, "write"));
+      scopes.push(...workspaceScope(config.wpfClient?.clientPath, "write"));
+    }
+    if (state.ruleForm.dllModeValue && ["TFS", "Git"].includes(String(state.ruleForm.dllMode))) {
+      const id = Number(JSON.parse(state.ruleForm.dllModeValue)?.id);
+      if (id && state.ruleForm.dllMode === "TFS") {
+        const detail = await useTfsDb().getTfsById(id);
+        scopes.push(...workspaceScope(detail.data?.data?.tfsLocalPath, "read"));
+      } else if (id) {
+        const detail = await useGitDb().getGitById(id);
+        scopes.push(...workspaceScope(detail.data?.data?.gitRepository, "read"));
+      }
+    }
+    await withWorkspaceLease(scopes, undefined, async (id) => {
+      generationId = id;
+      if (cancelGeneration) return false;
+      if (resetApplicationAssembly.value) {
+        const ok = await new Promise<boolean>((done) => emit("exec-application-assembly", id, done));
+        if (!ok || cancelGeneration) return false;
+      }
+      return performGeneration();
+    });
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    generationId = undefined;
+    generationPending = false;
+    if (cancelGeneration) closeDialog();
+  }
+};
+const performGeneration = async () => {
   state.dialog.submitTxt = "生成中";
   // 加载发布设置缓存（供后续 copy_path 调用点 getRetryArgs 使用）
   await loadPublishSettings();
@@ -630,10 +673,11 @@ const onSubmit = async () => {
   state.dialog.submitTxt = "生 成";
   if (generateResult) {
     ElMessage.success("生成成功！");
-    onCancel();
-    return;
+    closeDialog();
+    return true;
   }
   ElMessage.error("生成失败，重新编译试试！");
+  return false;
 };
 
 // 生成本地发布
@@ -749,7 +793,7 @@ const generateLocalPublish = async () => {
     }
 
     localPublishConfig.webApiHost.serverConfigs = [] as PublishServerConfigType[];
-    const webApiHostFiles = await getReadAllDlls(`${rPublishDir}/WebApiHost`);
+    const webApiHostFiles = await getReadAllDlls(`${rPublishDir}/WebApiHost`, generationId);
     let pFiles = new Array<string>();
     for (let k = 0; k < webApiHostFiles.length; k++) {
       const webApiHostFile = webApiHostFiles[k];
@@ -787,7 +831,7 @@ const generateLocalPublish = async () => {
     }
 
     localPublishConfig.webClient.serverConfigs = [] as PublishServerConfigType[];
-    const webClientFiles = await getReadAllDlls(`${rPublishDir}/WebClient`);
+    const webClientFiles = await getReadAllDlls(`${rPublishDir}/WebClient`, generationId);
     let pFiles = new Array<string>();
     for (let k = 0; k < webClientFiles.length; k++) {
       const webClientFile = webClientFiles[k];
@@ -830,7 +874,7 @@ const generateLocalPublish = async () => {
         }
 
         localPublishConfig.scheduleServer.serverConfigs = [] as PublishServerConfigType[];
-        const scheduleServerFiles = await getReadAllDlls(`${rPublishDir}/ScheduleServer`);
+        const scheduleServerFiles = await getReadAllDlls(`${rPublishDir}/ScheduleServer`, generationId);
         let sFiles = new Array<string>();
         for (let k = 0; k < scheduleServerFiles.length; k++) {
           const scheduleServerFile = scheduleServerFiles[k];
@@ -868,7 +912,7 @@ const generateLocalPublish = async () => {
     }
 
     localPublishConfig.spcMonitor.serverConfigs = [] as PublishServerConfigType[];
-    const spcMonitorFiles = await getReadAllDlls(`${rPublishDir}/SpcMonitor`);
+    const spcMonitorFiles = await getReadAllDlls(`${rPublishDir}/SpcMonitor`, generationId);
     let pFiles = new Array<string>();
     for (let k = 0; k < spcMonitorFiles.length; k++) {
       const spcMonitorFile = spcMonitorFiles[k];
@@ -922,7 +966,7 @@ const generateLocalPublish = async () => {
       );
       for (let i = 0; i < generateDirArr.length; i++) {
         const generateDir = generateDirArr[i];
-        const wpfFiles = await getReadAllDlls(`${rPublishDir}/WpfClient/${generateDir}`);
+        const wpfFiles = await getReadAllDlls(`${rPublishDir}/WpfClient/${generateDir}`, generationId);
         let pFiles = new Array<string>();
         for (let k = 0; k < wpfFiles.length; k++) {
           const wpfFilesFile = wpfFiles[k];
@@ -946,7 +990,7 @@ const generateLocalPublish = async () => {
 
   // 保存发布配置
   const filePath = `${rPublishDir}/publish.config.json`;
-  const saveResult = await cmdInvoke("save_content_to_file", {
+  const saveResult = await workspaceInvoke(generationId, "save_content_to_file", {
     content: JSON.stringify(localPublishConfig, null, 2),
     filePath,
   });
@@ -957,12 +1001,9 @@ const generateLocalPublish = async () => {
   zipFilePaths.push(filePath);
 
   // 压缩发布配置
-  const pMode = publishMode.value === 0 ? "远程发布" : "本机发布";
-  const zipFileName = `${state.ruleForm.projectName}_${displayEnvironment(
-    Number(state.ruleForm.environment)
-  )}_${pMode}_${formatDate(new Date(), "YYYYmmddHHMMSS")}.smom`;
+  const zipFileName = generationZipName;
   const generateZipFilePath = `${removeSlash(tempLocalPublishDir)}/${zipFileName}`;
-  const zipResult = await cmdInvoke("zip_dir", {
+  const zipResult = await workspaceInvoke(generationId, "zip_dir", {
     srcDir: rPublishDir,
     dstFile: generateZipFilePath,
   });
@@ -976,7 +1017,7 @@ const generateLocalPublish = async () => {
   }
 
   // 删除临时发布目录
-  await cmdInvoke("delete_paths", {
+  await workspaceInvoke(generationId, "delete_paths", {
     paths: [rPublishDir],
   });
 
@@ -990,7 +1031,8 @@ const generateLocalPublish = async () => {
     ElMessage.info("您已取消保存文件！");
   } else {
     const saveFilePath = `${saveFileDir}/${zipFileName}`;
-    const moveResult = await cmdInvoke("move_file", {
+    await acquireWorkspace(workspaceScope(saveFilePath, "write"), generationId);
+    const moveResult = await workspaceInvoke(generationId, "move_file", {
       source: generateZipFilePath,
       destination: saveFilePath,
     });
@@ -1097,7 +1139,7 @@ const generateRemotePublish = async () => {
 
   remotePublishConfig.webApiHost = [] as PublishServerType[];
   if (state.ruleForm.configItems.webApiHost.clientPath) {
-    const webApiHostFiles = await getReadAllDlls(`${rPublishDir}/WebApiHost`);
+    const webApiHostFiles = await getReadAllDlls(`${rPublishDir}/WebApiHost`, generationId);
     let webApiFiles = new Array<string>();
     for (let k = 0; k < webApiHostFiles.length; k++) {
       const webApiHostFile = webApiHostFiles[k];
@@ -1135,7 +1177,7 @@ const generateRemotePublish = async () => {
 
   remotePublishConfig.webClient = [] as PublishServerType[];
   if (state.ruleForm.configItems.webClient.clientPath) {
-    const webClientFiles = await getReadAllDlls(`${rPublishDir}/WebClient`);
+    const webClientFiles = await getReadAllDlls(`${rPublishDir}/WebClient`, generationId);
     let pFiles = new Array<string>();
     for (let k = 0; k < webClientFiles.length; k++) {
       const webClientFile = webClientFiles[k];
@@ -1178,7 +1220,7 @@ const generateRemotePublish = async () => {
       if (!scheduleServer.id || !scheduleServer.serverPathArr || scheduleServer.serverPathArr.length < 1) continue;
 
       let serverConfigs = new Array<PublishServerConfigType>();
-      const scheduleServerFiles = await getReadAllDlls(`${rPublishDir}/ScheduleServer`);
+      const scheduleServerFiles = await getReadAllDlls(`${rPublishDir}/ScheduleServer`, generationId);
       let scheduleFiles = new Array<string>();
       for (let k = 0; k < scheduleServerFiles.length; k++) {
         const scheduleServerFile = scheduleServerFiles[k];
@@ -1222,7 +1264,7 @@ const generateRemotePublish = async () => {
 
   remotePublishConfig.spcMonitor = [] as PublishServerType[];
   if (state.ruleForm.configItems.spcMonitor.clientPath) {
-    const spcMonitorFiles = await getReadAllDlls(`${rPublishDir}/SpcMonitor`);
+    const spcMonitorFiles = await getReadAllDlls(`${rPublishDir}/SpcMonitor`, generationId);
     let spcFiles = new Array<string>();
     for (let k = 0; k < spcMonitorFiles.length; k++) {
       const spcMonitorFile = spcMonitorFiles[k];
@@ -1291,7 +1333,7 @@ const generateRemotePublish = async () => {
       );
       for (let i = 0; i < generateDirArr.length; i++) {
         const generateDir = generateDirArr[i];
-        const wpfFiles = await getReadAllDlls(`${rPublishDir}/WpfClient/${generateDir}`);
+        const wpfFiles = await getReadAllDlls(`${rPublishDir}/WpfClient/${generateDir}`, generationId);
         let pFiles = new Array<string>();
         for (let k = 0; k < wpfFiles.length; k++) {
           const wpfFilesFile = wpfFiles[k];
@@ -1330,7 +1372,7 @@ const generateRemotePublish = async () => {
 
   // 保存发布配置
   const filePath = `${rPublishDir}/publish.config.json`;
-  const saveResult = await cmdInvoke("save_content_to_file", {
+  const saveResult = await workspaceInvoke(generationId, "save_content_to_file", {
     content: JSON.stringify(remotePublishConfig, null, 2),
     filePath,
   });
@@ -1341,12 +1383,9 @@ const generateRemotePublish = async () => {
   zipFilePaths.push(filePath);
 
   // 压缩发布配置
-  const pMode = publishMode.value === 0 ? "远程发布" : "本机发布";
-  const zipFileName = `${state.ruleForm.projectName}_${displayEnvironment(
-    Number(state.ruleForm.environment)
-  )}_${pMode}_${formatDate(new Date(), "YYYYmmddHHMMSS")}.smom`;
+  const zipFileName = generationZipName;
   const generateZipFilePath = `${removeSlash(tempRemotePublishDir)}/${zipFileName}`;
-  const zipResult = await cmdInvoke("zip_dir", {
+  const zipResult = await workspaceInvoke(generationId, "zip_dir", {
     srcDir: rPublishDir,
     dstFile: generateZipFilePath,
   });
@@ -1360,7 +1399,7 @@ const generateRemotePublish = async () => {
   }
 
   // 删除临时发布目录
-  await cmdInvoke("delete_paths", {
+  await workspaceInvoke(generationId, "delete_paths", {
     paths: [rPublishDir],
   });
 
@@ -1374,7 +1413,8 @@ const generateRemotePublish = async () => {
     ElMessage.info("您已取消保存文件！");
   } else {
     const saveFilePath = `${saveFileDir}/${zipFileName}`;
-    const moveResult = await cmdInvoke("move_file", {
+    await acquireWorkspace(workspaceScope(saveFilePath, "write"), generationId);
+    const moveResult = await workspaceInvoke(generationId, "move_file", {
       source: generateZipFilePath,
       destination: saveFilePath,
     });
@@ -1404,7 +1444,7 @@ const copyWpfAssemblyFile = async (
       const generateDir = generateDirArr[i];
       // 验证目录是否存在
       const dirPath = `${removeSlash(clientPath)}/${generateDir}`;
-      const dirPathExists = await cmdInvoke("exists", { path: dirPath });
+      const dirPathExists = await workspaceInvoke(generationId, "exists", { path: dirPath });
       if (dirPathExists.code !== 0) {
         ElMessage.error(`${generateDir}目录不存在，请检查路径或编译项目试试.`);
         return false;
@@ -1425,13 +1465,13 @@ const copyWpfAssemblyFile = async (
           return false;
         }
         const selectTfsItem = JSON.parse(state.ruleForm.dllModeValue) as SelectTfsType;
-        const tfsDllFiles = await getTfsDllFiles(selectTfsItem);
+        const tfsDllFiles = await getTfsDllFiles(selectTfsItem, generationId);
         if (!tfsDllFiles || tfsDllFiles.length < 1) return false;
 
         for (let j = 0; j < tfsDllFiles.length; j++) {
           const tfsDllFile = tfsDllFiles[j];
           const clientPath = removeSlash(dirPath);
-          copyResult = await cmdInvoke("copy_path", {
+          copyResult = await workspaceInvoke(generationId, "copy_path", {
             source: `${clientPath}/${tfsDllFile}`,
             destination: `${toGenerateDir}/${tfsDllFile}`,
             ...getRetryArgs("copy"),
@@ -1444,13 +1484,13 @@ const copyWpfAssemblyFile = async (
           return false;
         }
         const selectGitItem = JSON.parse(state.ruleForm.dllModeValue) as SelectGitType;
-        const gitDllFiles = await getGitDllFiles(selectGitItem);
+        const gitDllFiles = await getGitDllFiles(selectGitItem, generationId);
         if (!gitDllFiles || gitDllFiles.length < 1) return false;
 
         for (let j = 0; j < gitDllFiles.length; j++) {
           const gitDllFile = gitDllFiles[j];
           const clientPath = removeSlash(dirPath);
-          copyResult = await cmdInvoke("copy_path", {
+          copyResult = await workspaceInvoke(generationId, "copy_path", {
             source: `${clientPath}/${gitDllFile}`,
             destination: `${toGenerateDir}/${gitDllFile}`,
             ...getRetryArgs("copy"),
@@ -1463,7 +1503,7 @@ const copyWpfAssemblyFile = async (
           ElMessage.error(`未配置DLL名称获取程序集的相关信息，请检查.`);
           return false;
         }
-        copyResult = await cmdInvoke("copy_dll_files_by_name", {
+        copyResult = await workspaceInvoke(generationId, "copy_dll_files_by_name", {
           source: dirPath,
           destination: `${outPath}/${generateDir}`,
           delDestination: true,
@@ -1471,13 +1511,13 @@ const copyWpfAssemblyFile = async (
         });
       } else {
         if (dllModeDateRange.length < 1) {
-          copyResult = await cmdInvoke("copy_path", {
+          copyResult = await workspaceInvoke(generationId, "copy_path", {
             source: dirPath,
             destination: `${outPath}/${generateDir}`,
             ...getRetryArgs("copy"),
           });
         } else {
-          copyResult = await cmdInvoke("copy_path_by_time", {
+          copyResult = await workspaceInvoke(generationId, "copy_path_by_time", {
             source: dirPath,
             destination: `${outPath}/${generateDir}`,
             startTime: dllModeDateRange[0],
@@ -1517,11 +1557,11 @@ const copyAssemblyFile = async (
         return false;
       }
       const selectTfsItem = JSON.parse(state.ruleForm.dllModeValue) as SelectTfsType;
-      const tfsDllFiles = await getTfsDllFiles(selectTfsItem);
+      const tfsDllFiles = await getTfsDllFiles(selectTfsItem, generationId);
       if (!tfsDllFiles || tfsDllFiles.length < 1) return false;
       for (let o = 0; o < tfsDllFiles.length; o++) {
         const tfsDllFile = tfsDllFiles[o];
-        copyResult = await cmdInvoke("copy_path", {
+        copyResult = await workspaceInvoke(generationId, "copy_path", {
           source: `${clientPath}/${tfsDllFile}`,
           destination: `${removeSlash(outPath)}/${tfsDllFile}`,
           ...getRetryArgs("copy"),
@@ -1536,11 +1576,11 @@ const copyAssemblyFile = async (
       }
       console.log('bushibagemen')
       const selectGitItem = JSON.parse(state.ruleForm.dllModeValue) as SelectGitType;
-      const tfsDllFiles = await getGitDllFiles(selectGitItem);
+      const tfsDllFiles = await getGitDllFiles(selectGitItem, generationId);
       if (!tfsDllFiles || tfsDllFiles.length < 1) return false;
       for (let o = 0; o < tfsDllFiles.length; o++) {
         const tfsDllFile = tfsDllFiles[o];
-        copyResult = await cmdInvoke("copy_path", {
+        copyResult = await workspaceInvoke(generationId, "copy_path", {
           source: `${clientPath}/${tfsDllFile}`,
           destination: `${removeSlash(outPath)}/${tfsDllFile}`,
           ...getRetryArgs("copy"),
@@ -1554,7 +1594,7 @@ const copyAssemblyFile = async (
         ElMessage.error(`未配置DLL名称获取程序集的相关信息，请检查.`);
         return false;
       }
-      copyResult = await cmdInvoke("copy_dll_files_by_name", {
+      copyResult = await workspaceInvoke(generationId, "copy_dll_files_by_name", {
         source: clientPath,
         destination: outPath,
         delDestination: true,
@@ -1564,13 +1604,13 @@ const copyAssemblyFile = async (
     else {
       let dllModeDateRange = getDllModeDateRange();
       if (dllModeDateRange.length < 1) {
-        copyResult = await cmdInvoke("copy_dll_files", {
+        copyResult = await workspaceInvoke(generationId, "copy_dll_files", {
           source: clientPath,
           destination: outPath,
           delDestination: true,
         });
       } else {
-        copyResult = await cmdInvoke("copy_dll_files_by_time", {
+        copyResult = await workspaceInvoke(generationId, "copy_dll_files_by_time", {
           source: clientPath,
           destination: outPath,
           delDestination: true,
@@ -1632,13 +1672,13 @@ const getServerDetail = async (id: number) => {
 
 // 创建目录
 const createDir = async (path: string) => {
-  const pathExists = await cmdInvoke("exists", { path });
+  const pathExists = await workspaceInvoke(generationId, "exists", { path });
   if (pathExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(generationId, "delete_paths", {
       paths: [path],
     });
   }
-  return await cmdInvoke("create_dir", { path });
+  return await workspaceInvoke(generationId, "create_dir", { path });
 };
 
 // 查询项目信息

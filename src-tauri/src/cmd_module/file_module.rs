@@ -85,7 +85,6 @@ pub async fn server_connection(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn execute_remote_command(
     username: &str,
     password: &str,
@@ -927,7 +926,6 @@ pub async fn exists(path: &str) -> Result<bool, String> {
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn build_project_release(
     project_file_path: &str,
     msbuild_path: &str,
@@ -948,7 +946,6 @@ pub async fn build_project_release(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn is_dir_empty(path: &str) -> Result<bool, String> {
     match fs::read_dir(path) {
         Ok(entries) => Ok(entries.peekable().peek().is_none()),
@@ -964,7 +961,6 @@ pub async fn is_dir_empty(path: &str) -> Result<bool, String> {
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn create_dir(path: &str) -> Result<bool, String> {
     let path = Path::new(path);
     match fs::create_dir_all(path) {
@@ -982,7 +978,6 @@ pub async fn create_dir(path: &str) -> Result<bool, String> {
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn zip_dir(src_dir: &str, dst_file: &str) -> Result<bool, String> {
     let path = Path::new(src_dir);
     let file = File::create(dst_file).map_err(|e| e.to_string())?;
@@ -1038,7 +1033,6 @@ fn path_to_string(path: &std::path::Path) -> String {
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn compress_zip(file_paths: Vec<String>, dst_file: &str) -> Result<bool, String> {
     // 直接将Vec<String>转换为Vec<&str>，减少中间步骤
     let file_paths: Vec<&str> = file_paths.iter().map(String::as_str).collect();
@@ -1057,7 +1051,6 @@ pub async fn compress_zip(file_paths: Vec<String>, dst_file: &str) -> Result<boo
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn un_zip(file_paths: Vec<String>, destination: &str) -> Result<bool, String> {
     let file_paths: Vec<&str> = file_paths.iter().map(String::as_str).collect();
     unzip_files(&file_paths, destination)
@@ -1073,7 +1066,6 @@ pub async fn un_zip(file_paths: Vec<String>, destination: &str) -> Result<bool, 
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn read_files(path: &str) -> Result<Vec<String>, String> {
     match fs::read_dir(path) {
         Ok(entries) => {
@@ -1113,7 +1105,6 @@ pub struct FileMeta {
 /// # Returns
 /// * `Ok(Vec<FileMeta>)` 按文件名排序
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn list_files_with_meta(
     path: &str,
     recursive: Option<bool>,
@@ -1335,7 +1326,6 @@ pub async fn open_dir(path: &str) -> Result<bool, String> {
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn copy_path(
     source: &str,
     destination: &str,
@@ -1418,7 +1408,6 @@ pub async fn copy_path(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn copy_path_by_time(
     source: &str,
     destination: &str,
@@ -1514,7 +1503,6 @@ pub async fn copy_path_by_time(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn copy_dll_files(
     source: &str,
     destination: &str,
@@ -1569,7 +1557,6 @@ pub async fn copy_dll_files(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn copy_dll_files_by_time(
     source: &str,
     destination: &str,
@@ -1651,7 +1638,6 @@ pub async fn copy_dll_files_by_time(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn move_file(source: &str, destination: &str) -> Result<bool, String> {
     let src_path = Path::new(source);
     let dest_path = Path::new(destination);
@@ -1687,7 +1673,6 @@ pub async fn move_file(source: &str, destination: &str) -> Result<bool, String> 
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn delete_paths(paths: Vec<String>) -> Result<bool, String> {
     for src in paths {
         let path = Path::new(&src);
@@ -1752,7 +1737,6 @@ pub async fn delete_dir(path: &str) -> Result<bool, String> {
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn download_server_files(
     local_paths: Vec<String>,
     remote_paths: Vec<String>,
@@ -1921,7 +1905,6 @@ fn download_server_file(remote_path: &Path, local_path: &Path, sftp: &ssh2::Sftp
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn upload_server_files(
     remote_paths: Vec<String>,
     local_paths: Vec<String>,
@@ -2095,7 +2078,6 @@ fn upload_server_file(local_path: &Path, remote_path: &Path, sftp: &ssh2::Sftp) 
 /// # Returns
 /// * `Ok(String)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn execute_local_command(
     command: &str,
     args: Vec<String>,
@@ -2201,7 +2183,6 @@ pub async fn exec_local_command_spawn(command: &str, args: Vec<String>) -> Resul
 /// # Returns
 /// * `Ok(String)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn execute_local_command_with_working_dir(
     command: &str,
     args: Vec<String>,
@@ -2291,7 +2272,6 @@ async fn exec_local_command_with_working_dir(
 /// # Returns
 /// * `Ok(Vec<String>)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn read_all_dlls(dir: &str) -> Result<Vec<String>, String> {
     let mut dll_files = Vec::new();
 
@@ -2373,7 +2353,6 @@ pub async fn read_dlls_in_date_range(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn save_content_to_file(content: &str, file_path: &str) -> Result<bool, String> {
     // 创建或打开文件
     let mut file = File::create(file_path).map_err(|e| e.to_string())?;
@@ -2391,7 +2370,6 @@ pub async fn save_content_to_file(content: &str, file_path: &str) -> Result<bool
 /// # Returns
 /// * `Ok(String)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn read_content_to_file(file_path: &str) -> Result<String, String> {
     match File::open(file_path) {
         Ok(mut file) => {
@@ -2427,7 +2405,6 @@ pub async fn get_encryption_key() -> String {
 /// # 返回值
 /// - `Ok(true)` 表示操作完成（不一定有文件被删除）
 /// - `Err(String)` 表示过程中发生错误
-#[tauri::command]
 pub async fn delete_files_with_prefix(dir_path: &str, prefix: &str) -> Result<bool, String> {
     let path = Path::new(dir_path);
 
@@ -2516,7 +2493,6 @@ where
 /// # 返回值
 /// - `Ok(true)` 表示操作完成
 /// - `Err(String)` 表示过程中发生错误
-#[tauri::command]
 pub async fn copy_sie_dlls(src_dir: &str, dest_dir: &str) -> Result<bool, String> {
     copy_dlls_with_filter(src_dir, dest_dir, |file_name| file_name.starts_with("SIE"))
 }
@@ -2530,7 +2506,6 @@ pub async fn copy_sie_dlls(src_dir: &str, dest_dir: &str) -> Result<bool, String
 /// # 返回值
 /// - `Ok(true)` 表示操作完成
 /// - `Err(String)` 表示过程中发生错误
-#[tauri::command]
 pub async fn copy_non_sie_dlls(src_dir: &str, dest_dir: &str) -> Result<bool, String> {
     copy_dlls_with_filter(src_dir, dest_dir, |file_name| !file_name.starts_with("SIE"))
 }
@@ -2591,7 +2566,6 @@ fn parse_patterns(patterns_text: &str) -> Vec<Regex> {
 /// # 返回值
 /// - `Ok(true)` 表示操作完成
 /// - `Err(String)` 表示过程中发生错误
-#[tauri::command]
 pub async fn copy_dll_files_by_name(
     source: &str,
     destination: &str,
@@ -2696,7 +2670,6 @@ pub async fn copy_dll_files_by_name(
 /// # 返回值
 /// - `Ok(Vec<String>)` 匹配的DLL文件名列表（仅文件名，不含路径）
 /// - `Err(String)` 失败
-#[tauri::command]
 pub async fn read_dlls_by_name(dir: &str, patterns: &str) -> Result<Vec<String>, String> {
     let src_dir = Path::new(dir);
     if !src_dir.exists() {
@@ -2741,7 +2714,6 @@ pub async fn read_dlls_by_name(dir: &str, patterns: &str) -> Result<Vec<String>,
 /// # 返回值
 /// - `Ok(u32)` 成功复制的文件数；源中不存在的名字跳过不报错
 /// - `Err(String)` 失败（如源目录不存在或目标目录创建失败）
-#[tauri::command]
 pub async fn copy_dll_files_by_names(
     source: &str,
     file_names: Vec<String>,

@@ -8,8 +8,7 @@ use SmomPublish::cmd_module::file_module;
 use SmomPublish::cmd_module::parse_sln_module;
 use SmomPublish::cmd_module::tfs_module;
 use SmomPublish::cmd_module::upload_module;
-use SmomPublish::cmd_module::wpf_upgrade_module;
-use SmomPublish::cmd_module::wpf_release_module;
+use SmomPublish::cmd_module::workspace_commands;
 
 // 了解更多关于 Tauri 命令的信息，请访问：https://tauri.app/v1/guides/features/command
 #[tauri::command]
@@ -103,7 +102,19 @@ fn main() {
             // 初始化托盘菜单
             SmomPublish::tray::smom_menu(app.handle()).expect("初始化托盘失败，请检查！");
 
+            let workspace_ready = SmomPublish::mcp::db::open_db(app.handle()).and_then(|mut db| {
+                SmomPublish::workspace::initialize(&mut db).map_err(|error| error.to_string())
+            });
+            if let Err(error) = workspace_ready {
+                eprintln!("工作区保护初始化失败：{}", error);
+            }
+            app.manage(SmomPublish::workspace::WorkspaceManager::new(app.handle()));
             app.manage(SmomPublish::test_environment::TestEnvironmentManager::new(app.handle()));
+            if let Err(error) = app.state::<SmomPublish::test_environment::TestEnvironmentManager>()
+                .recover_startup(app.handle())
+            {
+                eprintln!("测试环境启动恢复不可用，错误码 {}", error.code);
+            }
 
             // 初始化 MCP Server 管理（按配置启动；后续配置变更通过 update_mcp_config 动态启停）
             SmomPublish::mcp::manager::init(app.handle());
@@ -133,6 +144,15 @@ fn main() {
             mcp_action_progress,
             mcp_frontend_ready,
             SmomPublish::test_environment::commands::test_env_list_profiles,
+            SmomPublish::test_environment::commands::test_env_start,
+            SmomPublish::test_environment::commands::test_env_status,
+            SmomPublish::test_environment::commands::test_env_logs,
+            SmomPublish::test_environment::commands::test_env_stop,
+            SmomPublish::test_environment::commands::test_env_list_runs,
+            SmomPublish::test_environment::commands::test_env_get_recovery_details,
+            SmomPublish::test_environment::commands::test_env_retry_recovery,
+            SmomPublish::test_environment::commands::test_env_keep_current,
+            SmomPublish::test_environment::commands::test_env_save_recovery_copy,
             SmomPublish::test_environment::commands::test_env_get_profile,
             SmomPublish::test_environment::commands::test_env_save_profile,
             SmomPublish::test_environment::commands::test_env_archive_profile,
@@ -144,54 +164,60 @@ fn main() {
             SmomPublish::test_environment::commands::test_env_get_endpoints,
             SmomPublish::test_environment::commands::test_env_set_mcp_enabled,
             SmomPublish::test_environment::commands::test_env_get_client_config,
+            SmomPublish::workspace::workspace_acquire,
+            SmomPublish::workspace::workspace_attach,
+            SmomPublish::workspace::workspace_finish,
+            SmomPublish::workspace::workspace_list_holds,
+            SmomPublish::workspace::workspace_confirm_finished,
+            SmomPublish::cmd_module::msbuild_scope::workspace_build_scopes,
             file_module::exists,
-            file_module::create_dir,
+            workspace_commands::create_dir,
             file_module::open_dir,
-            file_module::copy_dll_files,
-            file_module::copy_dll_files_by_time,
-            file_module::copy_path,
-            file_module::compress_zip,
-            file_module::read_files,
-            file_module::list_files_with_meta,
-            file_module::delete_paths,
-            file_module::move_file,
-            file_module::copy_path_by_time,
-            file_module::is_dir_empty,
-            file_module::build_project_release,
-            file_module::upload_server_files,
-            file_module::download_server_files,
-            file_module::execute_remote_command,
-            file_module::execute_local_command,
+            workspace_commands::copy_dll_files,
+            workspace_commands::copy_dll_files_by_time,
+            workspace_commands::copy_path,
+            workspace_commands::compress_zip,
+            workspace_commands::read_files,
+            workspace_commands::list_files_with_meta,
+            workspace_commands::delete_paths,
+            workspace_commands::move_file,
+            workspace_commands::copy_path_by_time,
+            workspace_commands::is_dir_empty,
+            workspace_commands::build_project_release,
+            workspace_commands::upload_server_files,
+            workspace_commands::download_server_files,
+            workspace_commands::execute_remote_command,
+            workspace_commands::execute_local_command,
             file_module::exec_local_command_spawn,
-            file_module::execute_local_command_with_working_dir,
+            workspace_commands::execute_local_command_with_working_dir,
             file_module::server_connection,
-            file_module::un_zip,
-            file_module::read_all_dlls,
+            workspace_commands::un_zip,
+            workspace_commands::read_all_dlls,
             file_module::read_dlls_in_date_range,
-            file_module::save_content_to_file,
-            file_module::read_content_to_file,
-            file_module::zip_dir,
+            workspace_commands::save_content_to_file,
+            workspace_commands::read_content_to_file,
+            workspace_commands::zip_dir,
             file_module::get_encryption_key,
-            file_module::delete_files_with_prefix,
-            file_module::copy_sie_dlls,
-            file_module::copy_non_sie_dlls,
-            file_module::copy_dll_files_by_name,
-            file_module::copy_dll_files_by_names,
-            file_module::read_dlls_by_name,
+            workspace_commands::delete_files_with_prefix,
+            workspace_commands::copy_sie_dlls,
+            workspace_commands::copy_non_sie_dlls,
+            workspace_commands::copy_dll_files_by_name,
+            workspace_commands::copy_dll_files_by_names,
+            workspace_commands::read_dlls_by_name,
             file_module::invalidate_ssh_session,
-            upload_module::sync_dir_to_server,
+            workspace_commands::sync_dir_to_server,
             upload_module::cancel_sync_upload,
             file_module::scan_server_directories,
             file_module::scan_server_services,
             file_module::scan_wpf_publish_dirs,
             file_module::check_service_health,
-            wpf_upgrade_module::upgrade_module_version,
-            wpf_release_module::wpf_archive_file,
-            wpf_release_module::wpf_finish_archive_run,
-            wpf_release_module::wpf_pin_archive_run,
-            wpf_release_module::wpf_prune_archive,
-            wpf_release_module::wpf_list_archive_runs,
-            wpf_release_module::wpf_verify_promote,
+            workspace_commands::upgrade_module_version,
+            workspace_commands::wpf_archive_file,
+            workspace_commands::wpf_finish_archive_run,
+            workspace_commands::wpf_pin_archive_run,
+            workspace_commands::wpf_prune_archive,
+            workspace_commands::wpf_list_archive_runs,
+            workspace_commands::wpf_verify_promote,
             parse_sln_module::parse_sln_project,
             parse_sln_module::find_assembly_name,
             tfs_module::detect_tfs_workspace,

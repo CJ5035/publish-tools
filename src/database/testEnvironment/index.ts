@@ -2,11 +2,13 @@ import { cmdInvoke } from '@/utils/command';
 import type {
 	ConnectorItem, ConnectorKind, ConnectorPreview, ConnectorSaveRequest, ProfileDetail,
 	McpEndpoints, ProfileFilter, ProfileItem, SaveRequest, ScanRequest, ScanResult,
+	FileEvidence, LogPage, RecoveryDetail, RunSummary, StartRequest, WorkspaceHold,
 } from '@/types/testEnvironment';
 
 async function requestData<T>(command: string, request?: object): Promise<T> {
 	const result = await cmdInvoke<T>(command, request === undefined ? {} : { request });
 	if (result.code === 0) return result.data;
+	if (typeof result.data === 'string') throw new Error(result.data);
 	const error = result.data as { message?: string; code?: string } | undefined;
 	const message = typeof error?.message === 'string' ? error.message : result.msg;
 	throw new Error(error?.code ? `${error.code} · ${message}` : message);
@@ -27,4 +29,18 @@ export const testEnvironmentDb = {
 	getEndpoints: () => requestData<McpEndpoints>('test_env_get_endpoints'),
 	setMcpEnabled: (enabled: boolean) => requestData<McpEndpoints>('test_env_set_mcp_enabled', { enabled }),
 	getClientConfig: () => requestData<object>('test_env_get_client_config'),
+	start: (request: StartRequest) => requestData<RunSummary>('test_env_start', request),
+	status: (runId: string) => requestData<RunSummary>('test_env_status', { runId }),
+	stop: (runId: string) => requestData<RunSummary>('test_env_stop', { runId }),
+	logs: (runId: string, cursor: number) => requestData<LogPage>('test_env_logs', { runId, cursor }),
+	runs: (profileId?: string) => requestData<RunSummary[]>('test_env_list_runs', { profileId }),
+	recovery: (runId: string) => requestData<RecoveryDetail[]>('test_env_get_recovery_details', { runId }),
+	retryRecovery: (runId: string) => requestData<RunSummary>('test_env_retry_recovery', { runId }),
+	keepCurrent: (request: FileEvidence & { mutationId: string; decisionRev: number }) =>
+		requestData<RunSummary>('test_env_keep_current', request),
+	saveRecoveryCopy: (mutationId: string, destination: string) =>
+		requestData<void>('test_env_save_recovery_copy', { mutationId, destination }),
+	workspaceHolds: () => requestData<WorkspaceHold[]>('workspace_list_holds'),
+	confirmWorkspace: (operationId: string, appInstance: string, resolution: string) =>
+		requestData<void>('workspace_confirm_finished', { operationId, appInstance, resolution }),
 };

@@ -95,7 +95,10 @@ pub(super) fn list(db: &Connection) -> Result<Vec<ConnectorItem>, TestEnvError> 
     .collect()
 }
 
-fn get(db: &Connection, id: &str) -> Result<(ConnectorItem, Option<String>), TestEnvError> {
+pub(super) fn get(
+    db: &Connection,
+    id: &str,
+) -> Result<(ConnectorItem, Option<String>), TestEnvError> {
     db.query_row("SELECT id,version,kind,transport,endpoint,credential_ref FROM t_test_env_connector WHERE id=?1",
         [id], connector_row).optional()?.ok_or_else(conflict)
 }
@@ -142,7 +145,7 @@ pub(super) fn save(
                 return Err(invalid_authentication());
             }
             let blob = serde_json::to_vec(&auth).map_err(|_| invalid_authentication())?;
-            let target = format!("SmomPublish/testenv/connectors/{id}/{}", Uuid::new_v4());
+            let target = credentials::target(&format!("connectors/{id}/{}", Uuid::new_v4()));
             credentials::write(&target, &blob)?;
             created.push(target.clone());
             Some(target)

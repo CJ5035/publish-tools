@@ -310,6 +310,7 @@ async fn run_job(app_handle: &tauri::AppHandle, job_id: i64) -> bool {
         appconfig,
         backup,
         DEFAULT_ACTION_TIMEOUT_SECS,
+        job_id,
     )
     .await;
 

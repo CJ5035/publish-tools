@@ -120,7 +120,6 @@ struct RemoteFileMeta {
 
 /// 增量上传目录到服务器（参数即前端 invoke 的扁平字段契约，保留扁平签名并显式放行 clippy）
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
 pub async fn sync_dir_to_server(
     app: tauri::AppHandle,
     local_dir: String,

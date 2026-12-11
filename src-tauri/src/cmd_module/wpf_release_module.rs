@@ -342,7 +342,6 @@ fn is_safe_status(status: &str) -> bool {
     )
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn wpf_archive_file(
     archive_root: &str,
@@ -467,7 +466,6 @@ pub async fn wpf_archive_file(
     Ok(archived)
 }
 
-#[tauri::command]
 pub async fn wpf_finish_archive_run(
     archive_root: &str,
     server_id: i64,
@@ -504,7 +502,6 @@ pub async fn wpf_finish_archive_run(
     Ok(info)
 }
 
-#[tauri::command]
 pub async fn wpf_pin_archive_run(
     archive_root: &str,
     server_id: i64,
@@ -522,7 +519,6 @@ pub async fn wpf_pin_archive_run(
     Ok(info)
 }
 
-#[tauri::command]
 pub async fn wpf_list_archive_runs(
     archive_root: &str,
     server_id: i64,
@@ -559,7 +555,6 @@ pub async fn wpf_list_archive_runs(
     Ok(runs)
 }
 
-#[tauri::command]
 pub async fn wpf_prune_archive(archive_root: &str) -> Result<PruneReport, String> {
     let root = Path::new(archive_root);
     if !root.exists() {
@@ -1333,7 +1328,6 @@ impl RemoteFileOps for SftpRemoteFileOps<'_> {
     }
 }
 
-#[tauri::command]
 pub async fn wpf_verify_promote(
     server: &str,
     username: &str,

@@ -238,7 +238,7 @@ const onRowDel = (row: RowBackupType) => {
 
 type AutoRestoreDialogHandle = {
   openDialog: (...args: any[]) => void;
-  autoRestore: () => Promise<{ success: boolean; message: string }>;
+  autoRestore: (owner?: import("@/utils/workspaceLease").WorkspaceOwner) => Promise<{ success: boolean; message: string }>;
 };
 
 const normalizeMcpBackup = (raw: Record<string, any>): RowBackupType => {
@@ -316,7 +316,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
       }
       // 三个还原弹窗的 openDialog 均在 nextTick 内赋值 backupItem / state.ruleForm，必须等待一拍
       await nextTick();
-      const res = await dialogRef.autoRestore();
+      const res = await dialogRef.autoRestore({ ownerKind: "job", ownerRef: String(payload.job_id ?? requestId) });
       success = res.success;
       message = res.message;
       if (success) {

@@ -6,14 +6,31 @@ const { cmdInvokeMock, getTfsByIdMock, getGitByIdMock } = vi.hoisted(() => ({
   getGitByIdMock: vi.fn(),
 }));
 
-vi.mock("@/utils/command", () => ({ cmdInvoke: cmdInvokeMock }));
+const leaseReply = vi.hoisted(() => vi.fn());
+vi.mock("@/utils/command", () => ({
+  cmdInvoke: (command: string, args: unknown) =>
+    command.startsWith("workspace_") ? leaseReply(command, args) : cmdInvokeMock(command, args),
+}));
 vi.mock("@/database/teamFoundationServer/index", () => ({ useTfsDb: () => ({ getTfsById: getTfsByIdMock }) }));
 vi.mock("@/database/git/index", () => ({ useGitDb: () => ({ getGitById: getGitByIdMock }) }));
 
 import { pullLatestCode, isPullLatestEnabled } from "./sourceControl";
 
 describe("sourceControl", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    leaseReply.mockImplementation(async (command: string) => ({
+      code: 0, data: command === "workspace_acquire" ? "00000000-0000-4000-8000-000000000001" : null,
+    }));
+  });
+
+  it("Git 工作区冲突时没有启动分支检查或拉取", async () => {
+    getGitByIdMock.mockResolvedValueOnce({ code: 0, data: { data: { gitPath: "git", gitRepository: "D:/repo" } } });
+    leaseReply.mockResolvedValueOnce({ code: -1, data: "WorkspaceBusy: D:/repo" });
+    await expect(pullLatestCode({ dllMode: "Git", dllModeValue: '{"id":1}' } as RowAppconfigType,
+      { log: vi.fn() })).rejects.toThrow("WorkspaceBusy");
+    expect(cmdInvokeMock).not.toHaveBeenCalled();
+  });
 
   it("isPullLatestEnabled 缺省按开启处理，为 0 时关闭", () => {
     expect(isPullLatestEnabled(null)).toBe(true);

@@ -1,4 +1,4 @@
-import { cmdInvoke } from "@/utils/command";
+import { workspaceInvoke } from "@/utils/workspaceLease";
 import { getRetryArgs, isSettingsLoadFailed } from "@/utils/publishSettings";
 
 /**
@@ -7,6 +7,7 @@ import { getRetryArgs, isSettingsLoadFailed } from "@/utils/publishSettings";
  * 原代码经 cmdInvoke 宽松入参直接透传，null 时 Rust 反序列化失败并返回失败结果——这里保持原行为不变。
  */
 export interface UploadServerFilesArgs {
+  workspaceOperationId?: string;
     localPaths: string[];
     remotePaths: string[];
     username: string | null;
@@ -61,7 +62,7 @@ export async function uploadServerFilesWithRetry(
 
     const onRetry = options?.onRetry;
     const invokeUpload = () =>
-        cmdInvoke("upload_server_files", {
+        workspaceInvoke(args.workspaceOperationId, "upload_server_files", {
             ...args,
             retryCount: 1,
             retryIntervalSecs: 0,

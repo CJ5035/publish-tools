@@ -99,6 +99,7 @@ export const usePublishSchedulerStore = defineStore("publishScheduler", () => {
         projectName: sch.projectName,
         environment: sch.environment,
         isScheduled: true,
+        workspaceOwner: { ownerKind: "schedule", ownerRef: String(sch.id) },
         appconfig: cloneAppconfig(appconfigResult.data.data),
         assemblyOutPath: await resolveAssemblyOutPath(sch.projectId, sch.projectName, sch.environment, logger),
         logger,

@@ -9,3 +9,4 @@ pub mod test_environment;
 pub mod tray;
 pub mod utils;
 pub mod git;
+pub mod workspace;

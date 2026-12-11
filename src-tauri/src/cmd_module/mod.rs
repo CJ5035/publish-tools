@@ -6,3 +6,5 @@ pub mod tfs_module;
 pub mod upload_module;
 pub mod wpf_upgrade_module;
 pub mod wpf_release_module;
+pub mod msbuild_scope;
+pub mod workspace_commands;

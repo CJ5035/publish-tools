@@ -1,4 +1,7 @@
-use super::{config_profile::identifier, ProfileFilter, TestEnvError, TestEnvironmentManager};
+use super::{
+    commands::background, config_profile::identifier, run, ProfileFilter, TestEnvError,
+    TestEnvironmentManager,
+};
 use crate::mcp::{bridge, queue};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo};
@@ -29,7 +32,8 @@ struct OpenConfiguration {
 fn tool_error(error: TestEnvError) -> ErrorData {
     let data = Some(json!({ "code": error.code }));
     match error.code.as_str() {
-        "InvalidProfile" | "InvalidInput" => ErrorData::invalid_params(error.message, data),
+        "InvalidProfile" | "InvalidInput" | "InvalidAccount" | "RunNotFound"
+        | "RequestConflict" | "MissingDependency" => ErrorData::invalid_params(error.message, data),
         _ => ErrorData::internal_error(error.message, data),
     }
 }
@@ -41,8 +45,75 @@ fn window_unavailable() -> ErrorData {
     ))
 }
 
+fn structured(
+    result: Result<impl serde::Serialize, TestEnvError>,
+) -> Result<CallToolResult, ErrorData> {
+    let data = serde_json::to_value(result.map_err(tool_error)?)
+        .map_err(|_| tool_error(TestEnvError::unavailable()))?;
+    Ok(CallToolResult::structured(data))
+}
+
 #[tool_router]
 impl TestEnvHandler {
+    #[tool(description = "受理测试环境启动，使用同一 requestId 和参数可查询原运行")]
+    async fn start_environment(
+        &self,
+        Parameters(request): Parameters<run::StartRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        structured(
+            background(move || app.state::<TestEnvironmentManager>().start(&app, request)).await,
+        )
+    }
+
+    #[tool(description = "按运行编号查询当前状态、阶段和清理结果")]
+    async fn get_status(
+        &self,
+        Parameters(request): Parameters<run::RunRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        structured(
+            background(move || {
+                run::status(
+                    &app.state::<TestEnvironmentManager>().open(&app)?,
+                    &request.run_id,
+                )
+            })
+            .await,
+        )
+    }
+
+    #[tool(description = "按游标读取指定运行的日志，默认 100 条，每页最多 500 条")]
+    async fn get_logs(
+        &self,
+        Parameters(request): Parameters<run::LogsRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        structured(
+            background(move || {
+                run::logs(
+                    &mut app.state::<TestEnvironmentManager>().open(&app)?,
+                    request,
+                )
+            })
+            .await,
+        )
+    }
+
+    #[tool(description = "记录指定测试运行的停止请求，可重复调用并查询进度")]
+    async fn stop_environment(
+        &self,
+        Parameters(request): Parameters<run::RunRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        structured(
+            background(move || {
+                app.state::<TestEnvironmentManager>()
+                    .stop(&app, &request.run_id)
+            })
+            .await,
+        )
+    }
     #[tool(description = "列出未归档的测试环境配置，可按项目和应用环境筛选")]
     async fn list_profiles(
         &self,

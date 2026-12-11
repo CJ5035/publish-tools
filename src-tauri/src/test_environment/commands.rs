@@ -1,6 +1,6 @@
 use super::{
-    config_profile, connector, scan, ProfileDetail, ProfileFilter, ProfileItem, TestEnvError,
-    TestEnvironmentManager,
+    config_profile, connector, mutation, run, scan, ProfileDetail, ProfileFilter, ProfileItem,
+    TestEnvError, TestEnvironmentManager,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -15,12 +15,145 @@ fn decode<T: DeserializeOwned>(request: Value) -> Result<T, TestEnvError> {
     serde_json::from_value(request).map_err(|_| config_profile::invalid_input())
 }
 
-async fn background<T: Send + 'static>(
+pub(super) async fn background<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, TestEnvError> + Send + 'static,
 ) -> Result<T, TestEnvError> {
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|_| TestEnvError::unavailable())?
+}
+
+#[tauri::command]
+pub async fn test_env_start(
+    app: AppHandle,
+    request: Value,
+) -> Result<run::RunSummary, TestEnvError> {
+    let request = decode(request)?;
+    background(move || app.state::<TestEnvironmentManager>().start(&app, request)).await
+}
+
+#[tauri::command]
+pub async fn test_env_status(
+    app: AppHandle,
+    request: Value,
+) -> Result<run::RunSummary, TestEnvError> {
+    let request: run::RunRequest = decode(request)?;
+    background(move || {
+        run::status(
+            &app.state::<TestEnvironmentManager>().open(&app)?,
+            &request.run_id,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_logs(app: AppHandle, request: Value) -> Result<run::LogPage, TestEnvError> {
+    let request = decode(request)?;
+    background(move || {
+        run::logs(
+            &mut app.state::<TestEnvironmentManager>().open(&app)?,
+            request,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_stop(
+    app: AppHandle,
+    request: Value,
+) -> Result<run::RunSummary, TestEnvError> {
+    let request: run::RunRequest = decode(request)?;
+    background(move || {
+        app.state::<TestEnvironmentManager>()
+            .stop(&app, &request.run_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_list_runs(
+    app: AppHandle,
+    request: Value,
+) -> Result<Vec<run::RunSummary>, TestEnvError> {
+    let request: run::ListRequest = decode(request)?;
+    background(move || {
+        run::list(
+            &app.state::<TestEnvironmentManager>().open(&app)?,
+            request.profile_id.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_get_recovery_details(
+    app: AppHandle,
+    request: Value,
+) -> Result<Vec<mutation::RecoveryDetail>, TestEnvError> {
+    let request: run::RunRequest = decode(request)?;
+    background(move || {
+        let manager = app.state::<TestEnvironmentManager>();
+        let db = manager.open(&app)?;
+        let run = run::status(&db, &request.run_id)?;
+        manager.with_recovery(&run.run_id, || mutation::details(&db, &run.run_id))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_retry_recovery(
+    app: AppHandle,
+    request: Value,
+) -> Result<run::RunSummary, TestEnvError> {
+    let request: run::RunRequest = decode(request)?;
+    background(move || {
+        let manager = app.state::<TestEnvironmentManager>();
+        let mut db = manager.open(&app)?;
+        let run = run::status(&db, &request.run_id)?;
+        manager.with_recovery(&run.run_id, || {
+            if matches!(run.status.as_str(), "NeedsAttention" | "Stopping") {
+                manager.complete_cleanup(&mut db, &run.run_id)?;
+            }
+            run::status(&db, &run.run_id)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_keep_current(
+    app: AppHandle,
+    request: Value,
+) -> Result<run::RunSummary, TestEnvError> {
+    let request: mutation::KeepRequest = decode(request)?;
+    background(move || {
+        let manager = app.state::<TestEnvironmentManager>();
+        let mut db = manager.open(&app)?;
+        let id = mutation::run_id(&db, &request.mutation_id)?;
+        manager.with_recovery(&id, || {
+            mutation::keep(&mut db, request)?;
+            manager.settle_cleanup(&mut db, &id)?;
+            run::status(&db, &id)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_save_recovery_copy(
+    app: AppHandle,
+    request: Value,
+) -> Result<(), TestEnvError> {
+    let request: mutation::SaveCopyRequest = decode(request)?;
+    background(move || {
+        let manager = app.state::<TestEnvironmentManager>();
+        let db = manager.open(&app)?;
+        let id = mutation::run_id(&db, &request.mutation_id)?;
+        manager.with_recovery(&id, || mutation::save_copy(&app, &db, request))
+    })
+    .await
 }
 
 #[tauri::command]

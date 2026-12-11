@@ -118,6 +118,8 @@ export interface PublishFileSummary {
 // ===== 发布运行上下文 =====
 export interface PublishSignalLike extends PublishSignal {}
 export interface PublishContext {
+  workspaceOperationId?: string;
+  workspaceOwner?: import('@/utils/workspaceLease').WorkspaceOwner;
   projectId: number | null;
   projectName: string;
   environment: number;

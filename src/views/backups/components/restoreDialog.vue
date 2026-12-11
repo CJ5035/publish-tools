@@ -80,7 +80,8 @@ import { path } from "@tauri-apps/api";
 import { CircleClose } from "@element-plus/icons-vue";
 import _ from "lodash";
 import { useServerDb } from "@/database/servers/index";
-import { cmdInvoke, wrapWinCmd } from "@/utils/command";
+import { acquireWorkspace, finishWorkspace, workspaceInvoke, workspaceScope, type WorkspaceOwner } from "@/utils/workspaceLease";
+import { wrapWinCmd } from "@/utils/command";
 import {
   getDefaultSubObject,
   displayOs,
@@ -130,12 +131,18 @@ const state = reactive<FormDialogType<RowRestoreType>>({
 });
 
 // 还原
-const onRestore = async (): Promise<{ success: boolean; message: string }> => {
+let restoreOperationId: string | undefined;
+let restoring = false;
+const onRestore = async (owner?: WorkspaceOwner): Promise<{ success: boolean; message: string }> => {
   if (!backupItem.value) return { success: false, message: "备份数据未就绪" };
+  if (restoring) return { success: false, message: "正在还原" };
+  restoring = true;
   state.dialog.submitTxt = "还原中";
   // 还原结果
   let restoreResult = true;
   try {
+    const scopes = workspaceScope(`${removeSlash(await path.appLocalDataDir())}/tempUpload`, "write");
+    restoreOperationId = await acquireWorkspace(scopes, undefined, owner?.ownerKind ? owner : undefined);
     // 加载发布设置缓存（供后续服务停止启动 调用点 getRetryArgs 使用）
     await loadPublishSettings();
     onRemoveLogs();
@@ -182,6 +189,12 @@ const onRestore = async (): Promise<{ success: boolean; message: string }> => {
     restoreResult = false;
     printInfoLog(`还原执行异常：${e?.message ?? e}`, "log-error");
   } finally {
+    try {
+      if (restoreOperationId) await finishWorkspace(restoreOperationId, restoreResult ? "completed" : "failed");
+    } finally {
+      restoreOperationId = undefined;
+      restoring = false;
+    }
     state.dialog.submitTxt = "还 原";
   }
   printInfoLog("");
@@ -268,7 +281,7 @@ const restoreRemoteServer = async (
       const skippedFiles = new Array<string>();
       for (let cp = 0; cp < copyBackFileCommands.length; cp++) {
         const copyCommand = copyBackFileCommands[cp];
-        const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
+        const execRemoteCmdResult = await workspaceInvoke(restoreOperationId, "execute_remote_command", {
           username,
           password,
           server,
@@ -368,7 +381,7 @@ const restoreRemoteWpfServer = async (
       } else {
         tempRestoreDirCmd = `mkdir -p ${tempRestoreDir}`;
       }
-      await cmdInvoke("execute_remote_command", {
+      await workspaceInvoke(restoreOperationId, "execute_remote_command", {
         username,
         password,
         server,
@@ -424,7 +437,7 @@ const restoreRemoteWpfServer = async (
             moduleNames.push(bfDir);
           }
           zipCmds.push(zipCmd);
-          await cmdInvoke("execute_remote_command", {
+          await workspaceInvoke(restoreOperationId, "execute_remote_command", {
             username,
             password,
             server,
@@ -482,7 +495,7 @@ const restoreRemoteWpfServer = async (
           }
 
           // 解压
-          const unZipCmdResult = await cmdInvoke("execute_remote_command", {
+          const unZipCmdResult = await workspaceInvoke(restoreOperationId, "execute_remote_command", {
             username,
             password,
             server,
@@ -499,7 +512,7 @@ const restoreRemoteWpfServer = async (
           // 还原文件
           const skippedFiles = new Array<string>();
           for (let cp = 0; cp < copyCmds.length; cp++) {
-            const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
+            const execRemoteCmdResult = await workspaceInvoke(restoreOperationId, "execute_remote_command", {
               username,
               password,
               server,
@@ -533,7 +546,7 @@ const restoreRemoteWpfServer = async (
       zipCmds = [...new Set(zipCmds)];
       for (let z = 0; z < zipCmds.length; z++) {
         const zipCmd = zipCmds[z];
-        const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
+        const execRemoteCmdResult = await workspaceInvoke(restoreOperationId, "execute_remote_command", {
           username,
           password,
           server,
@@ -556,7 +569,7 @@ const restoreRemoteWpfServer = async (
       } else {
         delTempRestoreDirCmd = `rm -rf ${tempRestoreDir}`;
       }
-      const delTempRestoreDirResult = await cmdInvoke("execute_remote_command", {
+      const delTempRestoreDirResult = await workspaceInvoke(restoreOperationId, "execute_remote_command", {
         username,
         password,
         server,
@@ -577,11 +590,11 @@ const restoreRemoteWpfServer = async (
       // 创建一个临时(上传)目录
       const tempUploadPath = removeSlash(`${await path.appLocalDataDir()}`);
       const tempUploadDir = `${tempUploadPath}/tempUpload`;
-      const tempPublishDirExists = await cmdInvoke("exists", {
+      const tempPublishDirExists = await workspaceInvoke(restoreOperationId, "exists", {
         path: tempUploadDir,
       });
       if (tempPublishDirExists.code === 0) {
-        await cmdInvoke("delete_paths", {
+        await workspaceInvoke(restoreOperationId, "delete_paths", {
           paths: [tempUploadDir],
         });
       }
@@ -594,7 +607,7 @@ const restoreRemoteWpfServer = async (
       // 从服务器下载[Manifest.xml]
       let remoteManifestFile = `${pPath}/Manifest.xml`;
       let localManifestFile = `${tempUploadDir}/Manifest.xml`;
-      const downloadServerFileResult = await cmdInvoke("download_server_files", {
+      const downloadServerFileResult = await workspaceInvoke(restoreOperationId, "download_server_files", {
         username,
         password,
         server,
@@ -613,7 +626,7 @@ const restoreRemoteWpfServer = async (
       for (let o = 0; o < moduleNames.length; o++) {
         const dirName = moduleNames[o];
         printInfoLog(`正在更新 ${dirName} 模块版本号.`);
-        const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
+        const upgradePluginsVersionResult = await workspaceInvoke(restoreOperationId, "upgrade_module_version", {
           filePath: localManifestFile,
           moduleName: dirName,
         });
@@ -633,6 +646,7 @@ const restoreRemoteWpfServer = async (
       // 将本地 Manifest.xml 上传到服务器
       printInfoLog("正在将 Manifest.xml 上传到服务器.");
       const uploadManifestFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: restoreOperationId,
         localPaths: [localManifestFile],
         remotePaths: [remoteManifestFile],
         username,
@@ -648,7 +662,7 @@ const restoreRemoteWpfServer = async (
       }
       printInfoLog("已将 Manifest.xml 上传到服务器.", "log-success");
       // 删除 Manifest.xml 文件
-      await cmdInvoke("delete_paths", {
+      await workspaceInvoke(restoreOperationId, "delete_paths", {
         paths: [localManifestFile],
       });
       printInfoLog(`${logPrefix} 还原成功.`);
@@ -671,7 +685,7 @@ const switchWinService = async (
   if (action == "start" && !isStop) return true;
 
   // 使用 sc stop/start 代替 net stop/start，避免 SSH 会话中执行不彻底的问题
-  const switchServerResult = await cmdInvoke("execute_remote_command", {
+  const switchServerResult = await workspaceInvoke(restoreOperationId, "execute_remote_command", {
     username,
     password,
     server,
@@ -708,7 +722,7 @@ const switchDockerService = async (
   serviceName: string,
   action: "stop" | "start"
 ) => {
-  const switchServerResult = await cmdInvoke("execute_remote_command", {
+  const switchServerResult = await workspaceInvoke(restoreOperationId, "execute_remote_command", {
     username,
     password,
     server,
@@ -725,7 +739,7 @@ const isWinServiceStop = async (
   server: string,
   serviceName: string
 ) => {
-  const invokeResult = await cmdInvoke<string>("execute_remote_command", {
+  const invokeResult = await workspaceInvoke<string>(restoreOperationId, "execute_remote_command", {
     username,
     password,
     server,
@@ -773,9 +787,9 @@ const onRemoveLogs = () => {
 
 // 创建目录
 const createDir = async (path: string) => {
-  const pathExists = await cmdInvoke("exists", { path });
+  const pathExists = await workspaceInvoke(restoreOperationId, "exists", { path });
   if (pathExists.code !== 0) {
-    return await cmdInvoke("create_dir", { path });
+    return await workspaceInvoke(restoreOperationId, "create_dir", { path });
   }
   return true;
 };

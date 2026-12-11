@@ -8,6 +8,8 @@
 			<span v-if="testEndpoint?.message" class="test-endpoint-error">{{ testEndpoint.message }}</span>
 			<el-button @click="router.push({ path: '/settings', query: { mcp: 'connection' } })">{{ $t('message.settings.mcpConfigBtn') }}</el-button>
 			<el-button @click="connectorsOpen = true">{{ label('connectors') }}</el-button>
+			<el-button @click="openHistory()">{{ label('runs') }}</el-button>
+			<el-button @click="openHolds">{{ label('workspaceHolds') }}</el-button>
 		</div>
 		<div class="test-environment-toolbar">
 			<el-select v-model="filter.projectId" clearable filterable :placeholder="label('project')" :aria-label="label('project')"
@@ -33,12 +35,96 @@
 			<el-table-column :label="label('missingFields')" min-width="185">
 				<template #default="{ row }">{{ row.missingFields.join(' · ') || '—' }}</template>
 			</el-table-column>
-			<el-table-column width="115">
+			<el-table-column :label="label('runStatus')" min-width="105">
+				<template #default="{ row }">{{ row.lastStatus ? label(`statuses.${row.lastStatus}`) : '—' }}</template>
+			</el-table-column>
+			<el-table-column min-width="180">
 				<template #default="{ row }">
 					<el-button link type="primary" :disabled="busy" @click="openProfile(row.profileId)">{{ label('edit') }}</el-button>
+					<el-button link type="primary" :disabled="runBusy" @click="prepareStart(row.profileId)">{{ label('startRun') }}</el-button>
+					<el-button link @click="openHistory(row.profileId)">{{ label('runs') }}</el-button>
 				</template>
 			</el-table-column>
 		</el-table>
+
+		<el-dialog v-model="runsOpen" :title="label('runs')" width="min(920px, 96vw)">
+			<el-alert v-if="runForm" :title="label('driverAvailability')" type="info" :closable="false" />
+			<el-form v-if="runForm" label-position="top" class="run-start-form" :disabled="runBusy">
+				<el-form-item :label="label('components')">
+					<el-checkbox-group v-model="runForm.components">
+						<el-checkbox v-for="component in components" :key="component" :value="component">{{ component }}</el-checkbox>
+					</el-checkbox-group>
+				</el-form-item>
+				<el-form-item v-if="runForm.components.includes('WebClient')" :label="label('mode')">
+					<el-select v-model="runForm.webClientMode" clearable>
+						<el-option label="Local" value="Local" /><el-option label="Remote" value="Remote" />
+					</el-select>
+				</el-form-item>
+				<el-form-item v-if="runForm.components.includes('PDA') && runPdaAliases.length" :label="label('alias')">
+					<el-select v-model="runForm.pdaAccountAlias" clearable>
+						<el-option v-for="alias in runPdaAliases" :key="alias" :label="alias" :value="alias" />
+					</el-select>
+				</el-form-item>
+				<el-button type="primary" :loading="runBusy" :disabled="!runForm.components.length" @click="submitRun(false)">{{ label('startRun') }}</el-button>
+			</el-form>
+			<div class="test-environment-toolbar">
+				<el-button v-if="pendingStart" :loading="runBusy" @click="submitRun(true)">{{ label('retryStart') }}</el-button>
+				<el-button :loading="runBusy" @click="updateRuns">{{ label('refreshRuns') }}</el-button>
+			</div>
+			<el-alert v-if="runError" :title="runError" type="error" :closable="false" />
+			<el-table :data="runs" :max-height="260" highlight-current-row row-key="runId" :current-row-key="selectedRun?.runId"
+				@row-click="selectRun">
+				<el-table-column :label="label('runId')" prop="runId" min-width="180" show-overflow-tooltip />
+				<el-table-column :label="label('runStatus')" min-width="110">
+					<template #default="{ row }">{{ label(`statuses.${row.status}`) }}</template>
+				</el-table-column>
+				<el-table-column :label="label('components')" min-width="130">
+					<template #default="{ row }">{{ row.components.join(' · ') }}</template>
+				</el-table-column>
+				<el-table-column :label="label('runUpdated')" width="180">
+					<template #default="{ row }">{{ new Date(row.updatedUtc).toLocaleString() }}</template>
+				</el-table-column>
+			</el-table>
+			<section v-if="selectedRun" class="run-details">
+				<div class="test-environment-toolbar">
+					<strong>{{ label(`statuses.${selectedRun.status}`) }}</strong>
+					<span>{{ selectedRun.stage }} · {{ selectedRun.cleanup }}</span>
+					<el-button v-if="running(selectedRun)" :loading="runBusy" @click="runAction(() => testEnvironmentDb.stop(selectedRun!.runId))">{{ label('stopRun') }}</el-button>
+					<el-button v-if="selectedRun.status === 'NeedsAttention' || selectedRun.status === 'Stopping'" :loading="runBusy"
+						@click="runAction(() => testEnvironmentDb.retryRecovery(selectedRun!.runId))">{{ label('retryRecovery') }}</el-button>
+				</div>
+				<el-alert v-if="selectedRun.error" :title="`${selectedRun.error.code} · ${selectedRun.error.message}`" type="warning" :closable="false" />
+				<ul v-if="recoveries.length" class="recovery-list">
+					<li v-for="item in recoveries" :key="item.mutationId">
+						<strong>{{ item.displayPath }}</strong>
+						<span>{{ item.phase }} · {{ item.currentHash || label(item.currentExists === false ? 'fileMissing' : 'fileUnverified') }}</span>
+						<div v-if="item.phase === 'Conflict'">
+							<el-button :disabled="runBusy || item.currentExists === null" @click="keepCurrent(item)">{{ label('keepCurrent') }}</el-button>
+							<el-button v-if="item.originalExists" :disabled="runBusy" @click="saveOriginal(item)">{{ label('saveOriginal') }}</el-button>
+						</div>
+					</li>
+				</ul>
+				<ul v-if="runLogs.length" class="run-log">
+					<li v-for="entry in runLogs" :key="entry.seq">{{ new Date(entry.createdUtc).toLocaleTimeString() }} · {{ entry.code }} · {{ entry.message }}</li>
+				</ul>
+				<el-button v-if="hasMoreLogs" @click="loadRunDetails">{{ label('moreLogs') }}</el-button>
+			</section>
+		</el-dialog>
+
+		<el-dialog v-model="holdsOpen" :title="label('workspaceHolds')" width="min(900px, 96vw)">
+			<el-alert v-if="holdsError" :title="holdsError" type="error" :closable="false" />
+			<el-button @click="loadHolds">{{ label('refreshRuns') }}</el-button>
+			<el-table :data="holds" :max-height="415">
+				<el-table-column :label="label('workspaceOwner')" width="180" show-overflow-tooltip>
+					<template #default="{ row }">{{ row.ownerKind }} · {{ row.ownerRef }}</template>
+				</el-table-column>
+				<el-table-column :label="label('workspacePath')" prop="displayPath" min-width="200" show-overflow-tooltip />
+				<el-table-column :label="label('runStatus')" width="147" prop="ownerState" />
+				<el-table-column width="128">
+					<template #default="{ row }"><el-button v-if="row.canConfirm" link @click="confirmHold(row)">{{ label('confirmHold') }}</el-button></template>
+				</el-table-column>
+			</el-table>
+		</el-dialog>
 
 		<el-card v-if="editor" class="test-environment-editor" shadow="never">
 			<template #header>
@@ -180,7 +266,7 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import { db } from '@/database/sqlite';
 import { useAppconfigDb } from '@/database/appconfig';
 import { useProjectDb } from '@/database/project';
@@ -191,6 +277,7 @@ import { displayEnvironment } from '@/utils/other';
 import type {
 	Account, Component, ConnectorItem, Environment, HostChoice, ProfileConfig, ProfileDetail, ProfileDraft, ProfileFilter,
 	ProfileItem, ScannedHost, ScanResult, SecretChange,
+	RecoveryDetail, RunLog, RunSummary, StartRequest, WorkspaceHold,
 } from '@/types/testEnvironment';
 import BackendFields from './BackendFields.vue';
 import ConnectorDialog from './ConnectorDialog.vue';
@@ -225,6 +312,29 @@ const scanningCsharp = ref(false);
 const scanningPda = ref(false);
 const pdaScriptSelected = ref(false);
 const publishCandidates = ref<{ label: string; path: string }[]>([]);
+const runsOpen = ref(false);
+const runBusy = ref(false);
+const runError = ref('');
+const runProfileFilter = ref<string>();
+const runForm = ref<Omit<StartRequest, 'requestId'>>();
+const runPdaAliases = ref<string[]>([]);
+const runs = ref<RunSummary[]>([]);
+const selectedRun = ref<RunSummary>();
+const recoveries = ref<RecoveryDetail[]>([]);
+const runLogs = ref<RunLog[]>([]);
+const hasMoreLogs = ref(false);
+const pendingKey = 'smom.testEnvironment.pendingStart';
+const pendingStart = ref<StartRequest>();
+const holdsOpen = ref(false);
+const holds = ref<WorkspaceHold[]>([]);
+const holdsError = ref('');
+let nextCursor = 0;
+let loadingRunDetails = false;
+let runsRefresh: number | undefined;
+try {
+	const stored = sessionStorage.getItem(pendingKey);
+	if (stored) pendingStart.value = JSON.parse(stored);
+} catch { /* A storage-disabled WebView can still retry while the page is open. */ }
 let listRequest = 0;
 let editorRequest = 0;
 let csharpRequest = 0;
@@ -243,6 +353,154 @@ const databaseConnectors = computed(() => connectors.value.filter((item) => item
 const tfsConnectors = computed(() => connectors.value.filter((item) => item.kind === 'tfs-mcp'));
 
 watch(() => [editor.value?.projectId, editor.value?.environment], () => { publishCandidates.value = []; });
+
+function running(run: RunSummary) {
+	return !['Stopped', 'Failed', 'NeedsAttention'].includes(run.status);
+}
+
+const runErrorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+async function updateRuns() {
+	const filter = runProfileFilter.value;
+	try {
+		const rows = await testEnvironmentDb.runs(filter);
+		if (filter === runProfileFilter.value) runs.value = rows;
+	} catch (error) { runError.value = runErrorText(error); }
+	await loadRunDetails();
+}
+
+async function loadRunDetails() {
+	const id = selectedRun.value?.runId;
+	if (!id || loadingRunDetails) return;
+	loadingRunDetails = true;
+	try {
+		const [state, page] = await Promise.all([testEnvironmentDb.status(id), testEnvironmentDb.logs(id, nextCursor)]);
+		if (id !== selectedRun.value?.runId) return;
+		selectedRun.value = state;
+		runLogs.value.push(...page.items);
+		nextCursor = page.nextCursor;
+		hasMoreLogs.value = page.items.length === 100;
+		const recovery = state.status === 'NeedsAttention' ? await testEnvironmentDb.recovery(id) : [];
+		if (id === selectedRun.value?.runId) recoveries.value = recovery;
+	} catch (error) { runError.value = runErrorText(error); }
+	finally { loadingRunDetails = false; }
+}
+
+async function selectRun(run?: RunSummary) {
+	if (run?.runId !== selectedRun.value?.runId) {
+		runLogs.value = [];
+		recoveries.value = [];
+		hasMoreLogs.value = false;
+		nextCursor = 0;
+	}
+	selectedRun.value = run;
+	await loadRunDetails();
+}
+
+async function openHistory(profileId?: string) {
+	runForm.value = undefined;
+	runProfileFilter.value = profileId;
+	runError.value = '';
+	await selectRun();
+	runsOpen.value = true;
+	await updateRuns();
+}
+
+async function prepareStart(profileId: string) {
+	runBusy.value = true;
+	try {
+		const { config } = await testEnvironmentDb.get(profileId);
+		await openHistory(profileId);
+		runPdaAliases.value = config.pda?.accounts.map((account) => account.alias.trim()).filter(Boolean) ?? [];
+		runForm.value = {
+			profileId, components: [...config.components], webClientMode: config.web?.mode,
+			pdaAccountAlias: runPdaAliases.value.length === 1 ? runPdaAliases.value[0] : undefined,
+		};
+	} catch (error) { ElMessage.error(runErrorText(error)); }
+	finally { runBusy.value = false; }
+}
+
+async function submitRun(retry: boolean) {
+	const form = runForm.value;
+	if (!retry && !form) return;
+	const request = retry ? pendingStart.value : {
+		profileId: form!.profileId, requestId: crypto.randomUUID(),
+		components: components.filter((component) => form!.components.includes(component)),
+		webClientMode: form!.components.includes('WebClient') ? form!.webClientMode || undefined : undefined,
+		pdaAccountAlias: form!.components.includes('PDA') ? form!.pdaAccountAlias?.trim() || undefined : undefined,
+	};
+	if (!request) return;
+	pendingStart.value = request;
+	try { sessionStorage.setItem(pendingKey, JSON.stringify(request)); } catch { /* Keep the in-memory request. */ }
+	await runAction(async () => {
+		const accepted = await testEnvironmentDb.start(request);
+		pendingStart.value = undefined;
+		try { sessionStorage.removeItem(pendingKey); } catch { /* The request remains idempotent. */ }
+		runProfileFilter.value = request.profileId;
+		runForm.value = undefined;
+		return accepted;
+	});
+}
+
+async function runAction(action: () => Promise<RunSummary>) {
+	runBusy.value = true;
+	runError.value = '';
+	try {
+		await selectRun(await action());
+		await updateRuns();
+		await refreshProfiles();
+	} catch (error) { runError.value = runErrorText(error); }
+	finally { runBusy.value = false; }
+}
+
+async function keepCurrent(item: RecoveryDetail) {
+	try { await ElMessageBox.confirm(item.displayPath, label('keepCurrent'), { type: 'warning' }); }
+	catch { return; }
+	await runAction(() => testEnvironmentDb.keepCurrent({
+		mutationId: item.mutationId, decisionRev: item.decisionRev, currentExists: item.currentExists,
+		currentIdentity: item.currentIdentity, currentHash: item.currentHash,
+	}));
+}
+
+async function saveOriginal(item: RecoveryDetail) {
+	try {
+		const destination = await save({ title: label('saveOriginal') });
+		if (destination) await testEnvironmentDb.saveRecoveryCopy(item.mutationId, destination);
+	} catch (error) { runError.value = runErrorText(error); }
+}
+
+async function loadHolds() {
+	holdsError.value = '';
+	try { holds.value = await testEnvironmentDb.workspaceHolds(); }
+	catch (error) { holdsError.value = runErrorText(error); }
+}
+
+function openHolds() {
+	holdsOpen.value = true;
+	void loadHolds();
+}
+
+async function confirmHold(hold: WorkspaceHold) {
+	let resolution: string;
+	try {
+		const result = await ElMessageBox.prompt(label('confirmHoldEvidence'), label('confirmHold'), {
+			inputValidator: (value) => !!value?.trim(), type: 'warning',
+		});
+		resolution = result.value.trim();
+	} catch { return; }
+	try {
+		await testEnvironmentDb.confirmWorkspace(hold.operationId, hold.appInstance, resolution);
+		await loadHolds();
+	} catch (error) { holdsError.value = runErrorText(error); }
+}
+
+watch(runsOpen, (open) => {
+	if (runsRefresh !== undefined) window.clearInterval(runsRefresh);
+	runsRefresh = open ? window.setInterval(() => {
+		if (!runBusy.value && selectedRun.value && running(selectedRun.value)) void updateRuns();
+	}, 1500) : undefined;
+});
+onUnmounted(() => window.clearInterval(runsRefresh));
 
 function uniqueOptions(values: string[], current?: string) {
 	return Array.from(new Set(current ? [...values, current] : values));
@@ -646,4 +904,10 @@ watch(() => [route.query.openRequest, route.query.profileId], async ([requestId,
 .account-fields { align-items: center; }
 .publish-candidates { padding-left: 22px; overflow-wrap: anywhere; }
 .test-environment-editor :deep(.el-alert) { margin-bottom: 8px; }
+.run-start-form, .run-details { margin-top: 12px; }
+.run-details .el-alert { margin: 8px 0; }
+.run-log, .recovery-list { padding-left: 22px; overflow-wrap: anywhere; }
+.run-log { max-height: 220px; overflow-y: auto; }
+.recovery-list li { margin-bottom: 12px; }
+.recovery-list span { display: block; margin: 4px 0; }
 </style>

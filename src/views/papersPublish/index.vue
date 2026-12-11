@@ -142,7 +142,8 @@ import { useBackupDb } from "@/database/backups/index";
 import { formatDate } from "@/utils/formatTime";
 import { CircleClose } from "@element-plus/icons-vue";
 import { Promotion, VideoPause, VideoPlay, Close } from "@element-plus/icons-vue";
-import { cmdInvoke } from "@/utils/command";
+import { acquireWorkspace, finishWorkspace, workspaceInvoke, workspaceScope, type WorkspaceOutcome } from "@/utils/workspaceLease";
+import { onBeforeUnmount } from "vue";
 import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
 import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
 import { removeSlash, displayEnvironment, displayOs, aesDecrypt } from "@/utils/other";
@@ -222,75 +223,119 @@ const papersPublishDir = async () => {
 };
 
 // 选择发布文件
+let selectionId: string | undefined;
+let selectionBusy = false;
+let selectionClosed = false;
+let selectionReady = false;
+async function releaseSelection(outcome: WorkspaceOutcome) {
+  selectionReady = false;
+  const id = selectionId;
+  if (!id) return;
+  const result = await workspaceInvoke(id, "delete_paths", { paths: [await papersPublishDir()] });
+  if (result.code !== 0) throw new Error(String(result.data));
+  await finishWorkspace(id, outcome);
+  selectionId = undefined;
+  localPublishConfig.value = undefined;
+  remotePublishConfig.value = undefined;
+  for (const key of Object.keys(publishConfig)) delete publishConfig[key];
+}
+onBeforeUnmount(() => {
+  selectionClosed = true;
+  if (!selectionBusy && !publishItem.value.loading) void releaseSelection("failed").catch(console.error);
+});
 const onSelectPublishFile = async () => {
   if (publishItem.value.loading) {
     ElMessage.info(`发布中，请稍后重试！`);
     return;
   }
-  const selSmomFileResult = await open({
-    multiple: false,
-    filters: [
-      {
-        name: "SMOM发布文件",
-        extensions: ["smom"],
-      },
-    ],
-  });
-  if (!selSmomFileResult) {
-    console.warn("选择[SMOM发布文件]已取消！");
-    return;
-  }
+  if (selectionBusy) return;
+  selectionBusy = true;
+  let parsed = false;
+  let acquired = false;
+  try {
+    const selSmomFileResult = await open({
+      multiple: false,
+      filters: [
+        {
+          name: "SMOM发布文件",
+          extensions: ["smom"],
+        },
+      ],
+    });
+    if (!selSmomFileResult) {
+      await releaseSelection("completed");
+      console.warn("选择[SMOM发布文件]已取消！");
+      return;
+    }
 
-  publishItem.value.loading = true;
-  publishItem.value.loadingText = "解析中";
+    publishItem.value.loading = true;
+    publishItem.value.loadingText = "解析中";
 
-  // 创建一个临时操作目录
-  const mPublishDir = await papersPublishDir();
-  let createTempPathResult = await createDir(mPublishDir);
-  if (!createTempPathResult) {
-    ElMessage.error(`创建临时文件发布目录失败：${mPublishDir}`);
-    publishItem.value.loading = false;
-    return;
-  }
-
-  // 解压SMOM发布文件
-  const smomPublishFile = removeSlash(String(selSmomFileResult));
-  const smomUnzipResult = await cmdInvoke("un_zip", {
-    filePaths: [smomPublishFile],
-    destination: mPublishDir,
-  });
-  if (smomUnzipResult.code !== 0) {
-    ElMessage.error(`解析[SMOM发布文件]失败：${smomUnzipResult.data}`);
-    publishItem.value.loading = false;
-    return;
-  }
-
-  // 读取SMOM发布文件中的配置文件
-  const filePath = `${mPublishDir}/publish.config.json`;
-  const readResult = await cmdInvoke("read_content_to_file", {
-    filePath,
-  });
-  if (readResult.code !== 0) {
-    ElMessage.error(`读取SMOM配置文件失败：${readResult.data}`);
-    publishItem.value.loading = false;
-    return;
-  }
-  let readPublishConfig = JSON.parse(readResult.data);
-  Object.assign(publishConfig, readPublishConfig);
-  switch (readPublishConfig.publishMode) {
-    case 0: // 远程发布
-      remotePublishConfig.value = readPublishConfig as RemotePublishType;
-      break;
-    case 1: // 本机发布
-      localPublishConfig.value = readPublishConfig as LocalPublishType;
-      break;
-    default:
-      ElMessage.error("SMOM配置文件异常，未解析到发布方式，请检查！");
+    // 创建一个临时操作目录
+    const mPublishDir = await papersPublishDir();
+    await releaseSelection("completed");
+    if (selectionClosed) return;
+    selectionId = await acquireWorkspace([
+      ...workspaceScope(String(selSmomFileResult), "read"), ...workspaceScope(mPublishDir, "write"),
+    ]);
+    acquired = true;
+    let createTempPathResult = await createDir(mPublishDir);
+    if (createTempPathResult.code !== 0) {
+      ElMessage.error(`创建临时文件发布目录失败：${mPublishDir}`);
       publishItem.value.loading = false;
       return;
+    }
+
+    // 解压SMOM发布文件
+    const smomPublishFile = removeSlash(String(selSmomFileResult));
+    const smomUnzipResult = await workspaceInvoke(selectionId, "un_zip", {
+      filePaths: [smomPublishFile],
+      destination: mPublishDir,
+    });
+    if (smomUnzipResult.code !== 0) {
+      ElMessage.error(`解析[SMOM发布文件]失败：${smomUnzipResult.data}`);
+      publishItem.value.loading = false;
+      return;
+    }
+
+    // 读取SMOM发布文件中的配置文件
+    const filePath = `${mPublishDir}/publish.config.json`;
+    const readResult = await workspaceInvoke(selectionId, "read_content_to_file", {
+      filePath,
+    });
+    if (readResult.code !== 0) {
+      ElMessage.error(`读取SMOM配置文件失败：${readResult.data}`);
+      publishItem.value.loading = false;
+      return;
+    }
+    let readPublishConfig = JSON.parse(readResult.data);
+    Object.assign(publishConfig, readPublishConfig);
+    switch (readPublishConfig.publishMode) {
+      case 0: // 远程发布
+        remotePublishConfig.value = readPublishConfig as RemotePublishType;
+        break;
+      case 1: // 本机发布
+        localPublishConfig.value = readPublishConfig as LocalPublishType;
+        break;
+      default:
+        ElMessage.error("SMOM配置文件异常，未解析到发布方式，请检查！");
+        publishItem.value.loading = false;
+        return;
+    }
+    ElMessage.success("解析[SMOM发布文件]成功！");
+    publishItem.value.loading = false;
+    parsed = true;
+    selectionReady = true;
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    try {
+      if (acquired && (!parsed || selectionClosed)) await releaseSelection("failed");
+    } finally {
+      publishItem.value.loading = false;
+      selectionBusy = false;
+    }
   }
-  ElMessage.success("解析[SMOM发布文件]成功！");
-  publishItem.value.loading = false;
 };
 
 // 发布
@@ -299,53 +344,69 @@ const onPublish = async () => {
     ElMessage.info(`发布中，请稍等！`);
     return;
   }
-  // 重置信号量
-  publishItem.value.stopped = false;
-  publishItem.value.paused = false;
-  publishItem.value.resumeResolve = null;
-  publishItem.value.loading = true;
-  publishItem.value.loadingText = "发布中";
-  // 加载发布设置缓存（供后续 copy_path / 服务停止启动 调用点 getRetryArgs 使用）
-  await loadPublishSettings();
-  onRemoveLogs();
-  initLogs();
-  printInfoLog("");
-  const serviceNames = ["WebApiHost", "ScheduleServer", "WebClient", "SpcMonitor", "WpfClient"].filter(
-    (s) => {
-      const cfg = (publishConfig as any)[s];
-      return Array.isArray(cfg) ? cfg.length > 0 : !_.isEmpty(cfg);
-    }
-  );
-  deployRecorder = await createDeployRecorder({
-    source: "papersPublish",
-    projectName: publishConfig.projectName,
-    environment: Number(publishConfig.environment),
-    selectedServices: serviceNames,
-  });
+  if (selectionBusy || !selectionId || !selectionReady) return;
+  selectionBusy = true;
+  let succeeded = false;
   try {
+    const form = localPublishConfig.value;
+    if (publishConfig.publishMode === 1 && form) {
+      const items = [form.webApiHost, form.scheduleServer, form.webClient, form.spcMonitor]
+        .flatMap((server) => server?.serverConfigs ?? []);
+      const scopes = [...items, form.wpfClient].flatMap((item) => {
+        const dest = item?.publishPath;
+        if (!dest) return [];
+        const backup = publishConfig.backupBasePath || removeSlash(dest).replace(/\/[^/]+$/, "/Backups");
+        return [...workspaceScope(dest, "write"), ...(publishConfig.isBackup == 1 ? workspaceScope(backup, "write") : [])];
+      });
+      if (scopes.length) await acquireWorkspace(scopes, selectionId);
+    }
+    // 重置信号量
+    publishItem.value.stopped = false;
+    publishItem.value.paused = false;
+    publishItem.value.resumeResolve = null;
+    publishItem.value.loading = true;
+    publishItem.value.loadingText = "发布中";
+    // 加载发布设置缓存（供后续 copy_path / 服务停止启动 调用点 getRetryArgs 使用）
+    await loadPublishSettings();
+    onRemoveLogs();
+    initLogs();
+    printInfoLog("");
+    const serviceNames = ["WebApiHost", "ScheduleServer", "WebClient", "SpcMonitor", "WpfClient"].filter(
+      (s) => {
+        const cfg = (publishConfig as any)[s];
+        return Array.isArray(cfg) ? cfg.length > 0 : !_.isEmpty(cfg);
+      }
+    );
+    deployRecorder = await createDeployRecorder({
+      source: "papersPublish",
+      projectName: publishConfig.projectName,
+      environment: Number(publishConfig.environment),
+      selectedServices: serviceNames,
+    });
     switch (publishConfig.publishMode) {
       case 0: // 远程发布
-        await remoteServerPublish();
+        succeeded = (await remoteServerPublish()) !== false;
         break;
       case 1: // 本机发布
-        await localServerPublish();
+        succeeded = (await localServerPublish()) !== false;
         break;
       default:
         ElMessage.error("SMOM配置文件异常，请检查！");
         break;
     }
-  } catch (e: any) {
-    if (e?.message === "PUBLISH_STOPPED") {
-      printInfoLog("发布已停止.", "log-warning");
-    }
+  } catch (error) {
+    printInfoLog(String(error), "log-error");
   } finally {
-    await deployRecorder?.finish();
-    publishItem.value.loading = false;
-    publishItem.value.loadingText = "发布中";
-    const delPapersPublishDirPath = await papersPublishDir();
-    await cmdInvoke("delete_paths", {
-      paths: [delPapersPublishDirPath],
-    });
+    try {
+      await deployRecorder?.finish();
+    } finally {
+      try {
+        await releaseSelection(succeeded ? "completed" : "failed");
+      } finally {
+        selectionBusy = false;
+        publishItem.value.loading = false;
+      }
+    }
   }
 };
 
@@ -476,7 +537,7 @@ const localPublishWpfServer = async (
     const remoteFileName = remoteFile.substring(subStartIndex + 1);
     const localFile = `${wpfPublishDir}/${remoteFileName}`;
     localFiles.push(localFile);
-    const copyServerFileResult = await cmdInvoke("copy_path", {
+    const copyServerFileResult = await workspaceInvoke(selectionId, "copy_path", {
       source: remoteFile,
       destination: localFile,
       ...getRetryArgs("copy"),
@@ -504,7 +565,7 @@ const localPublishWpfServer = async (
     if (isNewVersion && (fileName === "Plugins.zip" || fileName === "Lib.zip")) {
       unzipPath = `${unzipPath}/${fileName.replace(".zip", "")}`;
     }
-    const unzipResult = await cmdInvoke("un_zip", {
+    const unzipResult = await workspaceInvoke(selectionId, "un_zip", {
       filePaths: [localFile],
       destination: unzipPath,
     });
@@ -516,7 +577,7 @@ const localPublishWpfServer = async (
     printInfoLog(`解压 ${fileName} 成功.`, "log-success");
 
     // 将压缩文件删除
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(selectionId, "delete_paths", {
       paths: [localFile],
     });
 
@@ -525,7 +586,7 @@ const localPublishWpfServer = async (
     if (dirName == "Plugins" || dirName == "Lib") {
       const sourcePluginsPath = `${removeSlash(mPublishDir)}/${serverName}/Plugins`;
       const destinationPluginsPath = `${removeSlash(wpfPublishDir)}/Plugins`;
-      const copyPluginsResult = await cmdInvoke("copy_path", {
+      const copyPluginsResult = await workspaceInvoke(selectionId, "copy_path", {
         source: sourcePluginsPath,
         destination: destinationPluginsPath,
         ...getRetryArgs("copy"),
@@ -536,7 +597,7 @@ const localPublishWpfServer = async (
       }
 
       // 重新打包压缩
-      const compressePluginsResult = await cmdInvoke("zip_dir", {
+      const compressePluginsResult = await workspaceInvoke(selectionId, "zip_dir", {
         srcDir: destinationPluginsPath,
         dstFile: `${removeSlash(wpfPublishDir)}/${dirName}.zip`,
       });
@@ -552,7 +613,7 @@ const localPublishWpfServer = async (
       printInfoLog(
         `正在将 Plugins.zip 文件复制到 ${serverName.replace("服务器", "")} 服务器.`
       );
-      const copyPluginsFileResult = await cmdInvoke("copy_path", {
+      const copyPluginsFileResult = await workspaceInvoke(selectionId, "copy_path", {
         source: `${removeSlash(wpfPublishDir)}/Plugins.zip`,
         destination: `${removeSlash(publishServer.publishPath)}/Plugins.zip`,
         ...getRetryArgs("copy"),
@@ -568,7 +629,7 @@ const localPublishWpfServer = async (
     } else {
       let sourcePath = `${removeSlash(mPublishDir)}/${serverName}/${dirName}`;
       let destinationPath = `${removeSlash(wpfPublishDir)}/${dirName}`;
-      const copyResult = await cmdInvoke("copy_path", {
+      const copyResult = await workspaceInvoke(selectionId, "copy_path", {
         source: sourcePath,
         destination: destinationPath,
         ...getRetryArgs("copy"),
@@ -582,7 +643,7 @@ const localPublishWpfServer = async (
       printInfoLog(
         `正在将 ${dirName}.zip 文件复制到 ${serverName?.replace("服务器", "")}服务器.`
       );
-      const compresseResult = await cmdInvoke("compress_zip", {
+      const compresseResult = await workspaceInvoke(selectionId, "compress_zip", {
         filePaths: [destinationPath],
         dstFile: `${removeSlash(wpfPublishDir)}/${dirName}.zip`,
       });
@@ -592,7 +653,7 @@ const localPublishWpfServer = async (
       }
 
       // 压缩成功后重新复制到服务器
-      const copyFileResult = await cmdInvoke("copy_path", {
+      const copyFileResult = await workspaceInvoke(selectionId, "copy_path", {
         source: `${removeSlash(wpfPublishDir)}/${dirName}.zip`,
         destination: `${removeSlash(publishServer.publishPath)}/${dirName}.zip`,
         ...getRetryArgs("copy"),
@@ -611,7 +672,7 @@ const localPublishWpfServer = async (
     printInfoLog(`正在更新 ${dirName}.zip 版本号.`);
     const localManifestFile =
       removeSlash(localFile.substring(0, lastIndex + 1)) + "/Manifest.xml";
-    const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
+    const upgradePluginsVersionResult = await workspaceInvoke(selectionId, "upgrade_module_version", {
       filePath: localManifestFile,
       moduleName: dirName,
     });
@@ -629,7 +690,7 @@ const localPublishWpfServer = async (
 
     // 将本机 Manifest.xml 上传到服务器
     const remoteManifestPath = `${removeSlash(publishServer.publishPath)}/Manifest.xml`;
-    const copyManifestFileResult = await cmdInvoke("copy_path", {
+    const copyManifestFileResult = await workspaceInvoke(selectionId, "copy_path", {
       source: localManifestFile,
       destination: remoteManifestPath,
       ...getRetryArgs("copy"),
@@ -645,7 +706,7 @@ const localPublishWpfServer = async (
   }
 
   // 发布成功，删除临时文件
-  await cmdInvoke("delete_paths", {
+  await workspaceInvoke(selectionId, "delete_paths", {
     paths: [wpfPublishDir],
   });
 
@@ -715,7 +776,7 @@ const localPublishServer = async (
 
       const tempPublishFile = `${mPublishDir}/${serverName}/${publishFile}`;
       const toPublishFile = `${removeSlash(serverConfig.publishPath)}/${publishFile}`;
-      const uploadServerFileResult = await cmdInvoke("copy_path", {
+      const uploadServerFileResult = await workspaceInvoke(selectionId, "copy_path", {
         source: tempPublishFile,
         destination: toPublishFile,
         ...getRetryArgs("copy"),
@@ -772,7 +833,7 @@ const switchLocalDockerService = async (
   serviceName: string,
   action: "stop" | "start"
 ) => {
-  const switchServerResult = await cmdInvoke("execute_local_command", {
+  const switchServerResult = await workspaceInvoke(selectionId, "execute_local_command", {
     command: "docker",
     args: [action, serviceName],
   });
@@ -785,7 +846,7 @@ const switchLocalWinService = async (serviceName: string, action: "stop" | "star
   const isStop = await isLocalWinServiceStop(serviceName);
   if (action == "stop" && isStop) return true;
   if (action == "start" && !isStop) return true;
-  const switchServerResult = await cmdInvoke("execute_local_command", {
+  const switchServerResult = await workspaceInvoke(selectionId, "execute_local_command", {
     command: "net",
     args: [action, serviceName],
     ...getRetryArgs("serviceStop"),
@@ -796,7 +857,7 @@ const switchLocalWinService = async (serviceName: string, action: "stop" | "star
 
 // [本机]验证[Windows]服务是否已关闭
 const isLocalWinServiceStop = async (serviceName: string) => {
-  const invokeResult = await cmdInvoke<string>("execute_local_command", {
+  const invokeResult = await workspaceInvoke<string>(selectionId, "execute_local_command", {
     command: "sc",
     args: ["query", serviceName],
   });
@@ -998,7 +1059,7 @@ const localPublishServerBackup = async (
     const backupPath = getBackupPath(serverConfig.publishPath, currentDate, backupBasePath);
 
     // 创建备份目录
-    const execCreateDirCmdResult = await cmdInvoke("create_dir", {
+    const execCreateDirCmdResult = await workspaceInvoke(selectionId, "create_dir", {
       path: backupPath,
     });
     if (execCreateDirCmdResult.code !== 0) {
@@ -1019,7 +1080,7 @@ const localPublishServerBackup = async (
       const backFile = serverConfig.publishFiles[bk];
       const pPath = `${removeSlash(serverConfig.publishPath)}/${backFile}`;
       const bPath = `${removeSlash(backupPath)}/${backFile}`;
-      const execCopyResult = await cmdInvoke("copy_path", {
+      const execCopyResult = await workspaceInvoke(selectionId, "copy_path", {
         source: pPath,
         destination: bPath,
         ...getRetryArgs("copy"),
@@ -1084,7 +1145,7 @@ const localPublishWpfBackup = async (
     const pFile = publishServer.publishFiles[i];
 
     // 创建备份目录
-    const execCreateDirResult = await cmdInvoke("create_dir", {
+    const execCreateDirResult = await workspaceInvoke(selectionId, "create_dir", {
       path: `${backupPath}/${pFile.dirName}`,
     });
     if (execCreateDirResult.code !== 0) {
@@ -1108,7 +1169,7 @@ const localPublishWpfBackup = async (
       createDirPath = `${removeSlash(cacheDir)}/${pFile.dirName}`;
     }
 
-    const execCreatecacheDirResult = await cmdInvoke("create_dir", {
+    const execCreatecacheDirResult = await workspaceInvoke(selectionId, "create_dir", {
       path: createDirPath,
     });
     if (execCreatecacheDirResult.code !== 0) {
@@ -1119,7 +1180,7 @@ const localPublishWpfBackup = async (
 
     // 解压
     const unzipFile = `${removeSlash(publishServer.publishPath)}/${zipFileName}`;
-    const unzipResult = await cmdInvoke("un_zip", {
+    const unzipResult = await workspaceInvoke(selectionId, "un_zip", {
       filePaths: [unzipFile],
       destination: createDirPath,
     });
@@ -1137,7 +1198,7 @@ const localPublishWpfBackup = async (
       }
 
       const bPath = `${backupPath}/${pFile.dirName}/${pFile.files[bf]}`;
-      const execCopyResult = await cmdInvoke("copy_path", {
+      const execCopyResult = await workspaceInvoke(selectionId, "copy_path", {
         source: pPath,
         destination: bPath,
         ...getRetryArgs("copy"),
@@ -1157,7 +1218,7 @@ const localPublishWpfBackup = async (
     }
 
     // 删除缓存目录
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(selectionId, "delete_paths", {
       paths: [`${removeSlash(publishServer.publishPath)}/cacheDir`],
     });
   }
@@ -1314,7 +1375,7 @@ const newRemotePublishWpfServer = async (
   }
   printInfoLog(`正在获取远程服务文件：${remoteFileNames.join("、")}`);
 
-  const downloadServerFileResult = await cmdInvoke("download_server_files", {
+  const downloadServerFileResult = await workspaceInvoke(selectionId, "download_server_files", {
     username,
     password,
     server,
@@ -1344,7 +1405,7 @@ const newRemotePublishWpfServer = async (
     if (fileName == "Plugins.zip" || fileName == "Lib.zip") {
       unzipPath = `${removeSlash(unzipPath)}/${fileName.replace(".zip", "")}`;
     }
-    const unzipResult = await cmdInvoke("un_zip", {
+    const unzipResult = await workspaceInvoke(selectionId, "un_zip", {
       filePaths: [localFile],
       destination: unzipPath,
     });
@@ -1356,7 +1417,7 @@ const newRemotePublishWpfServer = async (
     printInfoLog(`解压 ${fileName} 成功.`, "log-success");
 
     // 将压缩文件删除
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(selectionId, "delete_paths", {
       paths: [localFile],
     });
 
@@ -1365,7 +1426,7 @@ const newRemotePublishWpfServer = async (
     if (dirName == "Plugins" || dirName == "Lib") {
       const sourcePluginsPath = `${removeSlash(mPublishDir)}/${serverName}/${dirName}`;
       const destinationPluginsPath = `${removeSlash(wpfPublishDir)}/${dirName}`;
-      const copyPluginsResult = await cmdInvoke("copy_path", {
+      const copyPluginsResult = await workspaceInvoke(selectionId, "copy_path", {
         source: sourcePluginsPath,
         destination: destinationPluginsPath,
         ...getRetryArgs("copy"),
@@ -1376,7 +1437,7 @@ const newRemotePublishWpfServer = async (
       }
 
       // 重新打包压缩
-      const compressePluginsResult = await cmdInvoke("zip_dir", {
+      const compressePluginsResult = await workspaceInvoke(selectionId, "zip_dir", {
         srcDir: destinationPluginsPath,
         dstFile: `${removeSlash(wpfPublishDir)}/${dirName}.zip`,
       });
@@ -1393,6 +1454,7 @@ const newRemotePublishWpfServer = async (
         `正在将 ${dirName}.zip 文件上传到 ${serverName.replace("服务器", "")} 服务器.`
       );
       const uploadPluginsFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: selectionId,
         localPaths: [`${removeSlash(wpfPublishDir)}/Plugins.zip`],
         remotePaths: [`${removeSlash(publishServer.publishPath)}/Plugins.zip`],
         username,
@@ -1410,7 +1472,7 @@ const newRemotePublishWpfServer = async (
     } else {
       let sourcePath = `${removeSlash(mPublishDir)}/${serverName}/${dirName}`;
       let destinationPath = `${removeSlash(wpfPublishDir)}/${dirName}`;
-      const copyResult = await cmdInvoke("copy_path", {
+      const copyResult = await workspaceInvoke(selectionId, "copy_path", {
         source: sourcePath,
         destination: destinationPath,
         ...getRetryArgs("copy"),
@@ -1424,7 +1486,7 @@ const newRemotePublishWpfServer = async (
       printInfoLog(
         `正在将 ${dirName}.zip 文件上传到 ${serverName?.replace("服务器", "")}服务器.`
       );
-      const compresseResult = await cmdInvoke("compress_zip", {
+      const compresseResult = await workspaceInvoke(selectionId, "compress_zip", {
         filePaths: [destinationPath],
         dstFile: `${removeSlash(wpfPublishDir)}/${dirName}.zip`,
       });
@@ -1435,6 +1497,7 @@ const newRemotePublishWpfServer = async (
 
       // 压缩成功后重新上传到服务器
       const uploadFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: selectionId,
         localPaths: [`${removeSlash(wpfPublishDir)}/${dirName}.zip`],
         remotePaths: [`${removeSlash(publishServer.publishPath)}/${dirName}.zip`],
         username,
@@ -1455,7 +1518,7 @@ const newRemotePublishWpfServer = async (
     printInfoLog(`正在更新 ${dirName}.zip 版本号.`);
     const localManifestFile =
       removeSlash(localFile.substring(0, lastIndex + 1)) + "/Manifest.xml";
-    const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
+    const upgradePluginsVersionResult = await workspaceInvoke(selectionId, "upgrade_module_version", {
       filePath: localManifestFile,
       moduleName: dirName,
     });
@@ -1474,6 +1537,7 @@ const newRemotePublishWpfServer = async (
     // 将本机 Manifest.xml 上传到服务器
     const remoteManifestPath = `${removeSlash(publishServer.publishPath)}/Manifest.xml`;
     const uploadManifestFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: selectionId,
       localPaths: [localManifestFile],
       remotePaths: [remoteManifestPath],
       username,
@@ -1491,7 +1555,7 @@ const newRemotePublishWpfServer = async (
   }
 
   // 发布成功，删除临时文件
-  await cmdInvoke("delete_paths", {
+  await workspaceInvoke(selectionId, "delete_paths", {
     paths: [wpfPublishDir],
   });
 
@@ -1546,7 +1610,7 @@ const remotePublishWpfServer = async (
     localFiles.push(localFile);
   }
   printInfoLog(`正在获取远程服务文件：${remoteFileNames.join("、")}`);
-  const downloadServerFileResult = await cmdInvoke("download_server_files", {
+  const downloadServerFileResult = await workspaceInvoke(selectionId, "download_server_files", {
     username,
     password,
     server,
@@ -1574,7 +1638,7 @@ const remotePublishWpfServer = async (
     // 进行解压
     const unzipPath = removeSlash(`${localFile.substring(0, lastIndex + 1)}`);
     printInfoLog(`正在解压 ${fileName}.`);
-    const unzipResult = await cmdInvoke("un_zip", {
+    const unzipResult = await workspaceInvoke(selectionId, "un_zip", {
       filePaths: [localFile],
       destination: unzipPath,
     });
@@ -1586,7 +1650,7 @@ const remotePublishWpfServer = async (
     printInfoLog(`解压 ${fileName} 成功.`, "log-success");
 
     // 将压缩文件删除
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(selectionId, "delete_paths", {
       paths: [localFile],
     });
 
@@ -1595,7 +1659,7 @@ const remotePublishWpfServer = async (
     if (dirName == "Plugins") {
       const sourceDomainPath = `${removeSlash(mPublishDir)}/${serverName}/Domain`;
       const destinationDomainPath = `${removeSlash(wpfPublishDir)}/Domain`;
-      const copyDomainResult = await cmdInvoke("copy_path", {
+      const copyDomainResult = await workspaceInvoke(selectionId, "copy_path", {
         source: sourceDomainPath,
         destination: destinationDomainPath,
         ...getRetryArgs("copy"),
@@ -1608,7 +1672,7 @@ const remotePublishWpfServer = async (
       // UI
       const sourceUiPath = `${removeSlash(mPublishDir)}/${serverName}/UI`;
       const destinationUiPath = `${removeSlash(wpfPublishDir)}/UI`;
-      const copyUiResult = await cmdInvoke("copy_path", {
+      const copyUiResult = await workspaceInvoke(selectionId, "copy_path", {
         source: sourceUiPath,
         destination: destinationUiPath,
         ...getRetryArgs("copy"),
@@ -1619,7 +1683,7 @@ const remotePublishWpfServer = async (
       }
 
       // 重新打包压缩
-      const compressePluginsResult = await cmdInvoke("compress_zip", {
+      const compressePluginsResult = await workspaceInvoke(selectionId, "compress_zip", {
         filePaths: [destinationDomainPath, destinationUiPath],
         dstFile: `${removeSlash(wpfPublishDir)}/Plugins.zip`,
       });
@@ -1636,6 +1700,7 @@ const remotePublishWpfServer = async (
         `正在将 Plugins.zip 文件上传到 ${serverName.replace("服务器", "")} 服务器.`
       );
       const uploadPluginsFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: selectionId,
         localPaths: [`${removeSlash(wpfPublishDir)}/Plugins.zip`],
         remotePaths: [`${removeSlash(publishServer.publishPath)}/Plugins.zip`],
         username,
@@ -1653,7 +1718,7 @@ const remotePublishWpfServer = async (
     } else {
       let sourcePath = `${removeSlash(mPublishDir)}/${serverName}/${dirName}`;
       let destinationPath = `${removeSlash(wpfPublishDir)}/${dirName}`;
-      const copyResult = await cmdInvoke("copy_path", {
+      const copyResult = await workspaceInvoke(selectionId, "copy_path", {
         source: sourcePath,
         destination: destinationPath,
         ...getRetryArgs("copy"),
@@ -1667,7 +1732,7 @@ const remotePublishWpfServer = async (
       printInfoLog(
         `正在将 ${dirName}.zip 文件上传到 ${serverName?.replace("服务器", "")}服务器.`
       );
-      const compresseResult = await cmdInvoke("compress_zip", {
+      const compresseResult = await workspaceInvoke(selectionId, "compress_zip", {
         filePaths: [destinationPath],
         dstFile: `${removeSlash(wpfPublishDir)}/${dirName}.zip`,
       });
@@ -1678,6 +1743,7 @@ const remotePublishWpfServer = async (
 
       // 压缩成功后重新上传到服务器
       const uploadFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: selectionId,
         localPaths: [`${removeSlash(wpfPublishDir)}/${dirName}.zip`],
         remotePaths: [`${removeSlash(publishServer.publishPath)}/${dirName}.zip`],
         username,
@@ -1698,7 +1764,7 @@ const remotePublishWpfServer = async (
     printInfoLog(`正在更新 ${dirName}.zip 版本号.`);
     const localManifestFile =
       removeSlash(localFile.substring(0, lastIndex + 1)) + "/Manifest.xml";
-    const upgradePluginsVersionResult = await cmdInvoke("upgrade_module_version", {
+    const upgradePluginsVersionResult = await workspaceInvoke(selectionId, "upgrade_module_version", {
       filePath: localManifestFile,
       moduleName: dirName,
     });
@@ -1717,6 +1783,7 @@ const remotePublishWpfServer = async (
     // 将本机 Manifest.xml 上传到服务器
     const remoteManifestPath = `${removeSlash(publishServer.publishPath)}/Manifest.xml`;
     const uploadManifestFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: selectionId,
       localPaths: [localManifestFile],
       remotePaths: [remoteManifestPath],
       username,
@@ -1734,7 +1801,7 @@ const remotePublishWpfServer = async (
   }
 
   // 发布成功，删除临时文件
-  await cmdInvoke("delete_paths", {
+  await workspaceInvoke(selectionId, "delete_paths", {
     paths: [wpfPublishDir],
   });
 
@@ -1812,6 +1879,7 @@ const remotePublishServer = async (
         await checkCanContinue();
         const publishFile = serverConfig.publishFiles[f];
         const uploadServerFileResult = await uploadServerFilesWithRetry({
+        workspaceOperationId: selectionId,
           localPaths: [`${mPublishDir}/${serverName}/${publishFile}`],
           remotePaths: [`${removeSlash(serverConfig.publishPath)}/${publishFile}`],
           username,
@@ -2112,7 +2180,7 @@ const remotePublishWpfBackup = async (
     } else {
       createDirCmd = `mkdir -p "${backupPath}/${pFile.dirName}"`;
     }
-    await cmdInvoke("execute_remote_command", {
+    await workspaceInvoke(selectionId, "execute_remote_command", {
       username,
       password,
       server,
@@ -2136,7 +2204,7 @@ const remotePublishWpfBackup = async (
     } else {
       cacheDirCmd = `mkdir -p "${createDirPath}"`;
     }
-    await cmdInvoke("execute_remote_command", {
+    await workspaceInvoke(selectionId, "execute_remote_command", {
       username,
       password,
       server,
@@ -2162,7 +2230,7 @@ const remotePublishWpfBackup = async (
         publishServer.publishPath
       )}/${zipFileName} -d ${createDirPath}${zipDir}`;
     }
-    const unZipCmdResult = await cmdInvoke("execute_remote_command", {
+    const unZipCmdResult = await workspaceInvoke(selectionId, "execute_remote_command", {
       username,
       password,
       server,
@@ -2179,7 +2247,7 @@ const remotePublishWpfBackup = async (
       const pPath = `${createDirPath}/${pFile.dirName}/${pFile.files[bf]}`;
       const bPath = `${backupPath}/${pFile.dirName}/${pFile.files[bf]}`;
       const command = buildRemoteBackupCopyCommand(osName, pPath, bPath);
-      const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
+      const execRemoteCmdResult = await workspaceInvoke(selectionId, "execute_remote_command", {
         username,
         password,
         server,
@@ -2215,7 +2283,7 @@ const remotePublishWpfBackup = async (
     } else {
       removeTempDirCmd = `rm -rf ${removeSlash(publishServer.publishPath)}/cacheDir`;
     }
-    await cmdInvoke("execute_remote_command", {
+    await workspaceInvoke(selectionId, "execute_remote_command", {
       username,
       password,
       server,
@@ -2268,7 +2336,7 @@ const remotePublishServerBackup = async (
       } else {
         createDirCmd = `mkdir -p "${backupPath}"`;
       }
-      await cmdInvoke("execute_remote_command", {
+      await workspaceInvoke(selectionId, "execute_remote_command", {
         username,
         password,
         server,
@@ -2288,7 +2356,7 @@ const remotePublishServerBackup = async (
         const pPath = `${removeSlash(serverConfig.publishPath)}/${backFile}`;
         const bPath = `${removeSlash(backupPath)}/${backFile}`;
         const command = buildRemoteBackupCopyCommand(osName, pPath, bPath);
-        const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
+        const execRemoteCmdResult = await workspaceInvoke(selectionId, "execute_remote_command", {
           username,
           password,
           server,
@@ -2337,7 +2405,7 @@ const switchRemoteWinService = async (
   const isStop = await isRemoteWinServiceStop(username, password, server, serviceName);
   if (action == "stop" && isStop) return true;
   if (action == "start" && !isStop) return true;
-  const switchServerResult = await cmdInvoke("execute_remote_command", {
+  const switchServerResult = await workspaceInvoke(selectionId, "execute_remote_command", {
     username,
     password,
     server,
@@ -2356,7 +2424,7 @@ const switchRemoteDockerService = async (
   serviceName: string,
   action: "stop" | "start"
 ) => {
-  const switchServerResult = await cmdInvoke("execute_remote_command", {
+  const switchServerResult = await workspaceInvoke(selectionId, "execute_remote_command", {
     username,
     password,
     server,
@@ -2373,7 +2441,7 @@ const isRemoteWinServiceStop = async (
   server: string,
   serviceName: string
 ) => {
-  const invokeResult = await cmdInvoke<string>("execute_remote_command", {
+  const invokeResult = await workspaceInvoke<string>(selectionId, "execute_remote_command", {
     username,
     password,
     server,
@@ -2404,13 +2472,13 @@ const getBackupPath = (path: string, currentDate: string, backupBasePath?: strin
 
 // 创建目录
 const createDir = async (path: string) => {
-  const pathExists = await cmdInvoke("exists", { path });
+  const pathExists = await workspaceInvoke(selectionId, "exists", { path });
   if (pathExists.code === 0) {
-    await cmdInvoke("delete_paths", {
+    await workspaceInvoke(selectionId, "delete_paths", {
       paths: [path],
     });
   }
-  return await cmdInvoke("create_dir", { path });
+  return await workspaceInvoke(selectionId, "create_dir", { path });
 };
 
 // 清空日志

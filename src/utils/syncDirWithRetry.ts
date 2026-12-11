@@ -1,3 +1,4 @@
+import { workspaceInvoke } from "@/utils/workspaceLease";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { cmdInvoke } from "@/utils/command";
 import { getRetryArgs, isIncrementalUploadEnabled, isSettingsLoadFailed } from "@/utils/publishSettings";
@@ -6,6 +7,7 @@ import type { PublishSignal } from "@/composables/publishFlowSupport";
 export const UPLOAD_CANCELLED_HINT = "上传已取消";
 
 export interface SyncDirArgs {
+  workspaceOperationId?: string;
   localDir: string;
   remoteDir: string;
   username: string;
@@ -97,7 +99,7 @@ export async function syncDirWithRetry(
 
       let result: DataResultType<UploadSyncResultType>;
       try {
-        result = await cmdInvoke<UploadSyncResultType>("sync_dir_to_server", {
+        result = await workspaceInvoke<UploadSyncResultType>(args.workspaceOperationId, "sync_dir_to_server", {
           localDir: args.localDir,
           remoteDir: args.remoteDir,
           username: args.username,
