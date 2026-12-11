@@ -8,33 +8,69 @@ pub mod types;
 
 use crate::mcp::audit::AuditLogger;
 use crate::mcp::handler::McpHandler;
-use crate::config;
+use crate::test_environment::mcp_handler::TestEnvHandler;
+use axum::{extract::{Request, State}, http::{header, StatusCode}, middleware::{self, Next}, response::{IntoResponse, Response}, Router};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager,
     StreamableHttpServerConfig,
     StreamableHttpService,
 };
 use std::sync::Arc;
-use std::sync::Mutex;
-use tauri::Emitter;
+use std::sync::{Mutex, RwLock};
+use subtle::ConstantTimeEq;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
 
-/// 启动 MCP Server，监听 127.0.0.1:port/mcp
-///
-/// 使用 rmcp + axum 提供 Streamable HTTP 协议的 MCP 服务。
-/// 所有 Phase 1 的 tool 薄包装调用 cmd_module 现有函数。
-pub async fn serve(app_handle: tauri::AppHandle, port: u16) -> Result<(), String> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|e| format!("MCP 端口 {port} 绑定失败: {e}"))?;
+#[derive(Default)]
+struct EndpointSlot(RwLock<Option<Endpoint>>);
 
-    // 绑定成功后通知前端，与 main.rs 的 error/panic 路径互斥
-    eprintln!("[mcp] MCP Server 启动成功，监听 http://127.0.0.1:{port}/mcp");
-    config::set_mcp_status("ok");
-    let _ = app_handle.emit("mcp-status", serde_json::json!({
-        "status": "ok",
-        "port": port
-    }));
+impl EndpointSlot {
+    fn active(&self) -> bool {
+        self.0.read().is_ok_and(|slot| slot.is_some())
+    }
 
+    fn install(&self, endpoint: Endpoint) {
+        if let Ok(mut slot) = self.0.write() { *slot = Some(endpoint); }
+    }
+
+    fn remove(&self) {
+        let endpoint = self.0.write().ok().and_then(|mut slot| slot.take());
+        if let Some(endpoint) = endpoint { endpoint.cancel.cancel(); }
+    }
+}
+
+#[derive(Default)]
+struct Endpoints {
+    publish: EndpointSlot,
+    test: EndpointSlot,
+}
+
+struct Endpoint {
+    router: Router,
+    cancel: CancellationToken,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) { self.cancel.cancel(); }
+}
+
+async fn forward(slot: &EndpointSlot, request: Request) -> Response {
+    let router = slot.0.read().ok().and_then(|slot| slot.as_ref().map(|endpoint| endpoint.router.clone()));
+    match router {
+        Some(router) => match router.oneshot(request).await { Ok(response) => response, Err(never) => match never {} },
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve(listener: tokio::net::TcpListener, endpoints: Arc<Endpoints>, shutdown: CancellationToken) -> std::io::Result<()> {
+    let router = Router::new()
+        .nest("/mcp", Router::new().fallback(|State(endpoints): State<Arc<Endpoints>>, request: Request| async move { forward(&endpoints.publish, request).await }))
+        .nest("/test-mcp", Router::new().fallback(|State(endpoints): State<Arc<Endpoints>>, request: Request| async move { forward(&endpoints.test, request).await }))
+        .with_state(endpoints);
+    axum::serve(listener, router).with_graceful_shutdown(shutdown.cancelled_owned()).await
+}
+
+fn publish_endpoint(app_handle: tauri::AppHandle) -> Endpoint {
     // 初始化审计日志记录器
     let audit_logger = match AuditLogger::new(&app_handle) {
         Ok(logger) => {
@@ -47,15 +83,36 @@ pub async fn serve(app_handle: tauri::AppHandle, port: u16) -> Result<(), String
         }
     };
 
+    let config = StreamableHttpServerConfig::default();
+    let cancel = config.cancellation_token.clone();
     let service = StreamableHttpService::<McpHandler, LocalSessionManager>::new(
         move || Ok(McpHandler::new(app_handle.clone(), audit_logger.clone())),
         Default::default(),
-        StreamableHttpServerConfig::default(),
+        config,
     );
+    Endpoint { router: Router::new().fallback_service(service), cancel }
+}
 
-    let router = axum::Router::new().nest_service("/mcp", service);
+fn test_endpoint(app: tauri::AppHandle, port: u16, token: String) -> Endpoint {
+    let origins = [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")];
+    let config = StreamableHttpServerConfig::default().with_allowed_origins(origins);
+    let cancel = config.cancellation_token.clone();
+    let service = StreamableHttpService::<TestEnvHandler, LocalSessionManager>::new(
+        move || Ok(TestEnvHandler::new(app.clone())), Default::default(), config,
+    );
+    Endpoint {
+        router: Router::new().fallback_service(service).layer(middleware::from_fn_with_state(Arc::<str>::from(token), authorize_test)),
+        cancel,
+    }
+}
 
-    axum::serve(listener, router)
-        .await
-        .map_err(|e| format!("MCP server 退出: {e}"))
+async fn authorize_test(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
+    let authorized = headers.next().and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, value)| scheme.eq_ignore_ascii_case("Bearer") && bool::from(value.as_bytes().ct_eq(token.as_bytes())));
+    if !authorized || headers.next().is_some() {
+        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
+    }
+    next.run(request).await
 }

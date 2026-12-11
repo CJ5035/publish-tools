@@ -82,6 +82,23 @@ pub async fn dispatch(
     backup: Option<Value>,
     timeout_secs: u64,
 ) -> ActionResult {
+    dispatch_for(app_handle, action, appconfig, backup, Duration::from_secs(timeout_secs)).await
+}
+
+pub(crate) async fn dispatch_for(
+    app_handle: &tauri::AppHandle,
+    action: &str,
+    appconfig: Option<Value>,
+    backup: Option<Value>,
+    timeout: Duration,
+) -> ActionResult {
+    struct PendingCleanup<'a>(&'a str);
+    impl Drop for PendingCleanup<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = pending_map().lock() { guard.remove(self.0); }
+        }
+    }
+
     let request_id = next_request_id();
     let (tx, mut rx) = oneshot::channel::<ActionResult>();
 
@@ -102,6 +119,7 @@ pub async fn dispatch(
             };
         }
     }
+    let _cleanup = PendingCleanup(&request_id);
 
     let payload = ActionPayload {
         request_id: request_id.clone(),
@@ -121,7 +139,7 @@ pub async fn dispatch(
         };
     }
 
-    let total_sleep = tokio::time::sleep(Duration::from_secs(timeout_secs));
+    let total_sleep = tokio::time::sleep(timeout);
     tokio::pin!(total_sleep);
     let mut heartbeat_interval =
         tokio::time::interval(Duration::from_secs(HEARTBEAT_CHECK_INTERVAL_SECS));
@@ -178,7 +196,7 @@ pub async fn dispatch(
                 );
                 return ActionResult {
                     success: false,
-                    message: format!("执行超时（超过 {} 秒）", timeout_secs),
+                    message: format!("执行超时（超过 {} 秒）", timeout.as_secs()),
                     code: None,
                 };
             }

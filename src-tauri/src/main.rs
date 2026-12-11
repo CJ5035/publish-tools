@@ -38,7 +38,6 @@ fn update_mcp_config(
     mcp_port: Option<u16>,
 ) -> Result<SmomPublish::config::McpConfig, String> {
     let cfg = SmomPublish::config::update_mcp_config(&app_handle, mcp_enabled, mcp_port)?;
-    SmomPublish::mcp::manager::apply(&app_handle);
     Ok(cfg.mcp)
 }
 
@@ -104,6 +103,8 @@ fn main() {
             // 初始化托盘菜单
             SmomPublish::tray::smom_menu(app.handle()).expect("初始化托盘失败，请检查！");
 
+            app.manage(SmomPublish::test_environment::TestEnvironmentManager::new(app.handle()));
+
             // 初始化 MCP Server 管理（按配置启动；后续配置变更通过 update_mcp_config 动态启停）
             SmomPublish::mcp::manager::init(app.handle());
 
@@ -131,6 +132,18 @@ fn main() {
             mcp_action_result,
             mcp_action_progress,
             mcp_frontend_ready,
+            SmomPublish::test_environment::commands::test_env_list_profiles,
+            SmomPublish::test_environment::commands::test_env_get_profile,
+            SmomPublish::test_environment::commands::test_env_save_profile,
+            SmomPublish::test_environment::commands::test_env_archive_profile,
+            SmomPublish::test_environment::commands::test_env_scan,
+            SmomPublish::test_environment::commands::test_env_list_connectors,
+            SmomPublish::test_environment::commands::test_env_save_connector,
+            SmomPublish::test_environment::commands::test_env_preview_connector_file,
+            SmomPublish::test_environment::commands::test_env_import_connector,
+            SmomPublish::test_environment::commands::test_env_get_endpoints,
+            SmomPublish::test_environment::commands::test_env_set_mcp_enabled,
+            SmomPublish::test_environment::commands::test_env_get_client_config,
             file_module::exists,
             file_module::create_dir,
             file_module::open_dir,

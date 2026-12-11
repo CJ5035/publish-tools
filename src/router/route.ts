@@ -247,6 +247,17 @@ export const dynamicRoutes: Array<RouteRecordRaw> = [
 				children: []
 			},
 			{
+				path: '/testEnvironment',
+				name: 'testEnvironment',
+				component: () => import('@/views/testEnvironment/index.vue'),
+				meta: {
+					title: 'message.router.testEnvironment',
+					isHide: false,
+					isKeepAlive: false,
+					icon: 'ele-Monitor'
+				},
+			},
+			{
 				path: '/settings',
 				name: 'settings',
 				component: () => import('@/views/settings/index.vue'),

@@ -8,7 +8,8 @@ pub fn open_db(app_handle: &tauri::AppHandle) -> Result<Connection, String> {
     let mut path: PathBuf = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| format!("获取 app_data_dir 失败: {e}"))?;
+        .map_err(|_| "获取应用数据目录失败".to_string())?;
+    std::fs::create_dir_all(&path).map_err(|_| "创建应用数据目录失败".to_string())?;
     path.push("smom.db");
 
     let conn = Connection::open(&path)

@@ -51,7 +51,7 @@ pub fn mark_frontend_ready() {
     ready_notifier().notify_waiters();
 }
 
-async fn wait_frontend_ready() {
+pub(crate) async fn wait_frontend_ready() {
     while !FRONTEND_READY.load(Ordering::Acquire) {
         let notified = ready_notifier().notified();
         if FRONTEND_READY.load(Ordering::Acquire) {

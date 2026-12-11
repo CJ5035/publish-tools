@@ -1,0 +1,58 @@
+<template>
+	<el-form-item :label="label('projectFile')">
+		<el-select :model-value="modelValue.projectFile" filterable clearable @update:model-value="selectHost">
+			<el-option v-if="modelValue.projectFile && !host" :value="modelValue.projectFile" :label="modelValue.projectFile" />
+			<el-option v-for="item in hosts" :key="item.projectFile" :value="item.projectFile" :label="item.projectFile" />
+		</el-select>
+	</el-form-item>
+	<el-form-item :label="label('launchProfile')">
+		<el-select :model-value="modelValue.launchProfile" filterable clearable @update:model-value="selectLaunch">
+			<el-option v-if="modelValue.launchProfile && !launch" :value="modelValue.launchProfile" :label="modelValue.launchProfile" />
+			<el-option v-for="item in host?.launch" :key="item.name" :value="item.name" :label="item.name" />
+		</el-select>
+	</el-form-item>
+	<el-descriptions v-if="launch" :column="1" size="small" border>
+		<el-descriptions-item v-for="field in launchFields" :key="field" :label="label(field)">
+			<span class="candidate-value">{{ launch[field] || label('unverified') }}</span>
+		</el-descriptions-item>
+		<el-descriptions-item :label="label('projectPlatform')">
+			{{ mappings || label('unverified') }}
+		</el-descriptions-item>
+	</el-descriptions>
+</template>
+
+<script setup lang="ts">
+import { computed } from 'vue';
+import { useI18n } from 'vue-i18n';
+import type { HostChoice, LaunchCandidate, ScannedHost } from '@/types/testEnvironment';
+
+const props = defineProps<{ modelValue: HostChoice; hosts: ScannedHost[]; buildConfig: string; platform?: string }>();
+const emit = defineEmits<{ 'update:modelValue': [value: HostChoice] }>();
+const { t } = useI18n();
+const label = (key: string) => t(`message.testEnvironment.${key}`);
+const launchFields = [
+	'aspnetcoreEnvironment', 'applicationUrl', 'sourceDirectory', 'workingDirectory',
+	'programBaseDirectory', 'sourceConfig', 'outputConfig', 'settingsFile',
+] satisfies (keyof LaunchCandidate)[];
+const host = computed(() => props.hosts.find((item) => item.projectFile === props.modelValue.projectFile));
+const launch = computed(() => host.value?.launch.find((item) => item.name === props.modelValue.launchProfile));
+const mappings = computed(() => host.value?.platformMappings
+	.filter((item) => item.solutionConfig === props.buildConfig && (!props.platform || item.solutionPlatform === props.platform))
+	.map((item) => `${item.solutionConfig}|${item.solutionPlatform} → ${item.projectPlatform}`).join(' · '));
+
+function selectHost(value?: string) {
+	const projectFile = value || '';
+	const launches = props.hosts.find((item) => item.projectFile === projectFile)?.launch;
+	emit('update:modelValue', { projectFile, launchProfile: launches?.length === 1 ? launches[0].name : '' });
+}
+
+function selectLaunch(value?: string) {
+	emit('update:modelValue', { projectFile: props.modelValue.projectFile, launchProfile: value || '' });
+}
+</script>
+
+<style scoped>
+.candidate-value {
+	overflow-wrap: anywhere;
+}
+</style>

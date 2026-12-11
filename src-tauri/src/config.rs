@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::Manager;
 
+static CONFIG_WRITE: Mutex<()> = Mutex::new(());
+
 /// MCP 状态（持久化存储，供前端查询）
 static MCP_STATUS: Mutex<String> = Mutex::new(String::new());
 
@@ -15,9 +17,16 @@ pub fn set_mcp_status(status: &str) {
 
 /// 获取 MCP 运行状态（默认返回 "unknown"）
 pub fn get_mcp_status() -> String {
-    MCP_STATUS.lock().map(|s| {
-        if s.is_empty() { "unknown".to_string() } else { s.clone() }
-    }).unwrap_or_default()
+    MCP_STATUS
+        .lock()
+        .map(|s| {
+            if s.is_empty() {
+                "unknown".to_string()
+            } else {
+                s.clone()
+            }
+        })
+        .unwrap_or_default()
 }
 
 /// MCP 运行时配置（存储在 config.json）
@@ -50,13 +59,13 @@ impl Default for McpConfig {
 }
 
 /// 应用配置（包含 MCP 配置）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub test_env_mcp_enabled: bool,
 }
-
 
 /// 获取 config.json 文件路径
 fn config_path(app_handle: &tauri::AppHandle) -> PathBuf {
@@ -70,22 +79,22 @@ fn config_path(app_handle: &tauri::AppHandle) -> PathBuf {
 
 /// 加载配置，若文件不存在则返回默认值
 pub fn load(app_handle: &tauri::AppHandle) -> AppConfig {
-    let path = config_path(app_handle);
+    let _guard = CONFIG_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_inner(&config_path(app_handle))
+}
+
+fn load_inner(path: &PathBuf) -> AppConfig {
     if !path.exists() {
         let config = AppConfig::default();
-        let _ = save_inner(&path, &config);
+        let _ = save_inner(path, &config);
         return config;
     }
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(path) {
         Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
         Err(_) => AppConfig::default(),
     }
-}
-
-/// 保存完整配置到 config.json
-pub fn save(app_handle: &tauri::AppHandle, config: &AppConfig) -> Result<(), String> {
-    let path = config_path(app_handle);
-    save_inner(&path, config)
 }
 
 fn save_inner(path: &PathBuf, config: &AppConfig) -> Result<(), String> {
@@ -93,12 +102,10 @@ fn save_inner(path: &PathBuf, config: &AppConfig) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
     }
     let tmp_path = path.with_extension("json.tmp");
-    let json = serde_json::to_string_pretty(config)
-        .map_err(|e| format!("序列化配置失败: {}", e))?;
-    std::fs::write(&tmp_path, &json)
-        .map_err(|e| format!("写入临时配置文件失败: {}", e))?;
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| format!("重命名配置文件失败: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(config).map_err(|e| format!("序列化配置失败: {}", e))?;
+    std::fs::write(&tmp_path, &json).map_err(|e| format!("写入临时配置文件失败: {}", e))?;
+    std::fs::rename(&tmp_path, path).map_err(|e| format!("重命名配置文件失败: {}", e))?;
     Ok(())
 }
 
@@ -108,15 +115,38 @@ pub fn update_mcp_config(
     mcp_enabled: Option<bool>,
     mcp_port: Option<u16>,
 ) -> Result<AppConfig, String> {
-    let mut config = load(app_handle);
+    let _guard = CONFIG_WRITE
+        .lock()
+        .map_err(|_| "无法更新 MCP 设置".to_string())?;
+    let path = config_path(app_handle);
+    let mut config = load_inner(&path);
     if let Some(enabled) = mcp_enabled {
         config.mcp.mcp_enabled = enabled;
     }
     if let Some(port) = mcp_port {
         config.mcp.mcp_port = port;
     }
-    save(app_handle, &config)?;
+    save_inner(&path, &config)?;
+    crate::mcp::manager::apply(config.clone());
     Ok(config)
+}
+
+pub fn update_test_mcp_enabled(
+    app: &tauri::AppHandle,
+    enabled: bool,
+) -> Result<(), crate::test_environment::TestEnvError> {
+    use crate::test_environment::{ensure_mcp_token, TestEnvError};
+    let write_error = || TestEnvError::new("SettingsUnavailable", "无法保存测试 MCP 设置");
+    let _guard = CONFIG_WRITE.lock().map_err(|_| write_error())?;
+    let path = config_path(app);
+    let mut config = load_inner(&path);
+    if enabled {
+        ensure_mcp_token(!config.test_env_mcp_enabled)?;
+    }
+    config.test_env_mcp_enabled = enabled;
+    save_inner(&path, &config).map_err(|_| write_error())?;
+    crate::mcp::manager::apply(config);
+    Ok(())
 }
 
 /// 全局应用状态

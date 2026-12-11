@@ -520,7 +520,6 @@ impl McpHandler {
         if params.mcp_enabled.is_some() || params.mcp_port.is_some() {
             crate::config::update_mcp_config(&self.app_handle, params.mcp_enabled, params.mcp_port)
                 .map_err(|e| ErrorData::internal_error(e, None))?;
-            crate::mcp::manager::apply(&self.app_handle);
         }
         // 读取当前配置返回
         let cfg = crate::config::load(&self.app_handle);

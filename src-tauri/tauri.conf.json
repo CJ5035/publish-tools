@@ -20,7 +20,10 @@
         "language": "zh-CN"
       }
     },
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "resources": {
+      "resources/test_environment/bridge.ps1": "test_environment/bridge.ps1"
+    }
   },
   "productName": "SmomPublish",
   "mainBinaryName": "SmomPublish",

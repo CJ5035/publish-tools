@@ -61,53 +61,49 @@
     <el-card shadow="never" class="mt15">
       <el-form :model="mcpForm" label-width="180px" size="default" v-loading="mcpLoading">
         <el-divider content-position="left">{{ $t('message.settings.mcp') }}</el-divider>
-        <el-form-item :label="$t('message.settings.mcpEnabled')">
+        <el-form-item :label="$t('message.settings.mcpPublishEnabled')">
           <el-switch v-model="mcpForm.mcpEnabled" />
-          <span class="settings-tip">{{ $t('message.settings.mcpEnabledTip') }}</span>
+          <el-tag class="settings-tip" :type="publishStatus.type">{{ publishStatus.label }}</el-tag>
+          <span v-if="endpoints?.publish.message" class="settings-tip">{{ endpoints.publish.message }}</span>
+        </el-form-item>
+        <el-form-item :label="$t('message.settings.mcpTestEnabled')">
+          <el-switch v-model="mcpForm.testEnabled" />
+          <el-tag class="settings-tip" :type="testStatus.type">{{ testStatus.label }}</el-tag>
+          <span v-if="endpoints?.test.message" class="settings-tip">{{ endpoints.test.message }}</span>
         </el-form-item>
         <el-form-item :label="$t('message.settings.mcpPort')">
           <el-input-number v-model="mcpForm.mcpPort" :min="1024" :max="65535" :step="1" />
-        </el-form-item>
-        <el-form-item :label="$t('message.settings.mcpStatus')">
-          <el-tag :type="mcpStatusTag.type">{{ mcpStatusTag.label }}</el-tag>
-          <span v-if="mcpStatusMessage" class="settings-tip">{{ mcpStatusMessage }}</span>
+          <span class="settings-tip">{{ $t('message.settings.mcpPortReconnect') }}</span>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" :loading="mcpSaving" @click="onSaveMcp">保存 MCP 配置</el-button>
-          <el-button @click="openMcpConfigDialog">{{ $t('message.settings.mcpConfigBtn') }}</el-button>
+          <el-button type="primary" :loading="mcpSaving" :disabled="!endpoints" @click="onSaveMcp">{{ $t('message.settings.save') }}</el-button>
+          <el-button @click="mcpConfigDialogRef?.open()">{{ $t('message.settings.mcpConfigBtn') }}</el-button>
         </el-form-item>
       </el-form>
     </el-card>
 
-    <mcp-config-dialog ref="mcpConfigDialogRef" />
+    <mcp-config-dialog ref="mcpConfigDialogRef" :endpoints="endpoints" />
   </div>
 </template>
 
 <script setup lang="ts" name="settings">
-import { computed, reactive, ref, onMounted, onUnmounted } from "vue";
-import { ElMessage, type FormInstance } from "element-plus";
+import { computed, reactive, ref, onMounted, onUnmounted, watch } from "vue";
+import { ElMessage, ElMessageBox, type FormInstance } from "element-plus";
 import { useI18n } from "vue-i18n";
+import { useRoute } from "vue-router";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useSettingsDb } from "@/database/settings/index";
+import { testEnvironmentDb } from "@/database/testEnvironment";
+import type { McpEndpoint, McpEndpoints } from "@/types/testEnvironment";
 import { defaultSettings } from "@/utils/publishSettings";
 import { cmdInvoke } from "@/utils/command";
 import mittBus from "@/utils/mitt";
 import McpConfigDialog from "./components/mcpConfigDialog.vue";
 
-interface McpConfigResponse {
-  mcp_enabled: boolean;
-  mcp_port: number;
-}
-
-interface McpStatusPayload {
-  status: string;
-  port?: number;
-  message?: string;
-}
-
 const DEFAULT_MCP_PORT = 17541;
 const settingsDb = useSettingsDb();
 const { t } = useI18n();
+const route = useRoute();
 const formRef = ref<FormInstance>();
 const mcpConfigDialogRef = ref<InstanceType<typeof McpConfigDialog>>();
 const loading = ref(false);
@@ -115,19 +111,21 @@ const saving = ref(false);
 const findingMsbuild = ref(false);
 const mcpLoading = ref(false);
 const mcpSaving = ref(false);
-const mcpStatus = ref("unknown");
-const mcpStatusMessage = ref("");
-let unlistenMcpStatus: UnlistenFn | null = null;
+const endpoints = ref<McpEndpoints>();
+const unlistenMcpStatus: UnlistenFn[] = [];
+let mcpRead = 0;
+let pendingMcpStatus = false;
 let disposed = false;
 
 const form = reactive<RowSettingsType>(defaultSettings());
 const mcpForm = reactive({
   mcpEnabled: true,
+  testEnabled: false,
   mcpPort: DEFAULT_MCP_PORT,
 });
 
-const mcpStatusTag = computed(() => {
-  switch (mcpStatus.value) {
+function statusTag(status?: McpEndpoint['status']) {
+  switch (status) {
     case "ok":
       return { type: "success" as const, label: t("message.settings.mcpStatusOk") };
     case "error":
@@ -139,7 +137,10 @@ const mcpStatusTag = computed(() => {
     default:
       return { type: "warning" as const, label: t("message.settings.mcpStatusStarting") };
   }
-});
+}
+
+const publishStatus = computed(() => statusTag(endpoints.value?.publish.status));
+const testStatus = computed(() => statusTag(endpoints.value?.test.status));
 
 const validate = (): boolean => {
   if (form.winServiceRetryCount < 1 || form.winServiceRetryCount > 99) {
@@ -195,34 +196,41 @@ const onFindMsbuild = async () => {
 };
 
 const onSaveMcp = async () => {
+  const saved = endpoints.value;
+  if (!saved || mcpSaving.value) return;
   const port = Number(mcpForm.mcpPort);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
     ElMessage.warning("MCP 端口需在 1024-65535 之间");
     return;
   }
+  const changes = {
+    mcpEnabled: mcpForm.mcpEnabled === saved.publish.enabled ? undefined : mcpForm.mcpEnabled,
+    mcpPort: port === saved.port ? undefined : port,
+  };
+  const testEnabled = mcpForm.testEnabled;
+  const testChanged = testEnabled !== saved.test.enabled;
+  if (changes.mcpEnabled === undefined && changes.mcpPort === undefined && !testChanged) return;
+  if (changes.mcpPort !== undefined) {
+    try { await ElMessageBox.confirm(t('message.settings.mcpPortReconnect')); } catch { return; }
+  }
   mcpSaving.value = true;
   try {
-    const r = await cmdInvoke<McpConfigResponse>("update_mcp_config", {
-      mcpEnabled: mcpForm.mcpEnabled,
-      mcpPort: port,
-    });
-    if (r.code === 0) {
-      if (r.data) {
-        mcpForm.mcpEnabled = Boolean(r.data.mcp_enabled);
-        mcpForm.mcpPort = Number(r.data.mcp_port) || DEFAULT_MCP_PORT;
-      }
-      mcpStatusMessage.value = "";
-      ElMessage.success(t("message.settings.mcpConfigSaved"));
-    } else {
-      ElMessage.error(typeof r.data === "string" ? r.data : r.msg);
+    if (changes.mcpEnabled !== undefined || changes.mcpPort !== undefined) {
+      const r = await cmdInvoke("update_mcp_config", changes);
+      if (r.code !== 0) throw new Error(typeof r.data === "string" ? r.data : r.msg);
     }
+    if (testChanged) await testEnvironmentDb.setMcpEnabled(testEnabled);
+    ElMessage.success(t("message.settings.mcpConfigSaved"));
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : t('message.settings.mcpStatusError'));
   } finally {
+    await loadMcp(true);
     mcpSaving.value = false;
+    if (pendingMcpStatus) {
+      pendingMcpStatus = false;
+      void loadMcp();
+    }
   }
-};
-
-const openMcpConfigDialog = () => {
-  mcpConfigDialogRef.value?.open(mcpForm.mcpPort);
 };
 
 const load = async () => {
@@ -235,51 +243,49 @@ const load = async () => {
   }
 };
 
-const loadMcp = async () => {
-  mcpLoading.value = true;
+const loadMcp = async (synchronize = false) => {
+  const request = ++mcpRead;
+  if (!endpoints.value) mcpLoading.value = true;
   try {
-    const [cfgRes, statusRes] = await Promise.all([
-      cmdInvoke<McpConfigResponse>("get_mcp_config"),
-      cmdInvoke<string>("get_mcp_status"),
-    ]);
-    if (cfgRes.code === 0 && cfgRes.data) {
-      mcpForm.mcpEnabled = Boolean(cfgRes.data.mcp_enabled);
-      mcpForm.mcpPort = Number(cfgRes.data.mcp_port) || DEFAULT_MCP_PORT;
-    }
-    if (statusRes.code === 0 && typeof statusRes.data === "string") {
-      mcpStatus.value = statusRes.data;
+    const current = await testEnvironmentDb.getEndpoints();
+    if (request !== mcpRead || disposed) return;
+    const previous = endpoints.value;
+    if (synchronize || !previous || mcpForm.mcpEnabled === previous.publish.enabled) mcpForm.mcpEnabled = current.publish.enabled;
+    if (synchronize || !previous || mcpForm.testEnabled === previous.test.enabled) mcpForm.testEnabled = current.test.enabled;
+    if (synchronize || !previous || mcpForm.mcpPort === previous.port) mcpForm.mcpPort = current.port;
+    endpoints.value = current;
+  } catch (error) {
+    if (synchronize && request === mcpRead && !disposed) {
+      ElMessage.error(error instanceof Error ? error.message : t('message.settings.mcpStatusError'));
     }
   } finally {
-    mcpLoading.value = false;
+    if (request === mcpRead) mcpLoading.value = false;
   }
 };
 
+watch(() => [route.path, route.query.mcp, mcpConfigDialogRef.value], ([path, query]) => {
+  if (path === '/settings' && query === 'connection') mcpConfigDialogRef.value?.open();
+});
+
 onMounted(async () => {
   void load();
-  void loadMcp();
-  try {
-    const unlisten = await listen<McpStatusPayload>("mcp-status", (event) => {
-      const payload = event.payload;
-      if (!payload) return;
-      mcpStatus.value = payload.status || "unknown";
-      mcpStatusMessage.value = payload.status === "error" ? payload.message || "" : "";
-    });
-    if (disposed) {
-      unlisten();
-    } else {
-      unlistenMcpStatus = unlisten;
-    }
-  } catch {
-    // 非 Tauri 环境或事件监听失败时静默降级
+  const registered = await Promise.allSettled(['mcp-status', 'test-env-mcp-status'].map(event =>
+    listen(event, () => {
+      if (mcpSaving.value) pendingMcpStatus = true;
+      else void loadMcp();
+    }),
+  ));
+  for (const subscription of registered) {
+    if (subscription.status !== 'fulfilled') continue;
+    if (disposed) subscription.value();
+    else unlistenMcpStatus.push(subscription.value);
   }
+  if (!disposed) void loadMcp(true);
 });
 
 onUnmounted(() => {
   disposed = true;
-  if (unlistenMcpStatus) {
-    unlistenMcpStatus();
-    unlistenMcpStatus = null;
-  }
+  unlistenMcpStatus.forEach(unlisten => unlisten());
 });
 </script>
 

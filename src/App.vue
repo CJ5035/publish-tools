@@ -136,6 +136,19 @@ onMounted(async () => {
   const unlisten = await listen<Record<string, any>>("mcp-action", async (event) => {
     const payload = event.payload;
     if (!payload || !payload.action) return;
+    if (payload.action === "openTestConfiguration") {
+      try {
+        const failure = await router.push({
+          path: "/testEnvironment",
+          query: { openRequest: payload.request_id, profileId: payload.appconfig?.profileId },
+        });
+        if (!failure) return;
+      } catch {
+        // The caller still needs the navigation acknowledgement.
+      }
+      await cmdInvoke("mcp_action_result", { requestId: payload.request_id, success: false, message: "无法打开测试配置页面", code: null });
+      return;
+    }
     const targetPath = payload.action === "restoreBackup" ? "/backups" : "/home";
     if (route.path !== targetPath) {
       setPendingMcpAction(payload);
