@@ -30,7 +30,7 @@ fn inspection_unavailable() -> TestEnvError {
 fn sql(_: rusqlite::Error) -> TestEnvError {
     attention()
 }
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
@@ -177,13 +177,23 @@ fn write(f: &mut File, bytes: &[u8], digest: &str) -> Result<()> {
 fn lease(db: &rusqlite::Transaction, run: &str, key: &str) -> Result<()> {
     workspace::require_test_write(db, run, key).map_err(|_| attention())
 }
-#[allow(dead_code)]
 pub(super) fn apply_file(
     db: &mut Connection,
     run_id: &str,
     path: &Path,
     expected_input: Option<&str>,
     bytes: &[u8],
+) -> Result<String> {
+    apply_with_mtime(db, run_id, path, expected_input, bytes, None)
+}
+
+pub(super) fn apply_with_mtime(
+    db: &mut Connection,
+    run_id: &str,
+    path: &Path,
+    expected_input: Option<&str>,
+    bytes: &[u8],
+    expected_mtime: Option<i64>,
 ) -> Result<String> {
     let parent = parents(path)?;
     let key = workspace::physical_key(path, true).map_err(|_| conflict())?;
@@ -202,7 +212,7 @@ pub(super) fn apply_file(
         .map_err(sql)?;
     run::authorize_mutation(&tx, run_id)?;
     lease(&tx, run_id, &key)?;
-    tx.execute("INSERT INTO t_test_env_mutation(id,run_id,path_key,display_path,original_exists,original_cipher,original_sha256,expected_sha256,original_mtime,original_attrs,parent_identity,file_identity,phase) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'Prepared')",params![id,run_id,key,path.to_str().ok_or_else(conflict)?,original.is_some(),cipher,old_hash,written,meta.as_ref().map(|m|ticks(m.ftLastWriteTime)),meta.as_ref().map(|m|m.dwFileAttributes),parent.id,meta.as_ref().map(identity)]).map_err(sql)?;
+    tx.execute("INSERT INTO t_test_env_mutation(id,run_id,path_key,display_path,original_exists,original_cipher,original_sha256,expected_sha256,original_mtime,original_attrs,parent_identity,file_identity,phase,expected_mtime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'Prepared',?)",params![id,run_id,key,path.to_str().ok_or_else(conflict)?,original.is_some(),cipher,old_hash,written,meta.as_ref().map(|m|ticks(m.ftLastWriteTime)),meta.as_ref().map(|m|m.dwFileAttributes),parent.id,meta.as_ref().map(identity),expected_mtime]).map_err(sql)?;
     run::append(&tx, run_id, "Mutation", "Prepared", "已登记配置原件").map_err(sql)?;
     #[cfg(test)]
     fault("before_prepare");
@@ -225,10 +235,54 @@ pub(super) fn apply_file(
     if old_hash.as_deref() != Some(&written) {
         write(target.as_mut().ok_or_else(conflict)?, bytes, &written)?;
     }
+    if let Some(time) = expected_mtime {
+        let file = target.as_ref().ok_or_else(conflict)?;
+        let basic = FILE_BASIC_INFO {
+            LastWriteTime: time,
+            ..Default::default()
+        };
+        set_basic_info(file, &basic)?;
+        if ticks(info(file)?.ftLastWriteTime) != time {
+            return Err(attention());
+        }
+    }
     #[cfg(test)]
     fault("written");
     change(db, &load(db, &id)?, "Applied", None)?;
     Ok(id)
+}
+
+pub(super) fn snapshot_file(path: &Path) -> Result<Option<(Vec<u8>, i64)>> {
+    let _parents = parents(path)?;
+    open(path, false, false, false)?
+        .map(|mut file| Ok((read(&mut file)?, ticks(info(&file)?.ftLastWriteTime))))
+        .transpose()
+}
+
+pub(super) fn protect_file(
+    db: &Connection,
+    path: &Path,
+    expected_hash: &str,
+    mutation_id: Option<&str>,
+) -> Result<File> {
+    let _parents = parents(path)?;
+    let mut file = open(path, false, false, false)?.ok_or_else(conflict)?;
+    let current = info(&file)?;
+    if hash(&read(&mut file)?) != expected_hash {
+        return Err(conflict());
+    }
+    if let Some(id) = mutation_id {
+        let r = load(db, id)?;
+        if r.phase != "Applied"
+            || r.file.as_deref() != Some(&identity(&current))
+            || r.written != expected_hash
+            || r.expected_mtime
+                .is_some_and(|t| t != ticks(current.ftLastWriteTime))
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(file)
 }
 
 struct Record {
@@ -241,6 +295,7 @@ struct Record {
     original: Option<String>,
     written: String,
     mtime: Option<i64>,
+    expected_mtime: Option<i64>,
     attrs: Option<u32>,
     parent: String,
     file: Option<String>,
@@ -248,7 +303,7 @@ struct Record {
     rev: i64,
 }
 fn load(db: &Connection, id: &str) -> Result<Record> {
-    db.query_row("SELECT id,run_id,path_key,display_path,original_exists,original_cipher,original_sha256,expected_sha256,original_mtime,original_attrs,parent_identity,file_identity,phase,decision_rev FROM t_test_env_mutation WHERE id=?",[id],|r|Ok(Record{id:r.get(0)?,run:r.get(1)?,key:r.get(2)?,path:r.get(3)?,exists:r.get(4)?,cipher:r.get(5)?,original:r.get(6)?,written:r.get(7)?,mtime:r.get(8)?,attrs:r.get(9)?,parent:r.get(10)?,file:r.get(11)?,phase:r.get(12)?,rev:r.get(13)?})).map_err(sql)
+    db.query_row("SELECT id,run_id,path_key,display_path,original_exists,original_cipher,original_sha256,expected_sha256,original_mtime,original_attrs,parent_identity,file_identity,phase,decision_rev,expected_mtime FROM t_test_env_mutation WHERE id=?",[id],|r|Ok(Record{id:r.get(0)?,run:r.get(1)?,key:r.get(2)?,path:r.get(3)?,exists:r.get(4)?,cipher:r.get(5)?,original:r.get(6)?,written:r.get(7)?,mtime:r.get(8)?,attrs:r.get(9)?,parent:r.get(10)?,file:r.get(11)?,phase:r.get(12)?,rev:r.get(13)?,expected_mtime:r.get(14)?})).map_err(sql)
 }
 impl Record {
     fn original_bytes(&self) -> Result<Vec<u8>> {
@@ -312,15 +367,21 @@ fn restore_metadata(f: &File, r: &Record) -> Result<()> {
     let mut basic = FILE_BASIC_INFO::default();
     basic.LastWriteTime = r.mtime.ok_or_else(attention)?;
     basic.FileAttributes = r.attrs.ok_or_else(attention)?;
+    set_basic_info(f, &basic)?;
+    if !metadata(f, r)? {
+        return Err(attention());
+    }
+    Ok(())
+}
+fn set_basic_info(f: &File, basic: &FILE_BASIC_INFO) -> Result<()> {
     if unsafe {
         SetFileInformationByHandle(
             f.as_raw_handle(),
             FileBasicInfo,
-            (&basic as *const FILE_BASIC_INFO).cast(),
-            std::mem::size_of_val(&basic) as u32,
+            (basic as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of_val(basic) as u32,
         )
     } == 0
-        || !metadata(f, r)?
     {
         return Err(attention());
     }
@@ -360,13 +421,25 @@ fn restore(db: &mut Connection, r: &Record) -> Result<()> {
         return Err(attention());
     }
     let current = target.as_mut().map(read).transpose()?.as_deref().map(hash);
+    if let (Some(expected), Some(file)) = (r.expected_mtime, target.as_ref()) {
+        let live = info(file)?;
+        let time = ticks(live.ftLastWriteTime);
+        if (expected != time && r.mtime != Some(time))
+            || r.attrs.is_some_and(|attrs| attrs != live.dwFileAttributes)
+        {
+            return Err(conflict());
+        }
+    }
     match classify(current.as_deref(), r.original.as_deref(), &r.written) {
         RestoreAction::Conflict => return Err(conflict()),
         RestoreAction::AlreadyOriginal => {
             if let Some(f) = target.as_ref() {
                 if !metadata(f, r)? {
-                    if r.phase != "Restoring" {
+                    if r.phase != "Restoring" && r.expected_mtime.is_none() {
                         return Err(conflict());
+                    }
+                    if r.phase != "Restoring" {
+                        change(db, r, "Restoring", None)?;
                     }
                     restore_metadata(f, r)?;
                 }
@@ -408,6 +481,9 @@ pub(super) fn restore_file(db: &mut Connection, id: &str) -> Result<()> {
         return Ok(());
     }
     let tx = db.transaction().map_err(sql)?;
+    if run::pending_resources(&tx, &r.run)? {
+        return Err(run::error("OwnershipUnknown"));
+    }
     lease(&tx, &r.run, &r.key)?;
     tx.commit().map_err(sql)?;
     let result = restore(db, &r);
@@ -505,6 +581,9 @@ pub struct KeepRequest {
 }
 pub(super) fn keep(db: &mut Connection, request: KeepRequest) -> Result<String> {
     let r = load(db, &request.mutation_id)?;
+    if run::pending_resources(db, &r.run)? {
+        return Err(run::error("OwnershipUnknown"));
+    }
     if r.phase != "Conflict" || r.rev != request.decision_rev {
         return Err(conflict());
     }
@@ -603,7 +682,9 @@ mod tests {
             db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
             workspace::initialize(&mut db).unwrap();
             super::super::store::migrate(&mut db).unwrap();
-            db.execute("INSERT OR IGNORE INTO t_test_env_run VALUES('test-run','test-request','fixture','test-profile',1,'{}','Starting','Start',0,NULL,'Pending','fixture','fixture')", []).unwrap();
+            db.execute("INSERT OR IGNORE INTO t_test_env_run
+                (id,request_id,request_hash,profile_id,revision,snapshot_json,status,stage,cleanup,created_utc,updated_utc)
+                VALUES('test-run','test-request','fixture','test-profile',1,'{}','Starting','Start','Pending','fixture','fixture')", []).unwrap();
             let tx = db.transaction().unwrap();
             workspace::acquire_test(
                 &tx,
@@ -645,6 +726,35 @@ mod tests {
         assert_eq!(classify(Some("n"), None, "n"), RestoreOriginal);
         assert_eq!(classify(None, Some("o"), "n"), Conflict);
         assert_eq!(classify(Some("x"), Some("o"), "n"), Conflict);
+    }
+    #[test]
+    fn phase3_output_equal_bytes_protect_and_restore_original_filetime() {
+        let mut fixture = Fixture::new();
+        let path = fixture.root.join("output.json");
+        let bytes = b"fixture config";
+        fs::write(&path, bytes).unwrap();
+        let (_, original_time) = snapshot_file(&path).unwrap().unwrap();
+        let expected_time = original_time - 50_000_000;
+        let id = apply_with_mtime(
+            &mut fixture.db,
+            "test-run",
+            &path,
+            Some(&hash(bytes)),
+            bytes,
+            Some(expected_time),
+        )
+        .unwrap();
+        assert_eq!(snapshot_file(&path).unwrap().unwrap().1, expected_time);
+        let held = protect_file(&fixture.db, &path, &hash(bytes), Some(&id)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(fs::write(&path, b"unexpected").is_err());
+        assert!(fs::rename(&path, fixture.root.join("away")).is_err());
+        drop(held);
+        restore_file(&mut fixture.db, &id).unwrap();
+        assert_eq!(
+            snapshot_file(&path).unwrap().unwrap(),
+            (bytes.to_vec(), original_time)
+        );
     }
     #[test]
     fn phase2_mutation_roundtrip() {

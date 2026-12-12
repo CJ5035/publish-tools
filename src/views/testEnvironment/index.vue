@@ -48,7 +48,6 @@
 		</el-table>
 
 		<el-dialog v-model="runsOpen" :title="label('runs')" width="min(920px, 96vw)">
-			<el-alert v-if="runForm" :title="label('driverAvailability')" type="info" :closable="false" />
 			<el-form v-if="runForm" label-position="top" class="run-start-form" :disabled="runBusy">
 				<el-form-item :label="label('components')">
 					<el-checkbox-group v-model="runForm.components">
@@ -66,6 +65,19 @@
 					</el-select>
 				</el-form-item>
 				<el-button type="primary" :loading="runBusy" :disabled="!runForm.components.length" @click="submitRun(false)">{{ label('startRun') }}</el-button>
+				<el-button :loading="runBusy" :disabled="!runForm.components.length" @click="checkRun">{{ label('checkEnvironment') }}</el-button>
+				<template v-if="runCheck">
+					<el-alert :title="label(runCheck.canStart ? 'canStart' : 'cannotStart')"
+						:type="runCheck.canStart ? 'success' : 'warning'" :closable="false" />
+					<ul class="run-log">
+						<li v-for="(check, index) in runCheck.checks" :key="index">
+							{{ label(`checkStatus.${check.status}`) }} · {{ check.component || check.source }} · {{ check.code }} · {{ check.message }}
+							<el-button v-if="check.field && check.status !== 'Verified'" link @click="locateCheck(runCheck.profileId, check.field)">
+								{{ label('locateField') }}
+							</el-button>
+						</li>
+					</ul>
+				</template>
 			</el-form>
 			<div class="test-environment-toolbar">
 				<el-button v-if="pendingStart" :loading="runBusy" @click="submitRun(true)">{{ label('retryStart') }}</el-button>
@@ -89,11 +101,41 @@
 				<div class="test-environment-toolbar">
 					<strong>{{ label(`statuses.${selectedRun.status}`) }}</strong>
 					<span>{{ selectedRun.stage }} · {{ selectedRun.cleanup }}</span>
+					<el-tag v-if="selectedRun.readiness" type="success">{{ label(selectedRun.readiness) }}</el-tag>
 					<el-button v-if="running(selectedRun)" :loading="runBusy" @click="runAction(() => testEnvironmentDb.stop(selectedRun!.runId))">{{ label('stopRun') }}</el-button>
 					<el-button v-if="selectedRun.status === 'NeedsAttention' || selectedRun.status === 'Stopping'" :loading="runBusy"
 						@click="runAction(() => testEnvironmentDb.retryRecovery(selectedRun!.runId))">{{ label('retryRecovery') }}</el-button>
 				</div>
 				<el-alert v-if="selectedRun.error" :title="`${selectedRun.error.code} · ${selectedRun.error.message}`" type="warning" :closable="false" />
+				<el-alert v-if="selectedRun.attention && selectedRun.attention.code !== selectedRun.error?.code"
+					:title="`${selectedRun.attention.code} · ${selectedRun.attention.message}`" type="warning" :closable="false" />
+				<ul v-if="selectedRun.resources.length" class="recovery-list">
+					<li v-for="resource in selectedRun.resources" :key="resource.resourceId">
+						<strong>{{ resource.component }} · {{ resource.phase }}</strong>
+						<span>{{ resource.projectPath || resource.endpoint }} · {{ resource.localPort ?? resource.endpoint }}</span>
+						<span>VS {{ resource.vsOwner }} {{ resource.vsPid }} {{ resource.vsCreated }} · Host {{ resource.hostOwner }} {{ resource.hostPid }} {{ resource.hostCreated }}</span>
+					</li>
+				</ul>
+				<ul v-if="selectedRun.checks.length" class="run-log">
+					<li v-for="(check, index) in selectedRun.checks" :key="index">
+						{{ new Date(check.checkedUtc).toLocaleTimeString() }} · {{ label(`checkStatus.${check.status}`) }} · {{ check.component || check.source }} · {{ check.message }}
+						<el-button v-if="check.field && check.status !== 'Verified'" link @click="locateCheck(selectedRun.profileId, check.field)">
+							{{ label('locateField') }}
+						</el-button>
+					</li>
+				</ul>
+				<ul v-if="resourceRecoveries.length" class="recovery-list">
+					<li v-for="item in resourceRecoveries" :key="item.resourceId">
+						<strong>{{ item.component }} · {{ item.pendingAction || item.phase }}</strong>
+						<span v-if="item.debugTargets.length">{{ item.debugTargets.map(([pid, ticks]) => `${pid} / ${ticks}`).join(' · ') }}</span>
+						<span v-if="item.currentFields">{{ label('currentVsFields') }} {{ formatVsFields(item.currentFields) }}</span>
+						<span v-if="item.expectedFields">{{ label('expectedVsFields') }} {{ formatVsFields(item.expectedFields) }}</span>
+						<span v-if="item.originalFields">{{ label('originalVsFields') }} {{ formatVsFields(item.originalFields) }}</span>
+						<el-button v-for="action in item.actions" :key="action" :disabled="runBusy" @click="confirmResource(item, action)">
+							{{ label(action) }}
+						</el-button>
+					</li>
+				</ul>
 				<ul v-if="recoveries.length" class="recovery-list">
 					<li v-for="item in recoveries" :key="item.mutationId">
 						<strong>{{ item.displayPath }}</strong>
@@ -155,7 +197,7 @@
 						</el-select>
 					</el-form-item>
 				</div>
-				<el-form-item :label="label('components')"><el-checkbox-group v-model="editor.config.components">
+				<el-form-item data-check-field="components" :label="label('components')"><el-checkbox-group v-model="editor.config.components">
 					<el-checkbox v-for="component in components" :key="component" :value="component">{{ component }}</el-checkbox>
 				</el-checkbox-group></el-form-item>
 				<el-form-item :label="label('publishCandidates')">
@@ -188,8 +230,10 @@
 				</template>
 				<template v-if="editor.config.components.includes('WebApiHost')">
 					<el-divider content-position="left">WebApiHost</el-divider>
-					<HostFields v-model="editor.config.api" :hosts="apiHosts" :build-config="editor.config.csharp.buildConfig"
-						:platform="editor.config.csharp.platform" />
+					<div data-check-field="api.projectFile">
+						<HostFields v-model="editor.config.api" :hosts="apiHosts" :build-config="editor.config.csharp.buildConfig"
+							:platform="editor.config.csharp.platform" />
+					</div>
 				</template>
 				<template v-if="editor.config.components.includes('WebClient')">
 					<el-divider content-position="left">WebClient</el-divider>
@@ -198,12 +242,16 @@
 							<el-option value="Local" label="Local" /><el-option value="Remote" label="Remote" />
 						</el-select></el-form-item>
 						<el-form-item :label="label('webBrowser')"><el-input v-model="editor.config.web.browser" /></el-form-item>
-						<el-form-item :label="label('autoLogin')"><el-switch v-model="editor.config.web.autoLogin" /></el-form-item>
+						<el-form-item data-check-field="web.autoLogin" :label="label('autoLogin')"><el-switch v-model="editor.config.web.autoLogin" /></el-form-item>
 					</div>
-					<HostFields :model-value="editor.config.web" :hosts="webHosts"
-						:build-config="editor.config.csharp.buildConfig" :platform="editor.config.csharp.platform"
-						@update:model-value="Object.assign(editor.config.web, $event)" />
-					<BackendFields v-if="editor.config.web.mode === 'Remote'" v-model="editor.config.web.backend" />
+					<div data-check-field="web.projectFile">
+						<HostFields :model-value="editor.config.web" :hosts="webHosts"
+							:build-config="editor.config.csharp.buildConfig" :platform="editor.config.csharp.platform"
+							@update:model-value="Object.assign(editor.config.web, $event)" />
+					</div>
+					<div v-if="editor.config.web.mode === 'Remote'" data-check-field="web.backend">
+						<BackendFields v-model="editor.config.web.backend" />
+					</div>
 					<div v-if="editor.config.web.autoLogin" class="editor-grid">
 						<el-form-item :label="label('alias')"><el-input v-model="editor.config.web.account.alias" /></el-form-item>
 						<el-form-item :label="label('username')"><el-input v-model="editor.config.web.account.username" /></el-form-item>
@@ -240,7 +288,7 @@
 					<el-button @click="editor.config.pda.accounts.push(emptyAccount())">{{ label('addAccount') }}</el-button>
 				</template>
 				<el-divider content-position="left">{{ label('connections') }}</el-divider>
-				<el-form-item :label="label('databaseMapping')"><el-switch :model-value="!!editor.config.database" @update:model-value="toggleDatabase" /></el-form-item>
+				<el-form-item data-check-field="database" :label="label('databaseMapping')"><el-switch :model-value="!!editor.config.database" @update:model-value="toggleDatabase" /></el-form-item>
 				<div v-if="editor.config.database" class="editor-grid">
 					<el-form-item :label="label('databaseConnector')"><el-select v-model="editor.config.database.connectorId" clearable filterable>
 						<el-option v-for="item in databaseConnectors" :key="item.id" :value="item.id" :label="item.endpoint" />
@@ -250,8 +298,19 @@
 						<el-option :label="label('databaseTest')" value="测试" /><el-option :label="label('databaseProduction')" value="正式" />
 					</el-select></el-form-item>
 					<el-form-item :label="label('databaseType')"><el-input v-model="editor.config.database.databaseType" /></el-form-item>
+					<el-form-item :label="label('databaseAliases')">
+						<el-button @click="(editor.config.database.aliasTargets ??= []).push({ alias: '', project: '' })">{{ label('addDatabaseAlias') }}</el-button>
+					</el-form-item>
 				</div>
-				<el-form-item :label="label('tfsConnector')"><el-select v-model="editor.config.tfsConnectorId" clearable filterable>
+				<div v-for="(target, index) in editor.config.database?.aliasTargets" :key="index" class="editor-grid">
+					<el-form-item :label="label('databaseAliases')"><el-input v-model="target.alias" placeholder="WebClient/hangfire" /></el-form-item>
+					<el-form-item :label="label('databaseProject')"><el-input v-model="target.project" /></el-form-item>
+					<el-form-item :label="label('databaseConnector')"><el-select v-model="target.connectorId" clearable filterable>
+						<el-option v-for="item in databaseConnectors" :key="item.id" :value="item.id" :label="item.endpoint" />
+					</el-select></el-form-item>
+					<el-button @click="editor.config.database?.aliasTargets?.splice(index, 1)">{{ label('removeDatabaseAlias') }}</el-button>
+				</div>
+				<el-form-item data-check-field="tfsConnectorId" :label="label('tfsConnector')"><el-select v-model="editor.config.tfsConnectorId" clearable filterable>
 					<el-option v-for="item in tfsConnectors" :key="item.id" :value="item.id" :label="item.endpoint" />
 				</el-select></el-form-item>
 			</el-form>
@@ -277,7 +336,7 @@ import { displayEnvironment } from '@/utils/other';
 import type {
 	Account, Component, ConnectorItem, Environment, HostChoice, ProfileConfig, ProfileDetail, ProfileDraft, ProfileFilter,
 	ProfileItem, ScannedHost, ScanResult, SecretChange,
-	RecoveryDetail, RunLog, RunSummary, StartRequest, WorkspaceHold,
+	CheckSummary, RecoveryDetail, ResourceDecision, ResourceRecoveryDetail, RunLog, RunSummary, StartRequest, WorkspaceHold,
 } from '@/types/testEnvironment';
 import BackendFields from './BackendFields.vue';
 import ConnectorDialog from './ConnectorDialog.vue';
@@ -317,10 +376,12 @@ const runBusy = ref(false);
 const runError = ref('');
 const runProfileFilter = ref<string>();
 const runForm = ref<Omit<StartRequest, 'requestId'>>();
+const runCheck = ref<CheckSummary>();
 const runPdaAliases = ref<string[]>([]);
 const runs = ref<RunSummary[]>([]);
 const selectedRun = ref<RunSummary>();
 const recoveries = ref<RecoveryDetail[]>([]);
+const resourceRecoveries = ref<ResourceRecoveryDetail[]>([]);
 const runLogs = ref<RunLog[]>([]);
 const hasMoreLogs = ref(false);
 const pendingKey = 'smom.testEnvironment.pendingStart';
@@ -360,6 +421,47 @@ function running(run: RunSummary) {
 
 const runErrorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+watch(() => [runForm.value?.profileId, runForm.value?.components.join(), runForm.value?.webClientMode], () => {
+	runCheck.value = undefined;
+});
+
+async function checkRun() {
+	const form = runForm.value;
+	if (!form) return;
+	runBusy.value = true;
+	runError.value = '';
+	try {
+		runCheck.value = await testEnvironmentDb.check({
+			profileId: form.profileId, components: [...form.components],
+			webClientMode: form.components.includes('WebClient') ? form.webClientMode || undefined : undefined,
+		});
+	} catch (error) { runError.value = runErrorText(error); }
+	finally { runBusy.value = false; }
+}
+
+async function locateCheck(profileId: string, field: string) {
+	runsOpen.value = false;
+	if (!(await openProfile(profileId))) return;
+	await nextTick();
+	const element = document.querySelector(`[data-check-field="${CSS.escape(field)}"]`);
+	element?.scrollIntoView({ block: 'center' });
+	element?.querySelector<HTMLElement>('input, button, [tabindex]')?.focus({ preventScroll: true });
+}
+
+function formatVsFields(fields: NonNullable<ResourceRecoveryDetail['currentFields']>) {
+	return [fields.configuration, fields.platform, fields.startupProjects.join(', '), `SuppressUI=${fields.suppressUi}`].filter(Boolean).join(' · ');
+}
+
+async function confirmResource(item: ResourceRecoveryDetail, decision: ResourceDecision) {
+	const runId = selectedRun.value?.runId;
+	if (!runId) return;
+	try { await ElMessageBox.confirm(item.component, label(decision), { type: 'warning' }); }
+	catch { return; }
+	await runAction(() => testEnvironmentDb.retryRecovery(runId, {
+		resourceId: item.resourceId, dispatchId: item.dispatchId, evidenceTag: item.evidenceTag, decision,
+	}));
+}
+
 async function updateRuns() {
 	const filter = runProfileFilter.value;
 	try {
@@ -380,8 +482,12 @@ async function loadRunDetails() {
 		runLogs.value.push(...page.items);
 		nextCursor = page.nextCursor;
 		hasMoreLogs.value = page.items.length === 100;
-		const recovery = state.status === 'NeedsAttention' ? await testEnvironmentDb.recovery(id) : [];
-		if (id === selectedRun.value?.runId) recoveries.value = recovery;
+		const [recovery, resourceRecovery] = state.status === 'NeedsAttention'
+			? await Promise.all([testEnvironmentDb.recovery(id), testEnvironmentDb.resourceRecovery(id)]) : [[], []];
+		if (id === selectedRun.value?.runId) {
+			recoveries.value = recovery;
+			resourceRecoveries.value = resourceRecovery;
+		}
 	} catch (error) { runError.value = runErrorText(error); }
 	finally { loadingRunDetails = false; }
 }
@@ -390,6 +496,7 @@ async function selectRun(run?: RunSummary) {
 	if (run?.runId !== selectedRun.value?.runId) {
 		runLogs.value = [];
 		recoveries.value = [];
+		resourceRecoveries.value = [];
 		hasMoreLogs.value = false;
 		nextCursor = 0;
 	}

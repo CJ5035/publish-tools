@@ -27,18 +27,32 @@ pub(super) enum Component {
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Csharp {
-    root: String,
-    solution: String,
-    build_config: String,
-    platform: Option<String>,
+pub(super) struct Csharp {
+    pub root: String,
+    pub solution: String,
+    pub build_config: String,
+    pub platform: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct HostChoice {
-    project_file: String,
-    launch_profile: String,
+pub(super) struct HostChoice {
+    pub project_file: String,
+    pub launch_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<HostProbe>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct HostProbe {
+    pub path: String,
+    pub status: u16,
+    pub marker: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -53,17 +67,26 @@ struct Account {
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum BackendSource {
+pub(super) enum BackendSource {
     RunApi,
     ExistingApi,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Backend {
-    source: BackendSource,
-    url: Option<String>,
+pub(super) struct Backend {
+    pub source: BackendSource,
+    pub url: Option<String>,
     identity_evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_source: Option<EvidenceSource>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(super) enum EvidenceSource {
+    LocalConfig { path: String },
+    IdentityEndpoint { url: String },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, schemars::JsonSchema)]
@@ -74,13 +97,13 @@ pub(super) enum WebMode {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Web {
+pub(super) struct Web {
     #[serde(flatten)]
-    host: HostChoice,
-    mode: WebMode,
-    auto_login: bool,
+    pub host: HostChoice,
+    pub mode: WebMode,
+    pub auto_login: bool,
     account: Option<Account>,
-    backend: Option<Backend>,
+    pub backend: Option<Backend>,
     browser: Option<String>,
 }
 
@@ -96,8 +119,8 @@ struct Pda {
     browser: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-enum DatabaseEnvironment {
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+pub(super) enum DatabaseEnvironment {
     #[serde(rename = "测试")]
     Test,
     #[serde(rename = "正式")]
@@ -106,23 +129,33 @@ enum DatabaseEnvironment {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Database {
-    connector_id: String,
-    project: String,
-    environment: DatabaseEnvironment,
-    database_type: String,
+pub(super) struct Database {
+    pub connector_id: String,
+    pub project: String,
+    pub environment: DatabaseEnvironment,
+    pub database_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alias_targets: Vec<DatabaseAlias>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DatabaseAlias {
+    pub alias: String,
+    pub project: String,
+    pub connector_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProfileConfig {
+pub(super) struct ProfileConfig {
     components: Vec<Component>,
-    csharp: Option<Csharp>,
-    web: Option<Web>,
-    api: Option<HostChoice>,
+    pub csharp: Option<Csharp>,
+    pub web: Option<Web>,
+    pub api: Option<HostChoice>,
     pda: Option<Pda>,
-    database: Option<Database>,
-    tfs_connector_id: Option<String>,
+    pub database: Option<Database>,
+    pub tfs_connector_id: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -421,6 +454,9 @@ fn sanitize_backend(backend: &mut Option<Backend>) -> Result<(), TestEnvError> {
             .filter(|value| filled(value))
             .map(public_endpoint)
             .transpose()?;
+        if let Some(EvidenceSource::IdentityEndpoint { url }) = &mut backend.evidence_source {
+            *url = public_endpoint(url)?;
+        }
     }
     Ok(())
 }
@@ -510,14 +546,50 @@ pub(super) fn snapshot(
     db: &Connection,
     request: &super::run::StartRequest,
 ) -> Result<super::run::Snapshot, TestEnvError> {
-    let ProfileDetail { item, mut config } = get(db, &request.profile_id)?;
+    resolve_snapshot(
+        db,
+        get(db, &request.profile_id)?,
+        &request.components,
+        request.web_client_mode,
+        request.web_account_alias.as_deref(),
+        request.pda_account_alias.as_deref(),
+        true,
+    )
+}
+
+pub(super) fn check_snapshot(
+    db: &Connection,
+    profile_id: &str,
+    components: Option<&[Component]>,
+    mode: Option<WebMode>,
+) -> Result<super::run::Snapshot, TestEnvError> {
+    let detail = get(db, profile_id)?;
+    let selected = components.unwrap_or(&detail.config.components).to_vec();
+    resolve_snapshot(db, detail, &selected, mode, None, None, false)
+}
+
+fn resolve_snapshot(
+    db: &Connection,
+    ProfileDetail { item, mut config }: ProfileDetail,
+    components: &[Component],
+    mode: Option<WebMode>,
+    web_alias: Option<&str>,
+    pda_alias: Option<&str>,
+    start: bool,
+) -> Result<super::run::Snapshot, TestEnvError> {
+    if components.is_empty()
+        || components.iter().collect::<HashSet<_>>().len() != components.len()
+        || (mode.is_some() && !components.contains(&Component::WebClient))
+    {
+        return Err(invalid_input());
+    }
     validate_project(db, item.project_id)?;
     let project_name: String = db.query_row(
         "SELECT coalesce(name,'') FROM t_project WHERE id=?1",
         [item.project_id],
         |row| row.get(0),
     )?;
-    let has = |component| request.components.contains(&component);
+    let has = |component| components.contains(&component);
     if !has(Component::WebClient) {
         config.web = None;
     }
@@ -531,14 +603,14 @@ pub(super) fn snapshot(
         config.csharp = None;
         config.tfs_connector_id = None;
     }
-    config.components.clone_from(&request.components);
+    config.components = components.to_vec();
 
     if let Some(web) = &mut config.web {
-        web.mode = request.web_client_mode.unwrap_or(web.mode);
+        web.mode = mode.unwrap_or(web.mode);
         if web.mode == WebMode::Local {
             web.backend = None;
         }
-        if let Some(alias) = request.web_account_alias.as_deref() {
+        if let Some(alias) = web_alias {
             if web
                 .account
                 .as_ref()
@@ -552,12 +624,12 @@ pub(super) fn snapshot(
         } else if !web.auto_login {
             web.account = None;
         }
-    } else if request.web_account_alias.is_some() {
+    } else if web_alias.is_some() {
         return Err(invalid_input());
     }
 
     if let Some(pda) = &mut config.pda {
-        if let Some(alias) = request.pda_account_alias.as_deref() {
+        if let Some(alias) = pda_alias {
             pda.accounts.retain(|account| account.alias.trim() == alias);
             if pda.accounts.is_empty() {
                 return Err(TestEnvError::new(
@@ -565,13 +637,13 @@ pub(super) fn snapshot(
                     "配置中没有此 PDA 账户别名",
                 ));
             }
-        } else if pda.accounts.len() > 1 {
+        } else if start && pda.accounts.len() > 1 {
             return Err(TestEnvError::new(
                 "InvalidAccount",
                 "请选择一个 PDA 账户别名",
             ));
         }
-    } else if request.pda_account_alias.is_some() {
+    } else if pda_alias.is_some() {
         return Err(invalid_input());
     }
 
@@ -581,7 +653,7 @@ pub(super) fn snapshot(
         .filter_map(|web| web.backend.as_mut())
         .chain(config.pda.iter_mut().filter_map(|pda| pda.backend.as_mut()))
     {
-        if backend.source == BackendSource::RunApi && !has(Component::WebApiHost) {
+        if start && backend.source == BackendSource::RunApi && !has(Component::WebApiHost) {
             return Err(TestEnvError::new(
                 "MissingDependency",
                 "使用本轮 API 时必须同时选择 WebApiHost",
@@ -604,9 +676,20 @@ pub(super) fn snapshot(
         .database
         .iter()
         .map(|db| &db.connector_id)
+        .chain(
+            config
+                .database
+                .iter()
+                .flat_map(|db| &db.alias_targets)
+                .filter_map(|alias| alias.connector_id.as_ref()),
+        )
         .chain(config.tfs_connector_id.iter())
     {
-        if !id.is_empty() {
+        if !id.is_empty()
+            && !connectors
+                .iter()
+                .any(|entry: &super::run::SnapshotConnector| &entry.item.id == id)
+        {
             let (connector, credential) = super::connector::get(db, id)?;
             credential_refs.extend(credential.iter().cloned());
             connectors.push(super::run::SnapshotConnector {
@@ -623,7 +706,7 @@ pub(super) fn snapshot(
         project_name,
         environment: item.environment,
         profile_name: item.name,
-        components: request.components.clone(),
+        components: components.to_vec(),
         config: serde_json::to_value(config).map_err(|_| TestEnvError::unavailable())?,
         connectors,
         credential_refs,
@@ -654,6 +737,22 @@ pub(super) fn save(
         "database-mcp",
     )?;
     validate_connector(&tx, draft.config.tfs_connector_id.as_deref(), "tfs-mcp")?;
+    if let Some(database) = &draft.config.database {
+        let mut aliases = HashSet::new();
+        if database.alias_targets.len() > 32 {
+            return Err(invalid_input());
+        }
+        for target in &database.alias_targets {
+            if !filled(&target.alias)
+                || !filled(&target.project)
+                || target.alias.chars().any(char::is_control)
+                || !aliases.insert(target.alias.trim().to_ascii_lowercase())
+            {
+                return Err(invalid_input());
+            }
+            validate_connector(&tx, target.connector_id.as_deref(), "database-mcp")?;
+        }
+    }
     let (id, previous) = match draft.profile_id.as_deref() {
         Some(id) => {
             let id = identifier(id)?;
@@ -854,7 +953,7 @@ pub(super) fn collect_unused_credentials(db: &Connection) {
 }
 
 pub(super) fn committed_references(db: &Connection) -> Result<HashSet<String>, TestEnvError> {
-    super::store::validate_v2(db)?;
+    super::store::validate_current(db)?;
     let mut references = HashSet::new();
     let mut profiles = db.prepare("SELECT config_json FROM t_test_env_profile")?;
     for raw in profiles.query_map([], |row| row.get::<_, String>(0))? {
@@ -880,8 +979,11 @@ pub(super) fn committed_references(db: &Connection) -> Result<HashSet<String>, T
     for target in connectors.query_map([], |row| row.get::<_, String>(0))? {
         references.insert(target?);
     }
-    let mut runs =
-        db.prepare("SELECT snapshot_json FROM t_test_env_run WHERE cleanup != 'Complete'")?;
+    let mut runs = db.prepare(
+        "SELECT snapshot_json FROM t_test_env_run r WHERE cleanup != 'Complete'
+         OR EXISTS (SELECT 1 FROM t_test_env_resource s WHERE s.run_id=r.id
+                    AND s.phase NOT IN ('Released','Detached'))",
+    )?;
     for raw in runs.query_map([], |row| row.get::<_, String>(0))? {
         let snapshot: super::run::SnapshotReferences =
             serde_json::from_str(&raw?).map_err(|_| TestEnvError::unavailable())?;

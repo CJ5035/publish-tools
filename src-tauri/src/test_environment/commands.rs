@@ -1,6 +1,6 @@
 use super::{
-    config_profile, connector, mutation, run, scan, ProfileDetail, ProfileFilter, ProfileItem,
-    TestEnvError, TestEnvironmentManager,
+    config_profile, connector, csharp, mutation, preflight, run, scan, ProfileDetail,
+    ProfileFilter, ProfileItem, TestEnvError, TestEnvironmentManager,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -21,6 +21,19 @@ pub(super) async fn background<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|_| TestEnvError::unavailable())?
+}
+
+#[tauri::command]
+pub async fn test_env_check_environment(
+    app: AppHandle,
+    request: Value,
+) -> Result<preflight::CheckSummary, TestEnvError> {
+    let request = decode(request)?;
+    background(move || {
+        app.state::<TestEnvironmentManager>()
+            .check_environment(&app, request)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -107,17 +120,33 @@ pub async fn test_env_retry_recovery(
     app: AppHandle,
     request: Value,
 ) -> Result<run::RunSummary, TestEnvError> {
-    let request: run::RunRequest = decode(request)?;
+    let request: csharp::RecoveryRequest = decode(request)?;
     background(move || {
         let manager = app.state::<TestEnvironmentManager>();
         let mut db = manager.open(&app)?;
         let run = run::status(&db, &request.run_id)?;
         manager.with_recovery(&run.run_id, || {
             if matches!(run.status.as_str(), "NeedsAttention" | "Stopping") {
-                manager.complete_cleanup(&mut db, &run.run_id)?;
+                manager.complete_cleanup(&app, &mut db, &run.run_id, Some(&request))?;
             }
             run::status(&db, &run.run_id)
         })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn test_env_resource_recovery_details(
+    app: AppHandle,
+    request: Value,
+) -> Result<Vec<csharp::ResourceRecoveryDetail>, TestEnvError> {
+    let request: run::RunRequest = decode(request)?;
+    background(move || {
+        csharp::recovery_details(
+            &app,
+            &app.state::<TestEnvironmentManager>().open(&app)?,
+            &request.run_id,
+        )
     })
     .await
 }
@@ -134,7 +163,7 @@ pub async fn test_env_keep_current(
         let id = mutation::run_id(&db, &request.mutation_id)?;
         manager.with_recovery(&id, || {
             mutation::keep(&mut db, request)?;
-            manager.settle_cleanup(&mut db, &id)?;
+            manager.settle_cleanup(&app, &mut db, &id)?;
             run::status(&db, &id)
         })
     })

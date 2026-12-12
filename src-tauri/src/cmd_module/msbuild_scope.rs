@@ -19,7 +19,7 @@ pub fn workspace_build_scopes(request: ScopeRequest) -> Vec<Scope> {
     scopes(&request.project_paths)
 }
 
-pub(super) fn scopes(projects: &[String]) -> Vec<Scope> {
+pub(crate) fn scopes(projects: &[String]) -> Vec<Scope> {
     let mut seen = BTreeSet::new();
     let mut paths = BTreeSet::new();
     for project in projects {

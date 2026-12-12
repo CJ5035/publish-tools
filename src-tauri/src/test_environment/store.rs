@@ -39,6 +39,26 @@ CREATE TABLE t_test_env_mutation (
     confirmed_identity TEXT, confirmed_hash TEXT, confirmed_utc TEXT, UNIQUE(run_id,path_key)
 );";
 
+const RESOURCE_SCHEMA: &str = "
+ALTER TABLE t_test_env_run ADD COLUMN checks_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE t_test_env_run ADD COLUMN readiness TEXT;
+ALTER TABLE t_test_env_run ADD COLUMN attention_code TEXT;
+ALTER TABLE t_test_env_mutation ADD COLUMN expected_mtime INTEGER;
+CREATE TABLE t_test_env_resource (
+    id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL, component TEXT NOT NULL,
+    resource_key TEXT NOT NULL DEFAULT 'host', phase TEXT NOT NULL, vs_owner TEXT NOT NULL,
+    host_owner TEXT NOT NULL, solution_path TEXT, project_path TEXT, endpoint TEXT,
+    local_port INTEGER, vs_pid INTEGER, vs_created INTEGER, host_pid INTEGER,
+    host_created INTEGER, intent_json TEXT NOT NULL, vs_fields_json TEXT NOT NULL DEFAULT '{}',
+    updated_utc TEXT NOT NULL, UNIQUE(run_id,component,resource_key)
+);";
+const LIVE_VS_INDEX: &str =
+    "CREATE UNIQUE INDEX ix_test_env_live_vs ON t_test_env_resource(vs_pid,vs_created)
+     WHERE vs_pid IS NOT NULL AND vs_created IS NOT NULL AND phase NOT IN ('Released','Detached')";
+const LIVE_PORT_INDEX: &str =
+    "CREATE UNIQUE INDEX ix_test_env_live_port ON t_test_env_resource(local_port)
+     WHERE local_port IS NOT NULL AND host_owner IN ('planned','created') AND phase NOT IN ('Released','Detached')";
+
 const V1_COLUMNS: &[(&str, &str, &str)] = &[
     (
         "t_test_env_schema_version",
@@ -62,6 +82,12 @@ const V2_COLUMNS: &[(&str, &str, &str)] = &[
     ("t_test_env_log", "seq,run_id,stage,code,message,created_utc", "seq"),
     ("t_test_env_mutation", "id,run_id,path_key,display_path,original_exists,original_cipher,original_sha256,expected_sha256,original_mtime,original_attrs,parent_identity,file_identity,phase,decision_rev,confirmed_identity,confirmed_hash,confirmed_utc", "id"),
 ];
+const V3_COLUMNS: &[(&str, &str, &str)] = &[
+    ("t_test_env_run", "id,request_id,request_hash,profile_id,revision,snapshot_json,status,stage,cancel_requested,error_code,cleanup,created_utc,updated_utc,checks_json,readiness,attention_code", "id"),
+    ("t_test_env_log", "seq,run_id,stage,code,message,created_utc", "seq"),
+    ("t_test_env_mutation", "id,run_id,path_key,display_path,original_exists,original_cipher,original_sha256,expected_sha256,original_mtime,original_attrs,parent_identity,file_identity,phase,decision_rev,confirmed_identity,confirmed_hash,confirmed_utc,expected_mtime", "id"),
+    ("t_test_env_resource", "id,run_id,component,resource_key,phase,vs_owner,host_owner,solution_path,project_path,endpoint,local_port,vs_pid,vs_created,host_pid,host_created,intent_json,vs_fields_json,updated_utc", "id"),
+];
 
 pub(super) fn migrate(db: &mut Connection) -> Result<(), TestEnvError> {
     migrate_schema(db).map_err(|_| TestEnvError::unavailable())
@@ -83,7 +109,20 @@ fn migrate_schema(db: &mut Connection) -> rusqlite::Result<()> {
             return Err(rusqlite::Error::InvalidQuery);
         }
     }
-    validate_v2(&tx)?;
+    if version < 3 {
+        validate_run_schema(&tx, 2)?;
+        tx.execute_batch(RESOURCE_SCHEMA)?;
+        tx.execute(LIVE_VS_INDEX, [])?;
+        tx.execute(LIVE_PORT_INDEX, [])?;
+        if tx.execute(
+            "UPDATE t_test_env_schema_version SET version=3 WHERE singleton=1 AND version=2",
+            [],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    validate_current(&tx)?;
     tx.commit()
 }
 
@@ -119,16 +158,35 @@ fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
         |row| row.get(0),
     )?;
     match (version, tables) {
-        (1, 3) | (2, 6) => Ok(version),
+        (1, 3) | (2, 6) | (3, 7) => Ok(version),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
 
-pub(super) fn validate_v2(db: &Connection) -> rusqlite::Result<()> {
-    if schema_version(db)? != 2 {
+pub(super) fn validate_current(db: &Connection) -> rusqlite::Result<()> {
+    validate_run_schema(db, 3)?;
+    verify_index(
+        db,
+        "t_test_env_resource",
+        None,
+        "run_id,component,resource_key",
+        true,
+    )?;
+    verify_partial_index(
+        db,
+        "ix_test_env_live_vs",
+        "vs_pid,vs_created",
+        LIVE_VS_INDEX,
+    )?;
+    verify_partial_index(db, "ix_test_env_live_port", "local_port", LIVE_PORT_INDEX)
+}
+
+fn validate_run_schema(db: &Connection, version: i64) -> rusqlite::Result<()> {
+    if schema_version(db)? != version {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    for &(table, columns, primary_key) in V2_COLUMNS {
+    let layout = if version == 2 { V2_COLUMNS } else { V3_COLUMNS };
+    for &(table, columns, primary_key) in layout {
         verify_table(db, table, columns, primary_key)?;
     }
     verify_index(db, "t_test_env_run", None, "request_id", true)?;
@@ -172,7 +230,8 @@ fn verify_table(
         let kind = match name.as_str() {
             "singleton" | "version" | "project_id" | "environment" | "revision" | "archived"
             | "cancel_requested" | "seq" | "original_exists" | "original_mtime"
-            | "original_attrs" | "decision_rev" => "INTEGER",
+            | "original_attrs" | "decision_rev" | "expected_mtime" | "local_port" | "vs_pid"
+            | "vs_created" | "host_pid" | "host_created" => "INTEGER",
             "original_cipher" => "BLOB",
             _ => "TEXT",
         };
@@ -190,12 +249,24 @@ fn verify_table(
                 | "confirmed_identity"
                 | "confirmed_hash"
                 | "confirmed_utc"
-        );
-        let default = matches!(
-            name.as_str(),
-            "archived" | "cancel_requested" | "decision_rev"
-        )
-        .then_some("0");
+                | "readiness"
+                | "attention_code"
+                | "expected_mtime"
+                | "solution_path"
+                | "project_path"
+                | "local_port"
+                | "vs_pid"
+                | "vs_created"
+                | "host_pid"
+                | "host_created"
+        ) || (table == "t_test_env_resource" && name == "endpoint");
+        let default = match name.as_str() {
+            "archived" | "cancel_requested" | "decision_rev" => Some("0"),
+            "checks_json" => Some("'[]'"),
+            "resource_key" => Some("'host'"),
+            "vs_fields_json" => Some("'{}'"),
+            _ => None,
+        };
         if !row.get::<_, String>(1)?.eq_ignore_ascii_case(kind)
             || row.get::<_, bool>(2)? == nullable
             || row.get::<_, Option<String>>(3)?.as_deref() != default
@@ -222,9 +293,84 @@ fn verify_index(
     valid.then_some(()).ok_or(rusqlite::Error::InvalidQuery)
 }
 
+fn verify_partial_index(
+    db: &Connection,
+    name: &str,
+    columns: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let valid: bool = db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM pragma_index_list('t_test_env_resource') i
+           JOIN sqlite_schema s ON s.name=i.name AND s.type='index'
+           WHERE i.name=?1 AND i.[unique]=1 AND i.partial=1 AND s.sql=?3
+           AND (SELECT group_concat(coalesce(name,'')) FROM
+                (SELECT name FROM pragma_index_info(i.name) ORDER BY seqno))=?2)",
+        (name, columns, definition),
+        |row| row.get(0),
+    )?;
+    valid.then_some(()).ok_or(rusqlite::Error::InvalidQuery)
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
+
+    #[test]
+    fn phase3_schema_preserves_v2_and_checks_partial_index_predicate() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(super::INITIAL_SCHEMA).unwrap();
+        db.execute_batch(super::RUN_SCHEMA).unwrap();
+        db.execute_batch(
+            "UPDATE t_test_env_schema_version SET version=2;
+             INSERT INTO t_test_env_run VALUES('legacy','req','hash','profile',2,
+                 '{\"components\":[\"WebApiHost\"],\"credentialRefs\":[\"connector-v2\"]}',
+                 'NeedsAttention','Restore',0,'BuildFailed','Pending','t','t');
+             INSERT INTO t_test_env_mutation
+                 (id,run_id,path_key,display_path,original_exists,expected_sha256,parent_identity,phase)
+                 VALUES('file','legacy','key','path',0,'hash','parent','Applied');
+             CREATE TABLE unrelated(id TEXT);
+             CREATE INDEX ix_test_env_live_vs ON unrelated(id);",
+        )
+        .unwrap();
+        assert_eq!(
+            super::migrate(&mut db).unwrap_err().code,
+            "ModuleUnavailable"
+        );
+        assert_eq!(super::schema_version(&db).unwrap(), 2);
+        assert!(db
+            .prepare("SELECT checks_json FROM t_test_env_run")
+            .is_err());
+
+        db.execute("DROP INDEX ix_test_env_live_vs", []).unwrap();
+        for _ in 0..2 {
+            super::migrate(&mut db).unwrap();
+            assert_eq!(super::schema_version(&db).unwrap(), 3);
+            let record: (String, String, Option<i64>) = db
+                .query_row(
+                    "SELECT r.error_code,r.checks_json,m.expected_mtime FROM t_test_env_run r
+                 JOIN t_test_env_mutation m ON m.run_id=r.id WHERE r.id='legacy'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(record, ("BuildFailed".into(), "[]".into(), None));
+            assert!(super::super::config_profile::committed_references(&db)
+                .unwrap()
+                .contains("connector-v2"));
+        }
+        db.execute_batch(
+            "DROP INDEX ix_test_env_live_vs;
+             CREATE UNIQUE INDEX ix_test_env_live_vs ON t_test_env_resource(vs_pid,vs_created)
+              WHERE 0;",
+        )
+        .unwrap();
+        assert_eq!(
+            super::migrate(&mut db).unwrap_err().code,
+            "ModuleUnavailable"
+        );
+        assert!(super::super::config_profile::committed_references(&db).is_err());
+    }
 
     #[test]
     fn phase1_schema() {
@@ -246,7 +392,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (2, String::from("升级前项目")));
+        assert_eq!(row, (3, String::from("升级前项目")));
         assert_eq!(
             db.query_row("SELECT id,state FROM t_publish_job", [], |row| Ok((
                 row.get::<_, String>(0)?,
@@ -267,7 +413,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 0);
-        db.execute("UPDATE t_test_env_schema_version SET version=3", [])
+        db.execute("UPDATE t_test_env_schema_version SET version=4", [])
             .unwrap();
         assert_eq!(
             super::migrate(&mut db).unwrap_err().code,
@@ -278,7 +424,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
     }
 
     #[test]

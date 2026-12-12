@@ -2,7 +2,8 @@ import { cmdInvoke } from '@/utils/command';
 import type {
 	ConnectorItem, ConnectorKind, ConnectorPreview, ConnectorSaveRequest, ProfileDetail,
 	McpEndpoints, ProfileFilter, ProfileItem, SaveRequest, ScanRequest, ScanResult,
-	FileEvidence, LogPage, RecoveryDetail, RunSummary, StartRequest, WorkspaceHold,
+	CheckRequest, CheckSummary, FileEvidence, LogPage, RecoveryDetail, ResourceConfirmation, ResourceRecoveryDetail,
+	RunSummary, StartRequest, WorkspaceHold,
 } from '@/types/testEnvironment';
 
 async function requestData<T>(command: string, request?: object): Promise<T> {
@@ -30,12 +31,15 @@ export const testEnvironmentDb = {
 	setMcpEnabled: (enabled: boolean) => requestData<McpEndpoints>('test_env_set_mcp_enabled', { enabled }),
 	getClientConfig: () => requestData<object>('test_env_get_client_config'),
 	start: (request: StartRequest) => requestData<RunSummary>('test_env_start', request),
+	check: (request: CheckRequest) => requestData<CheckSummary>('test_env_check_environment', request),
 	status: (runId: string) => requestData<RunSummary>('test_env_status', { runId }),
 	stop: (runId: string) => requestData<RunSummary>('test_env_stop', { runId }),
 	logs: (runId: string, cursor: number) => requestData<LogPage>('test_env_logs', { runId, cursor }),
 	runs: (profileId?: string) => requestData<RunSummary[]>('test_env_list_runs', { profileId }),
 	recovery: (runId: string) => requestData<RecoveryDetail[]>('test_env_get_recovery_details', { runId }),
-	retryRecovery: (runId: string) => requestData<RunSummary>('test_env_retry_recovery', { runId }),
+	resourceRecovery: (runId: string) => requestData<ResourceRecoveryDetail[]>('test_env_resource_recovery_details', { runId }),
+	retryRecovery: (runId: string, confirmation?: ResourceConfirmation) =>
+		requestData<RunSummary>('test_env_retry_recovery', { runId, confirmation }),
 	keepCurrent: (request: FileEvidence & { mutationId: string; decisionRev: number }) =>
 		requestData<RunSummary>('test_env_keep_current', request),
 	saveRecoveryCopy: (mutationId: string, destination: string) =>

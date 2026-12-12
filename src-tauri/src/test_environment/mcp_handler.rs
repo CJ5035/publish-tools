@@ -1,5 +1,5 @@
 use super::{
-    commands::background, config_profile::identifier, run, ProfileFilter, TestEnvError,
+    commands::background, config_profile::identifier, preflight, run, ProfileFilter, TestEnvError,
     TestEnvironmentManager,
 };
 use crate::mcp::{bridge, queue};
@@ -55,6 +55,21 @@ fn structured(
 
 #[tool_router]
 impl TestEnvHandler {
+    #[tool(description = "只读检查已保存配置、所选组件、端口和测试数据库，返回是否可启动")]
+    async fn check_environment(
+        &self,
+        Parameters(request): Parameters<preflight::CheckRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        structured(
+            background(move || {
+                app.state::<TestEnvironmentManager>()
+                    .check_environment(&app, request)
+            })
+            .await,
+        )
+    }
+
     #[tool(description = "受理测试环境启动，使用同一 requestId 和参数可查询原运行")]
     async fn start_environment(
         &self,

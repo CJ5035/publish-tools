@@ -2,10 +2,18 @@ use super::config_profile::{conflict, identifier, invalid_input, public_endpoint
 use super::{credentials, TestEnvError};
 use axum::http::{HeaderName, HeaderValue};
 use hmac::{Hmac, Mac};
+use rmcp::{
+    model::{CallToolRequestParams, CallToolResult, JsonObject, Tool},
+    service::{RoleClient, RunningService},
+    transport::{
+        streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
+    },
+    ServiceExt,
+};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
-use std::{collections::BTreeMap, fs::File, io::Read, sync::OnceLock};
+use std::{collections::BTreeMap, fs::File, io::Read, sync::OnceLock, time::Duration};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -57,15 +65,352 @@ pub(super) struct SaveConnector {
     auth: AuthChange,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectorItem {
-    id: String,
-    version: i64,
+    pub(super) id: String,
+    pub(super) version: i64,
     kind: String,
     transport: String,
     endpoint: String,
     has_credential: bool,
+}
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const IDENTITY_SQL: &str = "SELECT SERVERPROPERTY('ServerName') AS instance_name, DB_NAME() AS database_name,
+ CONNECTIONPROPERTY('local_net_address') AS local_net_address, CONNECTIONPROPERTY('local_tcp_port') AS local_tcp_port";
+const COUNT_SUFFIX: &str =
+    ", COUNT(*) AS unlicensed_count FROM SYS_APP_LNS WHERE ID LIKE 'Unlicensed%'";
+const IDENTITY_COLUMNS: &[&str] = &[
+    "instance_name",
+    "database_name",
+    "local_net_address",
+    "local_tcp_port",
+];
+
+pub(super) struct Session {
+    client: RunningService<RoleClient, ()>,
+    tools: Vec<Tool>,
+}
+
+impl Session {
+    pub async fn open(snapshot: &super::run::SnapshotConnector) -> Result<Self, TestEnvError> {
+        if snapshot.item.transport != "http" {
+            return Err(unavailable());
+        }
+        let endpoint = public_endpoint(&snapshot.item.endpoint).map_err(|_| unavailable())?;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint);
+        if let Some(target) = &snapshot.credential_ref {
+            let raw = credentials::read(target)
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            let auth: Authentication = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
+            if !valid_authentication(&auth) {
+                return Err(unavailable());
+            }
+            for (name, value) in auth.headers {
+                let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| unavailable())?;
+                if matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "proxy-authorization"
+                        | "mcp-session-id"
+                        | "mcp-protocol-version"
+                ) {
+                    return Err(unavailable());
+                }
+                let mut value = HeaderValue::from_str(&value).map_err(|_| unavailable())?;
+                value.set_sensitive(true);
+                config.custom_headers.insert(name, value);
+            }
+        }
+        tokio::time::timeout(REQUEST_TIMEOUT, async move {
+            let transport = StreamableHttpClientTransport::from_config(config);
+            let client = ().serve(transport).await.map_err(|_| unavailable())?;
+            let tools = client.list_all_tools().await.map_err(|_| unavailable())?;
+            Ok(Self { client, tools })
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    pub fn tool(&self, name: &str) -> Result<&Tool, TestEnvError> {
+        self.tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or_else(unavailable)
+    }
+
+    async fn call_result(
+        &self,
+        name: &'static str,
+        arguments: JsonObject,
+    ) -> Result<Option<CallToolResult>, TestEnvError> {
+        let tool = self.tool(name)?;
+        validate_arguments(&tool.input_schema, &arguments)?;
+        let request = CallToolRequestParams::new(name).with_arguments(arguments);
+        let reply =
+            match tokio::time::timeout(REQUEST_TIMEOUT, self.client.call_tool(request)).await {
+                Ok(reply) => reply.map_err(|_| unavailable())?,
+                Err(_) => return Ok(None),
+            };
+        if reply.is_error == Some(true) {
+            return Err(unavailable());
+        }
+        Ok(Some(reply))
+    }
+
+    pub async fn call_tfs_text(
+        &mut self,
+        connector: &super::run::SnapshotConnector,
+        name: &'static str,
+        arguments: JsonObject,
+    ) -> Result<String, TestEnvError> {
+        let reply = match self.call_result(name, arguments.clone()).await? {
+            None if matches!(name, "tfs_status" | "tfs_history" | "tfs_diff") => {
+                *self = Self::open(connector).await?;
+                self.call_result(name, arguments).await?
+            }
+            reply => reply,
+        }
+        .ok_or_else(unavailable)?;
+        let [block] = reply.content.as_slice() else {
+            return Err(unavailable());
+        };
+        Ok(block.as_text().ok_or_else(unavailable)?.text.clone())
+    }
+
+    pub async fn call(
+        &self,
+        name: &'static str,
+        arguments: JsonObject,
+    ) -> Result<serde_json::Value, TestEnvError> {
+        let reply = self
+            .call_result(name, arguments)
+            .await?
+            .ok_or_else(unavailable)?;
+        if let Some(value) = reply.structured_content {
+            return Ok(value);
+        }
+        let [block] = reply.content.as_slice() else {
+            return Err(unavailable());
+        };
+        let text = block.as_text().ok_or_else(unavailable)?;
+        serde_json::from_str(&text.text).map_err(|_| unavailable())
+    }
+
+    pub async fn query(
+        &self,
+        project: &str,
+        environment: &str,
+        database_type: &str,
+        count: bool,
+    ) -> Result<DatabaseReading, TestEnvError> {
+        let tool = self.tool("query_sql")?;
+        let fields = tool
+            .input_schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(unavailable)?;
+        let sql = if count {
+            format!("{IDENTITY_SQL}{COUNT_SUFFIX}")
+        } else {
+            IDENTITY_SQL.into()
+        };
+        let mut args = JsonObject::from_iter([
+            ("project".into(), project.into()),
+            ("environment".into(), environment.into()),
+            ("sql".into(), sql.into()),
+        ]);
+        for field in ["database_type", "databaseType"] {
+            if fields.contains_key(field) {
+                args.insert(field.into(), database_type.into());
+            }
+        }
+        DatabaseReading::parse(self.call("query_sql", args).await?, count)
+    }
+}
+
+fn validate_arguments(schema: &JsonObject, args: &JsonObject) -> Result<(), TestEnvError> {
+    let properties = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(unavailable)?;
+    if schema.get("required").is_some_and(|required| {
+        required.as_array().is_none_or(|names| {
+            names
+                .iter()
+                .any(|name| name.as_str().is_none_or(|name| !args.contains_key(name)))
+        })
+    }) {
+        return Err(unavailable());
+    }
+    for (name, value) in args {
+        let spec = properties.get(name).ok_or_else(unavailable)?;
+        let matches_type = |kind: &str| match kind {
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "null" => value.is_null(),
+            _ => false,
+        };
+        let matches = match spec.get("type") {
+            Some(serde_json::Value::String(kind)) => matches_type(kind),
+            Some(serde_json::Value::Array(kinds)) => {
+                kinds.iter().all(serde_json::Value::is_string)
+                    && kinds
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(matches_type)
+            }
+            _ => false,
+        };
+        if !matches
+            || spec
+                .get("enum")
+                .is_some_and(|enums| enums.as_array().is_none_or(|v| !v.contains(value)))
+        {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DatabaseIdentity {
+    pub instance: String,
+    pub database: String,
+    pub address: Option<std::net::IpAddr>,
+    pub port: Option<u16>,
+}
+
+pub(super) struct DatabaseReading {
+    pub identity: DatabaseIdentity,
+    pub count: Option<u64>,
+}
+
+impl DatabaseReading {
+    fn parse(value: serde_json::Value, count: bool) -> Result<Self, TestEnvError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            columns: Vec<String>,
+            rows: Vec<Vec<serde_json::Value>>,
+            row_count: u64,
+            truncated: bool,
+        }
+        let reply: Reply = serde_json::from_value(value).map_err(|_| unavailable())?;
+        let mut expected = IDENTITY_COLUMNS.to_vec();
+        if count {
+            expected.push("unlicensed_count");
+        }
+        let [row] = reply.rows.as_slice() else {
+            return Err(unavailable());
+        };
+        if reply.truncated
+            || reply.row_count != 1
+            || row.len() != expected.len()
+            || reply.columns.iter().map(String::as_str).ne(expected)
+        {
+            return Err(unavailable());
+        }
+        let text = |col: usize| {
+            row[col]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                .map(str::to_owned)
+                .ok_or_else(unavailable)
+        };
+        let instance = text(0)?;
+        let database = text(1)?;
+        let address = if row[2].is_null() {
+            None
+        } else {
+            Some(text(2)?.parse().map_err(|_| unavailable())?)
+        };
+        let port = if row[3].is_null() {
+            None
+        } else {
+            Some(
+                row[3]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|port| *port != 0)
+                    .ok_or_else(unavailable)?,
+            )
+        };
+        let count = if count {
+            Some(row[4].as_u64().ok_or_else(unavailable)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            identity: DatabaseIdentity {
+                instance,
+                database,
+                address,
+                port,
+            },
+            count,
+        })
+    }
+}
+
+fn unavailable() -> TestEnvError {
+    TestEnvError::new("ConnectorUnavailable", "连接器未返回符合协议的只读结果")
+}
+
+#[cfg(test)]
+mod phase3_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn phase3_tfs_history_accepts_a_string_with_a_nullable_path_schema() {
+        let schema = json!({
+            "properties": {
+                "workingDirectory": { "type": "string" },
+                "filePath": { "type": ["string", "null"] },
+                "maxCount": { "type": "integer" }
+            },
+            "required": ["workingDirectory"]
+        });
+        let mut arguments = json!({
+            "workingDirectory": r"C:\Fixture",
+            "filePath": r"bin\appsettings.json",
+            "maxCount": 1,
+        });
+        assert!(
+            validate_arguments(schema.as_object().unwrap(), arguments.as_object().unwrap()).is_ok()
+        );
+        arguments["filePath"] = json!(42);
+        assert!(
+            validate_arguments(schema.as_object().unwrap(), arguments.as_object().unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn phase3_preflight_database_payload_matches_the_live_connector_contract() {
+        let fixture = json!({
+            "columns": ["instance_name","database_name","local_net_address","local_tcp_port","unlicensed_count"],
+            "rows": [["FIXTURE", "MES_TEST", "192.0.2.1", 1433, 0]],
+            "rowCount": 1, "truncated": false,
+        });
+        let reading = DatabaseReading::parse(fixture.clone(), true).unwrap();
+        assert_eq!(reading.count, Some(0));
+        assert_eq!(reading.identity.database, "MES_TEST");
+        for invalid in [json!(-1), json!(null), json!("0"), json!(1.5)] {
+            let mut value = fixture.clone();
+            value["rows"][0][4] = invalid;
+            assert!(DatabaseReading::parse(value, true).is_err());
+        }
+        let mut empty = fixture;
+        empty["rows"] = json!([]);
+        assert!(DatabaseReading::parse(empty, true).is_err());
+    }
 }
 
 fn connector_row(row: &Row<'_>) -> rusqlite::Result<(ConnectorItem, Option<String>)> {

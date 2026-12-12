@@ -1,9 +1,13 @@
 export type Environment = 1 | 2 | 3 | 4;
 export type Component = 'WebClient' | 'WebApiHost' | 'PDA';
 export type ProfileFilter = { projectId?: number; environment?: Environment };
-export type HostChoice = { projectFile: string; launchProfile: string };
+export type HostChoice = {
+	projectFile: string; launchProfile: string; expectedEnvironment?: string; workingDirectory?: string;
+	probe?: { path: string; status: number; marker?: string };
+};
 export type Account = { alias: string; username: string; expectedOrg: string; credentialRef?: string };
-export type Backend = { source: 'runApi' | 'existingApi'; url?: string; identityEvidence?: string };
+export type EvidenceSource = { kind: 'localConfig'; path: string } | { kind: 'identityEndpoint'; url: string };
+export type Backend = { source: 'runApi' | 'existingApi'; url?: string; identityEvidence?: string; evidenceSource?: EvidenceSource };
 
 export type StartRequest = {
 	profileId: string;
@@ -16,14 +20,30 @@ export type StartRequest = {
 
 export type RunStatus = 'Accepted' | 'Preflighting' | 'Starting' | 'Verifying' | 'Ready' | 'Stopping' | 'Stopped' | 'Failed' | 'NeedsAttention';
 export type RunMessage = { code: string; message: string };
+export type RunCheck = RunMessage & {
+	component: Component | null; status: 'Verified' | 'Unverified' | 'Failed';
+	checkedUtc: string; source: string; field?: string;
+};
+export type CheckRequest = Pick<StartRequest, 'profileId' | 'webClientMode'> & { components?: Component[] };
+export type CheckSummary = {
+	profileId: string; revision: number; components: Component[]; checks: RunCheck[]; canStart: boolean;
+};
+export type RunResource = {
+	resourceId: string; component: string; resourceKey: string; phase: string; vsOwner: string; hostOwner: string;
+	solutionPath: string | null; projectPath: string | null; endpoint: string | null; localPort: number | null;
+	vsPid: number | null; vsCreated: string | null; hostPid: number | null; hostCreated: string | null; updatedUtc: string;
+};
 export type RunSummary = {
 	runId: string;
 	profileId: string;
 	status: RunStatus;
 	stage: string;
 	components: Component[];
-	checks: RunMessage[];
+	checks: RunCheck[];
 	error: RunMessage | null;
+	attention: RunMessage | null;
+	readiness: 'HostAvailable' | 'LoginPageAvailable' | null;
+	resources: RunResource[];
 	cleanup: string;
 	updatedUtc: string;
 };
@@ -32,6 +52,18 @@ export type LogPage = { items: RunLog[]; nextCursor: number };
 export type FileEvidence = { currentExists: boolean | null; currentIdentity: string | null; currentHash: string | null };
 export type RecoveryDetail = FileEvidence & {
 	mutationId: string; displayPath: string; originalExists: boolean; phase: string; decisionRev: number;
+};
+export type ResourceDecision = 'recheckStopped' | 'keepFields';
+export type ResourceConfirmation = {
+	resourceId: string; dispatchId: string; evidenceTag: string; decision: ResourceDecision;
+};
+export type ResourceRecoveryDetail = Omit<ResourceConfirmation, 'decision'> & {
+	component: string; phase: string; pendingAction: string | null; debugTargets: [number, string][];
+	currentFields: VisualStudioFields | null; expectedFields: VisualStudioFields | null; originalFields: VisualStudioFields | null;
+	actions: ResourceDecision[];
+};
+type VisualStudioFields = {
+	configuration: string | null; platform: string | null; startupProjects: string[]; suppressUi: boolean;
 };
 export type WorkspaceHold = {
 	operationId: string; ownerKind: string; ownerRef: string; appInstance: string;
@@ -44,7 +76,10 @@ export interface ProfileConfig {
 	web?: HostChoice & { mode: 'Local' | 'Remote'; autoLogin: boolean; account?: Account; backend?: Backend; browser?: string };
 	api?: HostChoice;
 	pda?: { root: string; script: string; loginFile: string; homeRoute: string; backend?: Backend; accounts: Account[]; browser?: string };
-	database?: { connectorId: string; project: string; environment: '测试' | '正式'; databaseType: string };
+	database?: {
+		connectorId: string; project: string; environment: '测试' | '正式'; databaseType: string;
+		aliasTargets?: { alias: string; project: string; connectorId?: string }[];
+	};
 	tfsConnectorId?: string;
 }
 

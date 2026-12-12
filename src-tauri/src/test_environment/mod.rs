@@ -1,9 +1,11 @@
 mod config_profile;
 mod connector;
 mod credentials;
+mod csharp;
 mod helper;
 pub(crate) mod mcp_handler;
 mod mutation;
+mod preflight;
 mod run;
 mod scan;
 pub(crate) mod store;
@@ -71,9 +73,25 @@ pub struct TestEnvironmentManager {
     initialization: Result<(), TestEnvError>,
     config_write: Mutex<()>,
     workers: Mutex<HashMap<String, CancellationToken>>,
+    held_files: csharp::HeldFiles,
 }
 
 impl TestEnvironmentManager {
+    fn check_environment(
+        &self,
+        app: &AppHandle,
+        request: preflight::CheckRequest,
+    ) -> Result<preflight::CheckSummary, TestEnvError> {
+        let db = self.open(app)?;
+        let profile_id = config_profile::identifier(&request.profile_id)?;
+        let snapshot = config_profile::check_snapshot(
+            &db,
+            &profile_id,
+            request.components.as_deref(),
+            request.web_client_mode,
+        )?;
+        preflight::inspect(app, &db, &profile_id, &snapshot, None).map(|(summary, _)| summary)
+    }
     pub fn new(app: &AppHandle) -> Self {
         credentials::initialize_namespace(&app.config().identifier);
         let initialization = crate::mcp::db::open_db(app)
@@ -87,6 +105,7 @@ impl TestEnvironmentManager {
             initialization,
             config_write: Mutex::new(()),
             workers: Mutex::new(HashMap::new()),
+            held_files: Mutex::new(HashMap::new()),
         }
     }
 
@@ -162,8 +181,10 @@ impl TestEnvironmentManager {
     ) -> Result<(), TestEnvError> {
         let mut db = self.open(app)?;
         let workspace = app.state::<crate::workspace::WorkspaceManager>();
-        if run::execute(&mut db, &workspace.instance, id, &token, None)? {
-            self.complete_cleanup(&mut db, id)?;
+        let mut driver =
+            csharp::CsharpDriver::new(app, &workspace.instance, &token, &self.held_files);
+        if run::execute(&mut db, &workspace.instance, id, &token, Some(&mut driver))? {
+            self.complete_cleanup(app, &mut db, id, None)?;
         }
         Ok(())
     }
@@ -173,7 +194,7 @@ impl TestEnvironmentManager {
         let mut db = self.open(app)?;
         for id in run::unfinished(&db)? {
             let result = run::claim_cleanup(&mut db, &id, None, true)
-                .and_then(|_| self.complete_cleanup(&mut db, &id));
+                .and_then(|_| self.complete_cleanup(app, &mut db, &id, None));
             if let Err(error) = result {
                 eprintln!("测试运行 {} 恢复未完成，错误码 {}", id, error.code);
             }
@@ -183,19 +204,44 @@ impl TestEnvironmentManager {
 
     fn complete_cleanup(
         &self,
+        app: &AppHandle,
         db: &mut rusqlite::Connection,
         id: &str,
+        confirmation: Option<&csharp::RecoveryRequest>,
     ) -> Result<(), TestEnvError> {
+        if let Err(error) = csharp::stop_resources(app, db, id, confirmation) {
+            self.settle_cleanup(app, db, id)?;
+            return if confirmation.is_some() && error.code == "RecoveryEvidenceChanged" {
+                Err(error)
+            } else {
+                Ok(())
+            };
+        }
+        if run::pending_resources(db, id)? {
+            return self.settle_cleanup(app, db, id);
+        }
+        self.held_files
+            .lock()
+            .map_err(|_| TestEnvError::unavailable())?
+            .remove(id);
         let restored = mutation::restore_run(db, id);
-        self.settle_cleanup(db, id)?;
+        self.settle_cleanup(app, db, id)?;
         match restored {
             Err(error) if error.code != "RestoreConflict" => Err(error),
             _ => Ok(()),
         }
     }
 
-    fn settle_cleanup(&self, db: &mut rusqlite::Connection, id: &str) -> Result<(), TestEnvError> {
+    fn settle_cleanup(
+        &self,
+        app: &AppHandle,
+        db: &mut rusqlite::Connection,
+        id: &str,
+    ) -> Result<(), TestEnvError> {
         run::finish_cleanup(db, id)?;
+        if let Err(error) = csharp::retire_probes(app, db, id) {
+            run::append(db, id, "Cleanup", &error.code, "启动验证文件有待清理")?;
+        }
         let _guard = self
             .config_write
             .lock()

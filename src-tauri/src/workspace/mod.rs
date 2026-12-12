@@ -367,6 +367,97 @@ pub(crate) fn acquire_prepared_test(
     }
     claim(tx, instance, run_id, "test", run_id, scopes)
 }
+
+pub(crate) fn check_test_read(
+    db: &Connection,
+    path: &Path,
+    run_id: Option<&str>,
+) -> Result<(), String> {
+    verify(db).map_err(db_error)?;
+    let physical = physical_key(path, true)?;
+    let mut query = db
+        .prepare(
+            "SELECT path_key,display_path,owner_kind,owner_ref FROM t_workspace_lease
+         WHERE owner_state<>'ReleasedConfirmed' AND access='write'
+           AND (?1 IS NULL OR operation_id<>?1)",
+        )
+        .map_err(db_error)?;
+    let mut rows = query.query([run_id]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let key: String = row.get(0).map_err(db_error)?;
+        if key == "*"
+            || key
+                .strip_prefix("file:")
+                .is_some_and(|p| overlaps(Path::new(&physical), Path::new(p)))
+        {
+            let path: String = row.get(1).map_err(db_error)?;
+            let kind: String = row.get(2).map_err(db_error)?;
+            let owner: String = row.get(3).map_err(db_error)?;
+            return Err(format!("WorkspaceBusy: {path} ({kind}: {owner})"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn narrow_test(
+    db: &mut Connection,
+    instance: &str,
+    run_id: &str,
+    keep: &[Scope],
+) -> Result<(), String> {
+    let mut required_paths = std::collections::BTreeMap::new();
+    for (key, _, access) in prepare(keep)? {
+        let write = required_paths.entry(key).or_insert(false);
+        *write |= access == "write";
+    }
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    verify(&tx).map_err(db_error)?;
+    let obsolete = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT path_key,access,owner_kind,owner_ref,app_instance,owner_state
+             FROM t_workspace_lease WHERE operation_id=?1",
+            )
+            .map_err(db_error)?;
+        let mut rows = stmt.query([run_id]).map_err(db_error)?;
+        let mut found = 0;
+        let mut obsolete = Vec::new();
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let key: String = row.get(0).map_err(db_error)?;
+            let access: String = row.get(1).map_err(db_error)?;
+            if row.get::<_, String>(2).map_err(db_error)? != "test"
+                || row.get::<_, String>(3).map_err(db_error)? != run_id
+                || row.get::<_, String>(4).map_err(db_error)? != instance
+                || row.get::<_, String>(5).map_err(db_error)? != "Active"
+            {
+                return Err("WorkspaceOwnerMismatch".into());
+            }
+            if let Some(write_required) = required_paths.get(&key) {
+                if *write_required && access != "write" {
+                    return Err("WorkspaceOwnerMismatch".into());
+                }
+                found += 1;
+            } else {
+                obsolete.push(key);
+            }
+        }
+        if required_paths.is_empty() || found != required_paths.len() {
+            return Err("WorkspaceOwnerMismatch".into());
+        }
+        obsolete
+    };
+    for key in obsolete {
+        tx.execute(
+            "DELETE FROM t_workspace_lease WHERE operation_id=?1 AND path_key=?2",
+            params![run_id, key],
+        )
+        .map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)
+}
+
 pub fn require_test_write(tx: &Transaction, run_id: &str, path_key: &str) -> Result<(), String> {
     verify(tx).map_err(db_error)?;
     let physical = Path::new(path_key.strip_prefix("file:").unwrap_or(path_key));
@@ -757,6 +848,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn phase3_output_narrowing_keeps_unique_paths_at_their_strongest_access() {
+        let f = Fixture::new();
+        let mut db = f.manager.database.open().unwrap();
+        let component = Scope {
+            path: format!(
+                "component:WebApiHost|{}",
+                f.scope("root/host.csproj", "write").path
+            ),
+            access: "write".into(),
+        };
+        let write = f.scope("root/host.csproj", "write");
+        let read = f.scope("root/host.csproj", "read");
+        let build = f.scope("other", "write");
+        let tx = db.transaction().unwrap();
+        acquire_test(
+            &tx,
+            &f.manager.instance,
+            "test",
+            &[component.clone(), write.clone(), build.clone()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        narrow_test(
+            &mut db,
+            &f.manager.instance,
+            "test",
+            &[component, write.clone(), read],
+        )
+        .unwrap();
+        assert!(f.manager.acquire("job", "unrelated", &[build]).is_ok());
+        assert!(f.manager.acquire("job", "overlap", &[write]).is_err());
     }
 
     #[test]

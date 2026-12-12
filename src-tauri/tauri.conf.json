@@ -22,7 +22,8 @@
     },
     "createUpdaterArtifacts": true,
     "resources": {
-      "resources/test_environment/bridge.ps1": "test_environment/bridge.ps1"
+      "resources/test_environment/bridge.ps1": "test_environment/bridge.ps1",
+      "resources/test_environment/startup_probe.cs": "test_environment/startup_probe.cs"
     }
   },
   "productName": "SmomPublish",

@@ -1,7 +1,32 @@
 use super::TestEnvError;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{path::PathBuf, time::Duration};
 use tauri::{path::BaseDirectory, AppHandle, Manager};
 
 pub(super) fn probe(app: &AppHandle, path: &str) -> Result<String, TestEnvError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Reply {
+        path: String,
+        ps_major: u32,
+        ps_minor: u32,
+    }
+    let reply: Reply = call(
+        app,
+        "probe",
+        &serde_json::json!({"path": path}),
+        Duration::from_secs(10),
+    )?;
+    if reply.path != path || (reply.ps_major, reply.ps_minor) != (5, 1) {
+        return Err(protocol_error());
+    }
+    Ok(format!(
+        "PowerShell {}.{} JSON 往返验证通过",
+        reply.ps_major, reply.ps_minor
+    ))
+}
+
+fn script_path(app: &AppHandle) -> Result<PathBuf, TestEnvError> {
     let script = app
         .path()
         .resolve("test_environment/bridge.ps1", BaseDirectory::Resource)
@@ -9,7 +34,41 @@ pub(super) fn probe(app: &AppHandle, path: &str) -> Result<String, TestEnvError>
     if !script.is_file() {
         return Err(unavailable());
     }
-    platform::probe(&script, path)
+    Ok(script)
+}
+
+pub(super) fn call<T: DeserializeOwned>(
+    app: &AppHandle,
+    op: &'static str,
+    fields: &impl Serialize,
+    timeout: Duration,
+) -> Result<T, TestEnvError> {
+    let mut request = serde_json::to_value(fields).map_err(|_| protocol_error())?;
+    request
+        .as_object_mut()
+        .ok_or_else(protocol_error)?
+        .insert("op".into(), op.into());
+    let input = serde_json::to_vec(&request).map_err(|_| protocol_error())?;
+    let bytes = platform::request(&script_path(app)?, input, timeout)?;
+    let mut reply =
+        serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| protocol_error())?;
+    if reply
+        .as_object_mut()
+        .and_then(|fields| fields.remove("op"))
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        != Some(op)
+    {
+        return Err(protocol_error());
+    }
+    serde_json::from_value(reply).map_err(|_| protocol_error())
+}
+
+fn protocol_error() -> TestEnvError {
+    TestEnvError::new(
+        "HelperProtocolError",
+        "PowerShell helper 的 JSON 回显校验失败",
+    )
 }
 
 fn unavailable() -> TestEnvError {
@@ -21,14 +80,14 @@ fn unavailable() -> TestEnvError {
 
 #[cfg(windows)]
 mod platform {
-    use super::{unavailable, TestEnvError};
-    use serde::Deserialize;
+    use super::{protocol_error, unavailable, TestEnvError};
     use std::{
         ffi::OsString,
-        io::{Read, Write},
+        io::{BufRead, BufReader, Read, Write},
         os::windows::{ffi::OsStringExt, process::CommandExt},
         path::{Path, PathBuf},
         process::{Child, Command, ExitStatus, Stdio},
+        sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
@@ -36,7 +95,6 @@ mod platform {
         SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW,
     };
 
-    const TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_BYTES: usize = 256 * 1024;
 
     fn powershell() -> Result<PathBuf, TestEnvError> {
@@ -51,13 +109,6 @@ mod platform {
             .join("WindowsPowerShell/v1.0/powershell.exe"))
     }
 
-    fn protocol_error() -> TestEnvError {
-        TestEnvError::new(
-            "HelperProtocolError",
-            "PowerShell helper 的 JSON 回显校验失败",
-        )
-    }
-
     fn process_error() -> TestEnvError {
         TestEnvError::new(
             "HelperExecutionFailed",
@@ -65,8 +116,8 @@ mod platform {
         )
     }
 
-    fn wait(child: &mut Child) -> Result<ExitStatus, TestEnvError> {
-        let deadline = Instant::now() + TIMEOUT;
+    fn wait(child: &mut Child, timeout: Duration) -> Result<ExitStatus, TestEnvError> {
+        let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Ok(status),
@@ -74,7 +125,7 @@ mod platform {
                 Ok(None) => {
                     return Err(TestEnvError::new(
                         "HelperTimeout",
-                        "PowerShell helper 在 10 秒内未完成探测",
+                        "PowerShell helper 未在操作截止时间前返回",
                     ))
                 }
                 Err(_) => return Err(process_error()),
@@ -82,18 +133,11 @@ mod platform {
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Reply {
-        op: String,
-        path: String,
-        ps_major: u32,
-        ps_minor: u32,
-    }
-
-    pub(super) fn probe(script: &Path, path: &str) -> Result<String, TestEnvError> {
-        let input = serde_json::to_vec(&serde_json::json!({"op":"probe", "path":path}))
-            .map_err(|_| protocol_error())?;
+    pub(super) fn request(
+        script: &Path,
+        input: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TestEnvError> {
         if input.len() > MAX_BYTES {
             return Err(protocol_error());
         }
@@ -112,43 +156,47 @@ mod platform {
             .map_err(|_| unavailable())?;
         let mut stdin = child.stdin.take().expect("helper stdin is piped");
         let stdout = child.stdout.take().expect("helper stdout is piped");
-        let bytes = thread::scope(|scope| {
-            let writer = scope.spawn(move || stdin.write_all(&input));
-            let reader = scope.spawn(move || {
-                let mut output = Vec::new();
-                stdout
-                    .take((MAX_BYTES + 1) as u64)
-                    .read_to_end(&mut output)?;
-                Ok::<_, std::io::Error>(output)
-            });
-            let status = wait(&mut child);
-            if status.is_err() {
+        let deadline = Instant::now() + timeout;
+        let (sent, written) = mpsc::channel();
+        thread::spawn(move || {
+            let result = stdin.write_all(&input);
+            drop(stdin);
+            let _ = sent.send(result);
+        });
+        let (reply, received) = mpsc::channel();
+        thread::spawn(move || {
+            let mut output = Vec::new();
+            let result = BufReader::new(stdout.take((MAX_BYTES + 1) as u64))
+                .read_until(b'\n', &mut output)
+                .map(|_| output);
+            let _ = reply.send(result);
+        });
+        let status = match wait(
+            &mut child,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(status) => status,
+            Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                return Err(error);
             }
-            if !status?.success() {
-                return Err(process_error());
-            }
-            writer
-                .join()
-                .map_err(|_| process_error())?
-                .map_err(|_| process_error())?;
-            reader
-                .join()
-                .map_err(|_| process_error())?
-                .map_err(|_| process_error())
-        })?;
+        };
+        if !status.success() {
+            return Err(process_error());
+        }
+        written
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| process_error())?
+            .map_err(|_| process_error())?;
+        let bytes = received
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| process_error())?
+            .map_err(|_| process_error())?;
         if bytes.len() > MAX_BYTES {
             return Err(protocol_error());
         }
-        let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| protocol_error())?;
-        if reply.op != "probe" || reply.path != path || (reply.ps_major, reply.ps_minor) != (5, 1) {
-            return Err(protocol_error());
-        }
-        Ok(format!(
-            "PowerShell {}.{} JSON 往返验证通过",
-            reply.ps_major, reply.ps_minor
-        ))
+        Ok(bytes)
     }
 }
 
@@ -157,7 +205,11 @@ mod platform {
     use super::{unavailable, TestEnvError};
     use std::path::Path;
 
-    pub(super) fn probe(_: &Path, _: &str) -> Result<String, TestEnvError> {
+    pub(super) fn request(
+        _: &Path,
+        _: Vec<u8>,
+        _: std::time::Duration,
+    ) -> Result<Vec<u8>, TestEnvError> {
         Err(unavailable())
     }
 }

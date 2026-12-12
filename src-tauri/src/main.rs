@@ -146,6 +146,8 @@ fn main() {
             SmomPublish::test_environment::commands::test_env_list_profiles,
             SmomPublish::test_environment::commands::test_env_start,
             SmomPublish::test_environment::commands::test_env_status,
+            SmomPublish::test_environment::commands::test_env_check_environment,
+            SmomPublish::test_environment::commands::test_env_resource_recovery_details,
             SmomPublish::test_environment::commands::test_env_logs,
             SmomPublish::test_environment::commands::test_env_stop,
             SmomPublish::test_environment::commands::test_env_list_runs,

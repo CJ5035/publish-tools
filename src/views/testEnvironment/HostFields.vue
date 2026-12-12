@@ -5,6 +5,30 @@
 			<el-option v-for="item in hosts" :key="item.projectFile" :value="item.projectFile" :label="item.projectFile" />
 		</el-select>
 	</el-form-item>
+	<el-form-item :label="label('expectedEnvironment')">
+		<el-input :model-value="modelValue.expectedEnvironment" placeholder="Development"
+			@update:model-value="update({ expectedEnvironment: $event.trim() || undefined })" />
+	</el-form-item>
+	<el-form-item :label="label('workingDirectory')">
+		<el-input :model-value="modelValue.workingDirectory" :placeholder="launch?.workingDirectory"
+			@update:model-value="update({ workingDirectory: $event.trim() || undefined })" />
+	</el-form-item>
+	<el-form-item :label="label('hostProbe')">
+		<el-switch :model-value="!!modelValue.probe"
+			@update:model-value="update({ probe: $event ? { path: '/', status: 200 } : undefined })" />
+	</el-form-item>
+	<template v-if="modelValue.probe">
+		<el-form-item :label="label('probePath')">
+			<el-input :model-value="modelValue.probe.path" @update:model-value="updateProbe({ path: $event })" />
+		</el-form-item>
+		<el-form-item :label="label('probeStatus')">
+			<el-input-number :model-value="modelValue.probe.status" :min="200" :max="499"
+				@update:model-value="updateProbe({ status: $event ?? 200 })" />
+		</el-form-item>
+		<el-form-item :label="label('probeMarker')">
+			<el-input :model-value="modelValue.probe.marker" @update:model-value="updateProbe({ marker: $event || undefined })" />
+		</el-form-item>
+	</template>
 	<el-form-item :label="label('launchProfile')">
 		<el-select :model-value="modelValue.launchProfile" filterable clearable @update:model-value="selectLaunch">
 			<el-option v-if="modelValue.launchProfile && !launch" :value="modelValue.launchProfile" :label="modelValue.launchProfile" />
@@ -47,7 +71,15 @@ function selectHost(value?: string) {
 }
 
 function selectLaunch(value?: string) {
-	emit('update:modelValue', { projectFile: props.modelValue.projectFile, launchProfile: value || '' });
+	update({ launchProfile: value || '' });
+}
+
+function update(fields: Partial<HostChoice>) {
+	emit('update:modelValue', { ...props.modelValue, ...fields });
+}
+
+function updateProbe(fields: Partial<NonNullable<HostChoice['probe']>>) {
+	if (props.modelValue.probe) update({ probe: { ...props.modelValue.probe, ...fields } });
 }
 </script>
 

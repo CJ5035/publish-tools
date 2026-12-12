@@ -39,7 +39,7 @@ pub struct ListRequest {
     pub(super) profile_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
     pub revision: i64,
@@ -53,7 +53,7 @@ pub(super) struct Snapshot {
     pub credential_refs: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SnapshotConnector {
     #[serde(flatten)]
@@ -82,15 +82,62 @@ pub struct RunSummary {
     components: Vec<Component>,
     checks: Vec<RunCheck>,
     error: Option<TestEnvError>,
+    attention: Option<TestEnvError>,
+    readiness: Option<String>,
+    resources: Vec<ResourceSummary>,
     cleanup: String,
     updated_utc: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RunCheck {
-    code: String,
-    message: String,
+pub(super) struct RunCheck {
+    pub code: String,
+    pub component: Option<Component>,
+    pub status: CheckStatus,
+    pub checked_utc: String,
+    pub source: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub(super) enum CheckStatus {
+    Verified,
+    Unverified,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceSummary {
+    resource_id: String,
+    component: String,
+    resource_key: String,
+    phase: String,
+    vs_owner: String,
+    host_owner: String,
+    solution_path: Option<String>,
+    project_path: Option<String>,
+    endpoint: Option<String>,
+    local_port: Option<u16>,
+    vs_pid: Option<u32>,
+    vs_created: Option<String>,
+    host_pid: Option<u32>,
+    host_created: Option<String>,
+    updated_utc: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ResourceIntent {
+    pub component: String,
+    pub solution_path: Option<String>,
+    pub project_path: Option<String>,
+    pub endpoint: String,
+    pub ports: Vec<u16>,
+    pub external: bool,
 }
 
 #[derive(Serialize)]
@@ -111,7 +158,20 @@ struct LogItem {
 }
 
 const SUMMARY: &str =
-    "SELECT id,profile_id,status,stage,snapshot_json,error_code,cleanup,updated_utc FROM t_test_env_run";
+    "SELECT id,profile_id,status,stage,snapshot_json,error_code,cleanup,updated_utc,
+    checks_json,readiness,attention_code,
+    (SELECT json_group_array(json_object(
+       'resourceId',s.id,'component',s.component,'resourceKey',s.resource_key,
+       'phase',s.phase,'vsOwner',s.vs_owner,'hostOwner',s.host_owner,
+       'solutionPath',s.solution_path,'projectPath',s.project_path,'endpoint',s.endpoint,
+       'localPort',s.local_port,'vsPid',coalesce(s.vs_pid,p.vs_pid),
+       'vsCreated',CAST(coalesce(s.vs_created,p.vs_created) AS TEXT),
+       'hostPid',s.host_pid,'hostCreated',CAST(s.host_created AS TEXT),'updatedUtc',s.updated_utc))
+     FROM (SELECT * FROM t_test_env_resource WHERE run_id=r.id ORDER BY component,resource_key) s
+     LEFT JOIN t_test_env_resource p ON s.vs_owner='shared'
+       AND p.id=json_extract(s.intent_json,'$.sharedVsResource') AND p.run_id=s.run_id
+       AND p.component='WebApiHost' AND p.resource_key='host')
+    FROM t_test_env_run r";
 
 impl StartRequest {
     fn normalize(&mut self) -> Result<String, TestEnvError> {
@@ -143,12 +203,24 @@ pub(super) fn error(code: &str) -> TestEnvError {
         "ComponentDriverUnavailable" => "当前版本还没有可用的组件启动驱动",
         "Interrupted" => "应用异常退出，已检查本轮占用及文件变更",
         "RestoreConflict" => "临时文件的当前状态需要人工核对",
+        "OwnershipUnknown" => "须核对宿主和 Visual Studio 的状态与归属，工作区仍由本轮占用",
         "RecoveryUnavailable" => "暂无法核对或恢复本轮工作区",
         "RunNotFound" => "运行记录不存在",
         "RequestConflict" => "此请求编号已用于不同的启动参数",
         "WorkspaceBusy" => "本轮测试需要的工作区正在被占用",
         "ResourceBusy" => "本轮测试需要的组件已被占用",
         "WorkspaceScopeUnverified" => "无法核对本轮测试的工作区路径",
+        "MissingDependency" => "使用本轮 API 时必须同时选择 WebApiHost",
+        "Cancelled" => "本轮已请求停止",
+        "ConnectorUnavailable" => "连接器未返回符合协议的只读结果",
+        "UnsupportedDatabaseType" => "仅支持已核验的 SQL Server 授权查询",
+        "HostProbeFailed" => "宿主未返回符合预期的只读探测结果",
+        "LocalApiVsUnverified" => {
+            "已有本机 API 必须通过 Visual Studio 调试启动，并保持在同一调试会话中"
+        }
+        "HostExited" => "本轮宿主已退出或目标发生变化",
+        "BuildFailed" => "Visual Studio 构建未成功或构建输出证据不一致",
+        "LicenseChanged" => "本轮观察到未授权记录增加",
         _ => "测试运行执行失败",
     };
     TestEnvError::new(code, message)
@@ -160,19 +232,33 @@ fn summary_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
         rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
     })?;
     let status: String = row.get(2)?;
-    let error = if status == "NeedsAttention" {
-        Some(error("RestoreConflict"))
+    let recorded_error = row.get::<_, Option<String>>(5)?.as_deref().map(error);
+    let attention_code: Option<String> = row.get(10)?;
+    let attention = attention_code
+        .as_deref()
+        .map(error)
+        .or_else(|| (status == "NeedsAttention").then(|| error("RestoreConflict")));
+    let mut checks: Vec<RunCheck> = json_column(row, 8)?;
+    let updated_utc: String = row.get(7)?;
+    if let Some(previous) = recorded_error
+        .as_ref()
+        .filter(|e| checks.is_empty() && e.code == "ComponentDriverUnavailable")
+    {
+        checks.push(RunCheck {
+            code: previous.code.clone(),
+            component: None,
+            status: CheckStatus::Failed,
+            checked_utc: updated_utc.clone(),
+            source: "worker".into(),
+            message: previous.message.clone(),
+            field: None,
+        });
+    }
+    let error = if status == "NeedsAttention" && attention_code.is_none() {
+        attention.clone()
     } else {
-        row.get::<_, Option<String>>(5)?.as_deref().map(error)
+        recorded_error
     };
-    let checks = error
-        .iter()
-        .filter(|error| error.code == "ComponentDriverUnavailable")
-        .map(|error| RunCheck {
-            code: error.code.clone(),
-            message: error.message.clone(),
-        })
-        .collect();
     Ok(RunSummary {
         run_id: row.get(0)?,
         profile_id: row.get(1)?,
@@ -181,8 +267,24 @@ fn summary_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
         components: snapshot.components,
         checks,
         error,
+        attention,
+        readiness: row.get(9)?,
+        resources: json_column(row, 11)?,
         cleanup: row.get(6)?,
-        updated_utc: row.get(7)?,
+        updated_utc,
+    })
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(row.get_ref(column)?.as_str()?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
     })
 }
 
@@ -292,7 +394,7 @@ pub(super) fn stop(db: &mut Connection, id: &str) -> Result<RunSummary, TestEnvE
     let id = identifier(id)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
-        "UPDATE t_test_env_run SET cancel_requested=1,updated_utc=?2
+        "UPDATE t_test_env_run SET cancel_requested=1,readiness=NULL,updated_utc=?2
          WHERE id=?1 AND cancel_requested=0 AND status IN ('Accepted','Preflighting','Starting','Verifying','Ready')",
         params![id, now()],
     )? == 1 {
@@ -313,7 +415,7 @@ pub(super) fn enter(
 ) -> Result<bool, TestEnvError> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let entered = tx.execute(
-        "UPDATE t_test_env_run SET status=?3,stage=?4,updated_utc=?5
+        "UPDATE t_test_env_run SET status=?3,stage=?4,readiness=NULL,updated_utc=?5
          WHERE id=?1 AND status=?2 AND cancel_requested=0",
         params![id, from, state, stage, now()],
     )? == 1;
@@ -327,12 +429,92 @@ pub(super) fn enter(
 }
 
 pub(super) trait ComponentDriver {
+    fn preflight(
+        &mut self,
+        _db: &mut Connection,
+        _id: &str,
+        _snapshot: &serde_json::Value,
+    ) -> Result<(), TestEnvError> {
+        Ok(())
+    }
     fn scopes(
         &self,
         snapshot: &serde_json::Value,
     ) -> Result<Vec<crate::workspace::Scope>, TestEnvError>;
-    fn start(&self, db: &mut Connection, id: &str) -> Result<(), TestEnvError>;
-    fn verify(&self, db: &mut Connection, id: &str) -> Result<(), TestEnvError>;
+    fn resources(&self) -> &[ResourceIntent] {
+        &[]
+    }
+    fn start(&mut self, db: &mut Connection, id: &str) -> Result<(), TestEnvError>;
+    fn verify(&mut self, db: &mut Connection, id: &str) -> Result<(), TestEnvError>;
+    fn readiness(&self) -> Option<&'static str> {
+        None
+    }
+    fn observe(
+        &mut self,
+        _db: &mut Connection,
+        _id: &str,
+        token: &CancellationToken,
+    ) -> Result<(), TestEnvError> {
+        tauri::async_runtime::block_on(token.cancelled());
+        Ok(())
+    }
+}
+
+pub(super) fn write_checks(
+    db: &Connection,
+    id: &str,
+    checks: &[RunCheck],
+) -> Result<(), TestEnvError> {
+    let raw = serde_json::to_string(checks).map_err(|_| TestEnvError::unavailable())?;
+    db.execute(
+        "UPDATE t_test_env_run SET checks_json=?2,updated_utc=?3 WHERE id=?1",
+        params![id, raw, now()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn record_check(
+    db: &mut Connection,
+    id: &str,
+    check: RunCheck,
+) -> Result<(), TestEnvError> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut checks = tx.query_row(
+        "SELECT checks_json FROM t_test_env_run WHERE id=?1",
+        [id],
+        |row| json_column::<Vec<RunCheck>>(row, 0),
+    )?;
+    if checks.len() >= 80 {
+        if let Some(index) = checks.iter().position(|c| c.source == check.source) {
+            checks.remove(index);
+        } else {
+            checks.remove(0);
+        }
+    }
+    append(&tx, id, &check.source, &check.code, &check.message)?;
+    checks.push(check);
+    write_checks(&tx, id, &checks)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn ready(
+    db: &mut Connection,
+    id: &str,
+    readiness: Option<&str>,
+) -> Result<bool, TestEnvError> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let summary = status(&tx, id)?;
+    let entered = tx.execute(
+        "UPDATE t_test_env_run SET status='Ready',stage='Verified',readiness=?2,checks_json=?3,updated_utc=?4
+         WHERE id=?1 AND status='Verifying' AND cancel_requested=0",
+        params![id, readiness, serde_json::to_string(&summary.checks).map_err(|_| TestEnvError::unavailable())?, now()],
+    )? == 1;
+    if entered {
+        append(&tx, id, "Verified", "Ready", "已完成本轮就绪检查")?;
+    }
+    tx.commit()?;
+    Ok(entered)
 }
 
 fn begin_start(
@@ -340,6 +522,7 @@ fn begin_start(
     instance: &str,
     id: &str,
     scopes: &[crate::workspace::Scope],
+    resources: &[ResourceIntent],
 ) -> Result<bool, TestEnvError> {
     let prepared =
         crate::workspace::prepare(scopes).map_err(|_| error("WorkspaceScopeUnverified"))?;
@@ -359,6 +542,7 @@ fn begin_start(
                 TestEnvError::new(code, &message)
             },
         )?;
+        reserve_resources(&tx, id, resources)?;
         append(
             &tx,
             id,
@@ -371,6 +555,72 @@ fn begin_start(
     }
     tx.commit()?;
     Ok(allowed)
+}
+
+fn reserve_resources(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    resources: &[ResourceIntent],
+) -> Result<(), TestEnvError> {
+    for resource in resources {
+        let mut ports = resource.ports.clone();
+        ports.sort_unstable();
+        ports.dedup();
+        let main_port = resource.ports.first().copied();
+        let children = ports.into_iter().filter(|port| Some(*port) != main_port);
+        let intent = serde_json::to_string(resource).map_err(|_| TestEnvError::unavailable())?;
+        let (phase, host_owner, vs_owner) = if resource.external {
+            ("External", "external", "none")
+        } else {
+            ("Intent", "planned", "planned")
+        };
+        for (key, port) in std::iter::once(("host".to_owned(), main_port))
+            .chain(children.map(|port| (format!("listen/{port}"), Some(port))))
+        {
+            if let Some(port) = port {
+                let conflict: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM t_test_env_resource
+                      WHERE local_port=?1 AND phase NOT IN ('Released','Detached')
+                        AND (host_owner IN ('planned','created') OR
+                             (?2=0 AND host_owner='external' AND run_id<>?3)))",
+                    params![port, resource.external, id],
+                    |row| row.get(0),
+                )?;
+                if conflict {
+                    return Err(error("ResourceBusy"));
+                }
+            }
+            tx.execute(
+                "INSERT INTO t_test_env_resource
+                 (id,run_id,component,resource_key,phase,vs_owner,host_owner,solution_path,
+                  project_path,endpoint,local_port,intent_json,updated_utc)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    id,
+                    resource.component,
+                    key,
+                    phase,
+                    vs_owner,
+                    host_owner,
+                    resource.solution_path,
+                    resource.project_path,
+                    resource.endpoint,
+                    port,
+                    intent,
+                    now()
+                ],
+            )
+            .map_err(|failure| {
+                if failure.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                    error("ResourceBusy")
+                } else {
+                    failure.into()
+                }
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn authorize_mutation(db: &Connection, id: &str) -> Result<(), TestEnvError> {
@@ -390,7 +640,7 @@ pub(super) fn execute(
     instance: &str,
     id: &str,
     token: &CancellationToken,
-    driver: Option<&dyn ComponentDriver>,
+    driver: Option<&mut dyn ComponentDriver>,
 ) -> Result<bool, TestEnvError> {
     let outcome = (|| {
         if !enter(db, id, "Accepted", "Preflighting", "Preflight")? {
@@ -403,8 +653,9 @@ pub(super) fn execute(
             |row| row.get(0),
         )?;
         let snapshot = serde_json::from_str(&snapshot).map_err(|_| TestEnvError::unavailable())?;
+        driver.preflight(db, id, &snapshot)?;
         let scopes = driver.scopes(&snapshot)?;
-        if !begin_start(db, instance, id, &scopes)? {
+        if !begin_start(db, instance, id, &scopes, driver.resources())? {
             return Ok(());
         }
         driver.start(db, id)?;
@@ -412,8 +663,8 @@ pub(super) fn execute(
             return Ok(());
         }
         driver.verify(db, id)?;
-        if enter(db, id, "Verifying", "Ready", "Verified")? {
-            tauri::async_runtime::block_on(token.cancelled());
+        if ready(db, id, driver.readiness())? {
+            driver.observe(db, id, token)?;
         }
         Ok::<(), TestEnvError>(())
     })();
@@ -434,7 +685,8 @@ pub(super) fn claim_cleanup(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let changed = tx.execute(
         "UPDATE t_test_env_run SET status='Stopping',stage='Cleanup',cleanup='InProgress',
-            error_code=CASE WHEN ?3 THEN 'Interrupted' WHEN cancel_requested=0 THEN ?2 END,updated_utc=?4
+            readiness=NULL,error_code=coalesce(error_code,CASE WHEN ?3 THEN 'Interrupted'
+                WHEN cancel_requested=0 THEN ?2 END),updated_utc=?4
          WHERE id=?1 AND (status IN ('Accepted','Preflighting','Starting','Verifying','Ready')
             OR (?3 AND status IN ('Stopping','Stopped','Failed')))",
         params![id, failure, interrupted, now()],
@@ -468,10 +720,20 @@ pub(super) fn unfinished(db: &Connection) -> Result<Vec<String>, TestEnvError> {
     let mut stmt = db.prepare(&format!(
         "SELECT r.id FROM t_test_env_run r WHERE r.cleanup!='Complete'
          OR EXISTS (SELECT 1 FROM t_test_env_mutation m WHERE m.run_id=r.id AND m.phase NOT IN ('Restored','KeptCurrent'))
+         OR EXISTS (SELECT 1 FROM t_test_env_resource s WHERE s.run_id=r.id AND s.phase NOT IN ('Released','Detached'))
          {leases} ORDER BY r.created_utc,r.id"
     ))?;
     let rows = stmt.query_map([], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub(super) fn pending_resources(db: &Connection, id: &str) -> Result<bool, TestEnvError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM t_test_env_resource
+           WHERE run_id=?1 AND phase NOT IN ('Released','Detached'))",
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn finish_cleanup(db: &mut Connection, id: &str) -> Result<(), TestEnvError> {
@@ -491,8 +753,14 @@ pub(super) fn finish_cleanup(db: &mut Connection, id: &str) -> Result<(), TestEn
             [id],
             |r| r.get::<_, bool>(0),
         )?;
-    let remaining = unresolved || (was_protected && !protected);
-    let (code, message) = if remaining {
+    let active_resources = pending_resources(&tx, id)?;
+    let remaining = unresolved || active_resources || (was_protected && !protected);
+    let (code, message) = if active_resources {
+        (
+            "OwnershipUnknown",
+            "存在需要核对的宿主或 Visual Studio 实例，继续保留本轮占用",
+        )
+    } else if remaining {
         ("RestoreConflict", "存在需要核对的文件，继续保留本轮占用")
     } else {
         ("CleanupCompleted", "已完成本轮清理")
@@ -501,9 +769,10 @@ pub(super) fn finish_cleanup(db: &mut Connection, id: &str) -> Result<(), TestEn
         "UPDATE t_test_env_run SET
            status=CASE WHEN ?2 THEN 'NeedsAttention' WHEN error_code IS NULL THEN 'Stopped' ELSE 'Failed' END,
            stage=CASE WHEN ?2 THEN 'Recovery' ELSE 'Finished' END,
-           cleanup=CASE WHEN ?2 THEN 'NeedsAttention' ELSE 'Complete' END,updated_utc=?3
+           cleanup=CASE WHEN ?2 THEN 'NeedsAttention' ELSE 'Complete' END,updated_utc=?3,
+           readiness=NULL,attention_code=CASE WHEN ?2 THEN ?4 END
          WHERE id=?1 AND status IN ('Stopping','NeedsAttention')",
-        params![id, remaining, now()],
+        params![id, remaining, now(), code],
     )?;
     if changed == 1 {
         if !remaining {
@@ -539,6 +808,128 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "profileId": PROFILE, "requestId": REQUEST, "components": components, "webAccountAlias": alias,
         })).unwrap()
+    }
+
+    #[test]
+    fn phase3_shared_visual_studio_summary_keeps_the_primary_binding_exclusive() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let run = accept(&mut db, request(&["WebApiHost", "WebClient"], None))
+            .unwrap()
+            .0
+            .run_id;
+        db.execute(
+            "INSERT INTO t_test_env_resource
+             (id,run_id,component,phase,vs_owner,host_owner,vs_pid,vs_created,intent_json,updated_utc)
+             VALUES ('api',?1,'WebApiHost','Bound','created','planned',42,134414529470907592,'{}','now'),
+                    ('web',?1,'WebClient','Bound','shared','planned',NULL,NULL,?2,'now')",
+            params![run, r#"{"sharedVsResource":"api"}"#],
+        )
+        .unwrap();
+        let snapshot = status(&db, &run).unwrap();
+        assert_eq!(snapshot.resources.len(), 2);
+        assert!(snapshot
+            .resources
+            .iter()
+            .all(|resource| resource.vs_pid == Some(42)
+                && resource.vs_created.as_deref() == Some("134414529470907592")));
+        assert!(db.execute(
+            "INSERT INTO t_test_env_resource
+             (id,run_id,component,phase,vs_owner,host_owner,vs_pid,vs_created,intent_json,updated_utc)
+             VALUES ('other','another-run','WebApiHost','Bound','borrowed','planned',42,134414529470907592,'{}','now')",
+            [],
+        ).is_err());
+    }
+
+    #[test]
+    fn phase3_schema_atomic_ports_and_cleanup_preserve_original_failure() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let first = accept(&mut db, request(&["WebApiHost"], None))
+            .unwrap()
+            .0
+            .run_id;
+        let mut second_request = request(&["WebApiHost"], None);
+        second_request.request_id = Uuid::new_v4().to_string();
+        let second = accept(&mut db, second_request).unwrap().0.run_id;
+        let intent = |ports, external| ResourceIntent {
+            component: "WebApiHost".into(),
+            solution_path: None,
+            project_path: None,
+            endpoint: "http://localhost:1102/".into(),
+            ports,
+            external,
+        };
+        let directory = std::env::temp_dir();
+        let scope = crate::workspace::Scope {
+            path: directory.to_string_lossy().into(),
+            access: "write".into(),
+        };
+        assert!(enter(&mut db, &first, "Accepted", "Preflighting", "Preflight").unwrap());
+        assert!(begin_start(
+            &mut db,
+            "test",
+            &first,
+            &[scope],
+            &[intent(vec![1102, 1103, 1103], false)]
+        )
+        .unwrap());
+        assert_eq!(status(&db, &first).unwrap().resources.len(), 2);
+        let tx = db.transaction().unwrap();
+        assert_eq!(
+            reserve_resources(&tx, &second, &[intent(vec![1101, 1102], false)])
+                .unwrap_err()
+                .code,
+            "ResourceBusy"
+        );
+        tx.rollback().unwrap();
+        assert!(status(&db, &second).unwrap().resources.is_empty());
+        let tx = db.transaction().unwrap();
+        assert_eq!(
+            reserve_resources(&tx, &second, &[intent(vec![1102], true)])
+                .unwrap_err()
+                .code,
+            "ResourceBusy"
+        );
+        tx.rollback().unwrap();
+        claim_cleanup(&mut db, &first, Some("BuildFailed"), false).unwrap();
+        finish_cleanup(&mut db, &first).unwrap();
+        let summary = status(&db, &first).unwrap();
+        assert_eq!(summary.status, "NeedsAttention");
+        assert_eq!(summary.error.unwrap().code, "BuildFailed");
+        assert_eq!(summary.attention.unwrap().code, "OwnershipUnknown");
+        assert!(unfinished(&db).unwrap().contains(&first));
+        db.execute(
+            "UPDATE t_test_env_resource SET phase='Released' WHERE run_id=?1",
+            [&first],
+        )
+        .unwrap();
+        finish_cleanup(&mut db, &first).unwrap();
+        assert_eq!(status(&db, &first).unwrap().status, "Failed");
+    }
+
+    #[test]
+    fn phase3_schema_external_ports_share_with_each_other_and_block_later_reservation() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let resource = |external| ResourceIntent {
+            component: "WebClientBackend".into(),
+            solution_path: None,
+            project_path: None,
+            endpoint: "http://localhost:1102/".into(),
+            ports: vec![1102],
+            external,
+        };
+        let tx = db.transaction().unwrap();
+        reserve_resources(&tx, "client-a", &[resource(true)]).unwrap();
+        reserve_resources(&tx, "client-b", &[resource(true)]).unwrap();
+        assert_eq!(
+            reserve_resources(&tx, "host", &[resource(false)])
+                .unwrap_err()
+                .code,
+            "ResourceBusy"
+        );
+        tx.commit().unwrap();
     }
 
     #[test]
@@ -639,7 +1030,7 @@ mod tests {
             }])
         }
 
-        fn start(&self, db: &mut Connection, id: &str) -> Result<(), TestEnvError> {
+        fn start(&mut self, db: &mut Connection, id: &str) -> Result<(), TestEnvError> {
             let original = format!("{:x}", Sha256::digest(b"phase2-original-config"));
             super::super::mutation::apply_file(
                 db,
@@ -654,7 +1045,7 @@ mod tests {
             Ok(())
         }
 
-        fn verify(&self, _: &mut Connection, _: &str) -> Result<(), TestEnvError> {
+        fn verify(&mut self, _: &mut Connection, _: &str) -> Result<(), TestEnvError> {
             if self.before_ready {
                 (self.after_write)();
             }
@@ -690,7 +1081,8 @@ mod tests {
                             barrier.wait();
                         },
                     };
-                    assert!(execute(&mut db, "test", id, &token, Some(&driver)).unwrap());
+                    let mut driver = driver;
+                    assert!(execute(&mut db, "test", id, &token, Some(&mut driver)).unwrap());
                     super::super::mutation::restore_run(&mut db, id).unwrap();
                     finish_cleanup(&mut db, id).unwrap();
                 });
@@ -761,7 +1153,7 @@ mod tests {
         let (accepted, true) = accept(&mut db, request).unwrap() else {
             panic!("fixture request reused")
         };
-        let driver = FixtureDriver {
+        let mut driver = FixtureDriver {
             path,
             before_ready: false,
             after_write: || {
@@ -777,7 +1169,7 @@ mod tests {
             "isolated-desktop-fixture",
             &accepted.run_id,
             &CancellationToken::new(),
-            Some(&driver),
+            Some(&mut driver),
         )
         .unwrap();
     }

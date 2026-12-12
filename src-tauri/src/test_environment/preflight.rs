@@ -1,0 +1,2227 @@
+use super::{
+    config_profile::{
+        self, Backend, BackendSource, Component, Database, DatabaseEnvironment, EvidenceSource,
+        HostChoice, HostProbe, ProfileConfig, WebMode,
+    },
+    connector::{DatabaseIdentity, Session},
+    helper, mutation,
+    run::{self, CheckStatus, ResourceIntent, RunCheck, Snapshot, SnapshotConnector},
+    scan, TestEnvError,
+};
+use crate::workspace::{self, Scope};
+use reqwest::Url;
+use rmcp::{model::JsonObject, schemars};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tauri::AppHandle;
+use tokio::sync::Mutex;
+
+const FILE_LIMIT: u64 = 16 * 1024 * 1024;
+const SHORT: Duration = Duration::from_secs(10);
+const EXECUTE_PATH: &str = "/api/dataportal/Execute";
+type Result<T> = std::result::Result<T, TestEnvError>;
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckRequest {
+    pub(super) profile_id: String,
+    pub(super) components: Option<Vec<Component>>,
+    pub(super) web_client_mode: Option<WebMode>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckSummary {
+    profile_id: String,
+    revision: i64,
+    components: Vec<Component>,
+    pub(super) checks: Vec<RunCheck>,
+    pub(super) can_start: bool,
+}
+
+pub(super) struct Plan {
+    pub hosts: Vec<Host>,
+    pub msbuild: String,
+    pub resources: Vec<ResourceIntent>,
+    pub runtime_scopes: Vec<Scope>,
+    pub build_scopes: Vec<Scope>,
+    databases: Vec<VerifiedDatabase>,
+    pub external: Option<ExternalApi>,
+    pub tfs: Option<TfsWorkspace>,
+}
+
+pub(super) struct Host {
+    pub component: Component,
+    pub solution: PathBuf,
+    pub project: PathBuf,
+    pub unique_name: String,
+    pub mapping: scan::PlatformMapping,
+    pub launch_profile: String,
+    pub single_launch_profile: bool,
+    pub environment: String,
+    pub working: PathBuf,
+    pub selected: PathBuf,
+    pub working_config: PathBuf,
+    pub target: PathBuf,
+    pub runtime_config: PathBuf,
+    pub runtime_dev_config: PathBuf,
+    pub files: Vec<BuildFile>,
+    pub endpoints: Vec<Url>,
+    pub probe: HostProbe,
+    pub settings: PathBuf,
+    pub input_hashes: Vec<(PathBuf, String)>,
+    pub working_hash: Option<String>,
+    pub source_hash: String,
+    pub changed_source: Option<Vec<u8>>,
+}
+
+pub(super) struct BuildFile {
+    pub source: PathBuf,
+    pub output: PathBuf,
+    pub hash: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EvaluatedBuild {
+    target_dir: PathBuf,
+    target_path: PathBuf,
+    target_framework: String,
+    items: Vec<CopyItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CopyItem {
+    identity: PathBuf,
+    target_path: PathBuf,
+    copy_to_output_directory: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Listener {
+    pub port: u16,
+    pub address: IpAddr,
+    pub pid: u32,
+    pub created: String,
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListenerReply {
+    listeners: Vec<Listener>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SqlBinding {
+    data_source: String,
+    database: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlReply {
+    bindings: Vec<Option<SqlBinding>>,
+}
+
+pub(super) struct ExternalApi {
+    endpoint: Url,
+    evidence: EvidenceSource,
+    listener: Option<Listener>,
+    config_hash: Option<String>,
+    debugger: Option<(u32, i64)>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct ExternalDebugTarget {
+    pub vs: (u32, i64),
+    pub host: (u32, i64),
+}
+
+pub(super) struct VerifiedDatabase {
+    target: Database,
+    connector: SnapshotConnector,
+    session: Option<Session>,
+    identity: DatabaseIdentity,
+    aliases: BTreeSet<String>,
+    primary: bool,
+}
+
+pub(super) struct TfsWorkspace {
+    pub root: PathBuf,
+    pub connector: SnapshotConnector,
+    session: Mutex<Session>,
+}
+
+fn failure(code: &str, message: &str) -> TestEnvError {
+    TestEnvError::new(code, message)
+}
+
+fn unverified() -> TestEnvError {
+    failure(
+        "DatabaseIdentityUnverified",
+        "无法确认所选服务和全部已启用连接指向已授权测试数据库",
+    )
+}
+
+fn bad_config() -> TestEnvError {
+    failure(
+        "InvalidHostConfig",
+        "宿主 JSON/JSONC 配置不符合已核验的加载规则",
+    )
+}
+
+fn bad_build() -> TestEnvError {
+    failure(
+        "UnsupportedBuildPolicy",
+        "无法确认 MSBuild 将原样复制配置到唯一的运行输出",
+    )
+}
+
+fn result_check(
+    component: Option<Component>,
+    source: &str,
+    field: Option<&str>,
+    result: Result<String>,
+) -> RunCheck {
+    let (code, status, message) = match result {
+        Ok(message) => (source.to_owned(), CheckStatus::Verified, message),
+        Err(e) => {
+            let status = if e.code.ends_with("Unverified") {
+                CheckStatus::Unverified
+            } else {
+                CheckStatus::Failed
+            };
+            (e.code, status, e.message)
+        }
+    };
+    RunCheck {
+        code,
+        status,
+        component,
+        checked_utc: run::now(),
+        source: source.into(),
+        message,
+        field: field.map(str::to_owned),
+    }
+}
+
+pub(super) fn inspect(
+    app: &AppHandle,
+    db: &Connection,
+    profile_id: &str,
+    snapshot: &Snapshot,
+    own_run: Option<&str>,
+) -> Result<(CheckSummary, Option<Plan>)> {
+    let config: ProfileConfig =
+        serde_json::from_value(snapshot.config.clone()).map_err(|_| TestEnvError::unavailable())?;
+    let mut summary = CheckSummary {
+        profile_id: profile_id.into(),
+        revision: snapshot.revision,
+        components: snapshot.components.clone(),
+        checks: Vec::new(),
+        can_start: false,
+    };
+    let plan = prepare(app, db, snapshot, &config, own_run, &mut summary.checks);
+    match plan {
+        Ok(plan) => {
+            summary.can_start = true;
+            Ok((summary, Some(plan)))
+        }
+        Err(e) if e.code == "ModuleUnavailable" => Err(e),
+        Err(e) => {
+            if !summary
+                .checks
+                .iter()
+                .any(|check| check.code == e.code && check.status != CheckStatus::Verified)
+            {
+                let field = match e.code.as_str() {
+                    "DatabaseIdentityUnverified"
+                    | "UnsupportedDatabaseType"
+                    | "ConnectorUnavailable"
+                    | "LicenseBaselineNotClean" => Some("database"),
+                    "MissingDependency" | "LocalApiVsUnverified" => Some("web.backend"),
+                    "TfsOwnershipUnverified" => Some("tfsConnectorId"),
+                    _ => None,
+                };
+                summary
+                    .checks
+                    .push(result_check(None, "Preflight", field, Err(e)));
+            }
+            Ok((summary, None))
+        }
+    }
+}
+
+fn prepare(
+    app: &AppHandle,
+    db: &Connection,
+    snapshot: &Snapshot,
+    config: &ProfileConfig,
+    own_run: Option<&str>,
+    checks: &mut Vec<RunCheck>,
+) -> Result<Plan> {
+    if snapshot.components.contains(&Component::PDA) {
+        checks.push(result_check(
+            Some(Component::PDA),
+            "Component",
+            Some("components"),
+            Err(failure("UnsupportedComponent", "PDA 启动将在阶段四接入")),
+        ));
+    }
+    if config.web.as_ref().is_some_and(|web| web.auto_login) {
+        checks.push(result_check(
+            Some(Component::WebClient),
+            "Login",
+            Some("web.autoLogin"),
+            Err(failure(
+                "UnsupportedAutoLogin",
+                "阶段三需要关闭 Web 自动登录",
+            )),
+        ));
+    }
+    if let Some(check) = checks.first() {
+        return Err(failure(&check.code, &check.message));
+    }
+    let csharp = config
+        .csharp
+        .as_ref()
+        .ok_or_else(|| failure("MissingHostConfig", "请选择 C# 根目录和解决方案"))?;
+    let root = Path::new(&csharp.root);
+    if !root.is_absolute() || !root.is_dir() {
+        return Err(failure("InvalidScanPath", "C# 根目录不可读取"));
+    }
+    check_read(db, &root.join(&csharp.solution), own_run)?;
+    let msbuild =
+        tauri::async_runtime::block_on(crate::cmd_module::file_module::find_msbuild_path())
+            .map_err(|_| failure("BuildToolUnavailable", "找不到 Visual Studio MSBuild"))?;
+    let mut hosts = Vec::new();
+    let mut first_failure = None;
+    for (component, choice, field) in [
+        (
+            Component::WebApiHost,
+            config.api.as_ref(),
+            "api.projectFile",
+        ),
+        (
+            Component::WebClient,
+            config.web.as_ref().map(|web| &web.host),
+            "web.projectFile",
+        ),
+    ] {
+        if !snapshot.components.contains(&component) {
+            continue;
+        }
+        let host = choice
+            .ok_or_else(|| failure("MissingHostConfig", "请保存项目路径和启动项"))
+            .and_then(|choice| {
+                resolve_host(app, db, root, csharp, choice, component, &msbuild, own_run)
+            });
+        match host {
+            Ok(host) => {
+                checks.push(result_check(
+                    Some(component),
+                    "HostConfig",
+                    Some(field),
+                    Ok(format!(
+                        "{} · {} · {} · {}",
+                        host.project.display(),
+                        host.launch_profile,
+                        host.environment,
+                        host.selected.display()
+                    )),
+                ));
+                hosts.push(host);
+            }
+            Err(e) => {
+                checks.push(result_check(
+                    Some(component),
+                    "HostConfig",
+                    Some(field),
+                    Err(e.clone()),
+                ));
+                first_failure.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = first_failure {
+        return Err(e);
+    }
+    let mut external = None;
+    let backend_url = if let Some(web) = config
+        .web
+        .as_ref()
+        .filter(|web| web.mode == WebMode::Remote)
+    {
+        let backend = web.backend.as_ref().ok_or_else(unverified)?;
+        let endpoint = match backend.source {
+            BackendSource::RunApi => {
+                let api = hosts
+                    .iter()
+                    .find(|host| host.component == Component::WebApiHost)
+                    .ok_or_else(|| run::error("MissingDependency"))?;
+                api.endpoints[0]
+                    .join(EXECUTE_PATH)
+                    .map_err(|_| unverified())?
+            }
+            BackendSource::ExistingApi => {
+                let api = external_api(app, backend)?;
+                if let Some(peer) = api.debug_target() {
+                    let web = hosts
+                        .iter()
+                        .find(|host| host.component == Component::WebClient)
+                        .ok_or_else(unverified)?;
+                    super::csharp::external_startup_project(app, web, peer)?;
+                }
+                let endpoint = api.endpoint.clone();
+                external = Some(api);
+                endpoint
+            }
+        };
+        Some(endpoint)
+    } else {
+        None
+    };
+
+    let mut resources = Vec::new();
+    let mut ports = BTreeSet::new();
+    let mut runtime_scopes = Vec::new();
+    let mut sql = Vec::new();
+    for host in &mut hosts {
+        let source = host
+            .files
+            .iter()
+            .find(|f| f.output == host.selected)
+            .ok_or_else(bad_build)?;
+        let bytes = read_file(&source.source)?;
+        if mutation::hash(&bytes) != host.source_hash {
+            return Err(bad_config());
+        }
+        let parsed = parse_config(&bytes)?;
+        collect_sql(&parsed, &format!("{:?}", host.component), &mut sql)?;
+        if let Some(web) = config
+            .web
+            .as_ref()
+            .filter(|_| host.component == Component::WebClient)
+        {
+            host.changed_source = edit_web_config(&bytes, web.mode, backend_url.as_ref())?;
+        }
+        let host_ports = host
+            .endpoints
+            .iter()
+            .filter_map(Url::port_or_known_default)
+            .collect::<BTreeSet<_>>();
+        if host_ports.iter().any(|port| !ports.insert(*port)) {
+            return Err(run::error("ResourceBusy"));
+        }
+        resources.push(ResourceIntent {
+            component: format!("{:?}", host.component),
+            solution_path: Some(file_label(&host.solution)?),
+            project_path: Some(file_label(&host.project)?),
+            endpoint: host.endpoints[0].to_string(),
+            ports: host_ports.into_iter().collect(),
+            external: false,
+        });
+        runtime_scopes.push(Scope {
+            path: format!(
+                "component:{:?}|{}",
+                host.component,
+                file_label(&host.project)?
+            ),
+            access: "write".into(),
+        });
+        for path in host
+            .files
+            .iter()
+            .flat_map(|f| [&f.source, &f.output])
+            .chain(host.input_hashes.iter().map(|(path, _)| path))
+            .chain([
+                &host.working_config,
+                &host.runtime_config,
+                &host.runtime_dev_config,
+                &user_file(&host.project)?,
+            ])
+        {
+            runtime_scopes.push(Scope {
+                path: file_label(path)?,
+                access: "write".into(),
+            });
+        }
+    }
+    if let Some(api) = &external {
+        resources.push(ResourceIntent {
+            component: "WebClientBackend".into(),
+            solution_path: None,
+            project_path: None,
+            endpoint: api.endpoint.to_string(),
+            ports: api.listener.iter().map(|l| l.port).collect(),
+            external: true,
+        });
+        if let EvidenceSource::LocalConfig { path } = &api.evidence {
+            check_read(db, Path::new(path), own_run)?;
+            collect_sql(
+                &parse_config(&read_file(Path::new(path))?)?,
+                "WebClientBackend",
+                &mut sql,
+            )?;
+        }
+    }
+    for resource in &resources {
+        for port in &resource.ports {
+            let busy: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM t_test_env_resource
+                   WHERE local_port=?1 AND phase NOT IN ('Released','Detached')
+                   AND (?2 IS NULL OR run_id<>?2)
+                   AND (host_owner IN ('planned','created') OR (?3=0 AND host_owner='external')))",
+                rusqlite::params![port, own_run, resource.external],
+                |r| r.get(0),
+            )?;
+            if busy {
+                return Err(run::error("ResourceBusy"));
+            }
+        }
+    }
+    let listener_ports = ports.into_iter().collect::<Vec<_>>();
+    if !listeners(app, &listener_ports)?.is_empty() {
+        return Err(failure("PortOccupied", "已选监听端口正由其他进程占用"));
+    }
+    checks.push(result_check(
+        None,
+        "LocalPorts",
+        None,
+        Ok(format!("可预订端口 {listener_ports:?}")),
+    ));
+    let projects = hosts
+        .iter()
+        .map(|host| file_label(&host.project))
+        .collect::<Result<Vec<_>>>()?;
+    let build_scopes = crate::cmd_module::msbuild_scope::scopes(&projects);
+    for scope in &build_scopes {
+        if scope.path == "*" {
+            check_read(db, root, own_run)?;
+        } else {
+            check_read(db, Path::new(&scope.path), own_run)?;
+        }
+    }
+    let mut databases = verify_databases(app, snapshot, config.database.as_ref(), &sql)?;
+    if let Some(api) = &external {
+        let database = databases
+            .iter()
+            .find(|target| target.primary)
+            .ok_or_else(unverified)?;
+        api.verify(app, &database.identity)?;
+        let debugger = api
+            .debugger
+            .map(|(pid, _)| format!(" · Visual Studio PID {pid}"))
+            .unwrap_or_default();
+        checks.push(result_check(
+            Some(Component::WebClient),
+            "BackendIdentity",
+            Some("web.backend"),
+            Ok(format!(
+                "{} · {} / {}{debugger}",
+                api.endpoint, database.identity.instance, database.identity.database,
+            )),
+        ));
+    }
+    for database in &mut databases {
+        checks.push(database.sample(true)?);
+    }
+    let tfs = check_tfs(root, &hosts, snapshot, config.tfs_connector_id.as_deref())?;
+    if tfs.is_some() {
+        checks.push(result_check(
+            None,
+            "TfsWorkspace",
+            Some("tfsConnectorId"),
+            Ok("已核对 TFVC 工作区状态及逐文件检查能力".into()),
+        ));
+    }
+    Ok(Plan {
+        hosts,
+        msbuild,
+        resources,
+        runtime_scopes,
+        build_scopes,
+        databases,
+        external,
+        tfs,
+    })
+}
+
+fn tfs_unverified() -> TestEnvError {
+    failure(
+        "TfsOwnershipUnverified",
+        "无法通过 TFS MCP 核对工作区映射或文件签出状态",
+    )
+}
+
+fn check_tfs(
+    root: &Path,
+    hosts: &[Host],
+    snapshot: &Snapshot,
+    configured: Option<&str>,
+) -> Result<Option<TfsWorkspace>> {
+    let bound = hosts.iter().any(|host| {
+        read_file(&host.solution).is_ok_and(|bytes| {
+            String::from_utf8_lossy(&bytes).contains("GlobalSection(TeamFoundationVersionControl)")
+        }) || host.project.with_extension("csproj.vspscc").is_file()
+    });
+    if configured.is_none() && !bound {
+        return Ok(None);
+    }
+    let connector = configured
+        .and_then(|id| snapshot.connectors.iter().find(|entry| entry.item.id == id))
+        .ok_or_else(tfs_unverified)?;
+    let session = tauri::async_runtime::block_on(Session::open(connector))?;
+    for tool in ["tfs_status", "tfs_history", "tfs_diff", "tfs_checkout"] {
+        session.tool(tool)?;
+    }
+    let tfs = TfsWorkspace {
+        root: root.to_owned(),
+        connector: connector.clone(),
+        session: Mutex::new(session),
+    };
+    tfs.status()?;
+    Ok(Some(tfs))
+}
+
+impl TfsWorkspace {
+    fn call_text(&self, name: &'static str, args: JsonObject) -> Result<String> {
+        tauri::async_runtime::block_on(async {
+            self.session
+                .lock()
+                .await
+                .call_tfs_text(&self.connector, name, args)
+                .await
+        })
+    }
+
+    fn status(&self) -> Result<Vec<(String, PathBuf)>> {
+        let args = serde_json::Map::from_iter([(
+            "workingDirectory".into(),
+            file_label(&self.root)?.into(),
+        )]);
+        let output = self.call_text("tfs_status", args)?;
+        parse_tfs_status(&output)
+    }
+
+    pub fn checkout(&self, db: &mut Connection, id: &str, file: &Path) -> Result<()> {
+        let relative = file
+            .strip_prefix(&self.root)
+            .map_err(|_| tfs_unverified())?;
+        let args = serde_json::Map::from_iter([
+            ("workingDirectory".into(), file_label(&self.root)?.into()),
+            ("filePath".into(), file_label(relative)?.into()),
+        ]);
+        if let Some(change) = pending_change(&self.status()?, file)? {
+            if change != "edit" {
+                return Err(tfs_unverified());
+            }
+            run::append(
+                db,
+                id,
+                "Checkout",
+                "ExistingPendingEdit",
+                &file_label(file)?,
+            )?;
+            return Ok(());
+        }
+        let mut history = args.clone();
+        history.insert("maxCount".into(), 1.into());
+        let history = self.call_text("tfs_history", history)?;
+        let history = history.trim();
+        if history == "错误 [UNKNOWN]: 获取历史记录失败: Not Found"
+            || history
+                .strip_prefix("错误 [UNKNOWN]: 获取历史记录失败: 服务器上不存在项 $/")
+                .is_some_and(|item| item.ends_with("，或您不具有访问此项的权限。"))
+        {
+            let difference = self.call_text("tfs_diff", args)?;
+            let reported = reported_untracked_file(&difference).ok_or_else(tfs_unverified)?;
+            let actual = workspace::physical_key(file, true).map_err(|_| tfs_unverified())?;
+            if workspace::physical_key(reported, true).ok().as_deref() != Some(actual.as_str()) {
+                return Err(tfs_unverified());
+            }
+            run::append(db, id, "Checkout", "UntrackedVerified", &file_label(file)?)?;
+            return Ok(());
+        }
+        if !history
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| {
+                line.split_whitespace()
+                    .next()
+                    .is_some_and(|id| id.parse::<u64>().is_ok())
+            })
+            || history.trim().is_empty()
+        {
+            return Err(tfs_unverified());
+        }
+        let before = mutation::snapshot_file(file)?.map(|(bytes, _)| mutation::hash(&bytes));
+        {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            run::authorize_mutation(&tx, id)?;
+            let key = workspace::physical_key(file, true).map_err(|_| tfs_unverified())?;
+            workspace::require_test_write(&tx, id, &key).map_err(|_| tfs_unverified())?;
+            run::append(
+                &tx,
+                id,
+                "Checkout",
+                "CheckoutDispatched",
+                &file_label(file)?,
+            )?;
+            tx.commit()?;
+        }
+        let reply = self.call_text("tfs_checkout", args);
+        let pending = pending_change(&self.status()?, file)?;
+        if pending.as_deref() != Some("edit") {
+            return Err(reply.err().unwrap_or_else(tfs_unverified));
+        }
+        let after = mutation::snapshot_file(file)?.map(|(bytes, _)| mutation::hash(&bytes));
+        if after != before {
+            return Err(tfs_unverified());
+        }
+        run::append(db, id, "Checkout", "PendingEditCreated", &file_label(file)?)?;
+        Ok(())
+    }
+}
+
+fn reported_untracked_file(response: &str) -> Option<&Path> {
+    let path = response
+        .trim()
+        .strip_prefix("错误 [UNKNOWN]: 未在源代码管理中找到文件 ")?
+        .strip_suffix('。')?;
+    let path = Path::new(path);
+    path.is_absolute().then_some(path)
+}
+
+fn parse_tfs_status(text: &str) -> Result<Vec<(String, PathBuf)>> {
+    let mut lines = text.trim().lines();
+    let header = lines.next().ok_or_else(tfs_unverified)?;
+    if header == "没有挂起的更改。" || header == "No pending changes." {
+        return Ok(Vec::new());
+    }
+    let valid_header = header.starts_with("工作区 ") && header.contains("挂起");
+    if !valid_header {
+        return Err(tfs_unverified());
+    }
+    lines
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let (change, path) = line
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or_else(tfs_unverified)?;
+            let path = PathBuf::from(path.trim());
+            if !path.is_absolute() {
+                return Err(tfs_unverified());
+            }
+            Ok((change.into(), path))
+        })
+        .collect()
+}
+
+fn pending_change(status: &[(String, PathBuf)], file: &Path) -> Result<Option<String>> {
+    let key = workspace::physical_key(file, true).map_err(|_| tfs_unverified())?;
+    Ok(status
+        .iter()
+        .find(|(_, path)| workspace::physical_key(path, true).is_ok_and(|p| p == key))
+        .map(|(change, _)| change.clone()))
+}
+
+fn check_read(db: &Connection, path: &Path, own_run: Option<&str>) -> Result<()> {
+    workspace::check_test_read(db, path, own_run).map_err(|message| {
+        let code = message
+            .split(':')
+            .next()
+            .unwrap_or("WorkspaceScopeUnverified");
+        failure(code, &message)
+    })
+}
+
+fn file_label(path: &Path) -> Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(bad_config)
+}
+
+pub(super) fn user_file(project: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(format!("{}.user", file_label(project)?)))
+}
+
+fn resolve_host(
+    app: &AppHandle,
+    db: &Connection,
+    root: &Path,
+    common: &config_profile::Csharp,
+    host: &HostChoice,
+    component: Component,
+    msbuild: &str,
+    own_run: Option<&str>,
+) -> Result<Host> {
+    let base = Path::new("");
+    let rel =
+        scan::normalized_relative(base, Path::new(&host.project_file)).ok_or_else(bad_config)?;
+    let solution = root
+        .join(scan::normalized_relative(base, Path::new(&common.solution)).ok_or_else(bad_config)?);
+    let project = root.join(&rel);
+    let project_dir = project.parent().ok_or_else(bad_config)?;
+    check_read(db, project_dir, own_run)?;
+    let (unique_name, mapping) = scan::selected_project(
+        root,
+        Path::new(&common.solution),
+        &rel,
+        &common.build_config,
+        common.platform.as_deref(),
+    )?;
+    let settings = project_dir.join("Properties/launchSettings.json");
+    let settings_docs = read_file(&settings)?;
+    let launch_settings = parse_config(&settings_docs)?;
+    let profiles = launch_settings
+        .get("profiles")
+        .and_then(Value::as_object)
+        .ok_or_else(bad_config)?;
+    let launch = profiles
+        .get(&host.launch_profile)
+        .filter(|profile| profile.get("commandName").and_then(Value::as_str) == Some("Project"))
+        .ok_or_else(|| {
+            failure(
+                "UnsupportedLaunchProfile",
+                "请选择启动命令为 Project 的启动项",
+            )
+        })?;
+    let vars = launch
+        .get("environmentVariables")
+        .and_then(Value::as_object)
+        .ok_or_else(bad_config)?;
+    for (name, value) in vars {
+        let name = name.to_ascii_uppercase();
+        if name.starts_with("SMOM_TEST_STARTUP_")
+            || name == "DOTNET_SYSTEM_STARTUPHOOKPROVIDER_ISSUPPORTED"
+            || (name == "DOTNET_STARTUP_HOOKS" && !value.is_string())
+        {
+            return Err(failure(
+                "LaunchProfileUnverified",
+                "启动项覆盖了本轮启动核验所需的环境变量",
+            ));
+        }
+    }
+    let environment = vars
+        .get("ASPNETCORE_ENVIRONMENT")
+        .and_then(Value::as_str)
+        .and_then(scan::single_path_segment)
+        .ok_or_else(|| {
+            failure(
+                "MissingEnvironmentConfig",
+                "启动项缺少有效的 ASPNETCORE_ENVIRONMENT",
+            )
+        })?;
+    if environment
+        != host
+            .expected_environment
+            .as_deref()
+            .unwrap_or("Development")
+    {
+        return Err(failure(
+            "EnvironmentMismatch",
+            "启动项环境与已保存的目标环境不一致",
+        ));
+    }
+    let name = if environment == "Production" {
+        "appsettings.json".to_owned()
+    } else {
+        format!("appsettings.{environment}.json")
+    };
+    let working = match launch.get("workingDirectory").and_then(Value::as_str) {
+        Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
+        Some(path) => project_dir.join(path),
+        None => project_dir.to_owned(),
+    };
+    let working = fs::canonicalize(working).map_err(|_| bad_config())?;
+    let working = dunce::simplified(&working).to_owned();
+    if let Some(expected) = &host.working_directory {
+        let expected = root.join(expected);
+        if workspace::physical_key(&expected, false).ok()
+            != workspace::physical_key(&working, false).ok()
+        {
+            return Err(failure(
+                "WorkingDirectoryUnverified",
+                "实际启动工作目录与保存值不一致",
+            ));
+        }
+    }
+    let config_in_working = working.join(&name);
+    let web = component == Component::WebClient;
+    if web {
+        check_read(db, &config_in_working, own_run)?;
+        if !config_in_working.is_file() {
+            return Err(failure(
+                "MissingEnvironmentConfig",
+                "Web 启动工作目录缺选定配置，阻止回退到默认文件",
+            ));
+        }
+    }
+    let evaluated: EvaluatedBuild = helper::call(
+        app,
+        "evaluateBuild",
+        &json!({
+            "msbuild": msbuild, "projectPath": project, "solutionPath": solution,
+            "configuration": mapping.project_config, "platform": mapping.project_platform,
+        }),
+        Duration::from_secs(40),
+    )
+    .map_err(|_| bad_build())?;
+    if evaluated.target_framework.is_empty()
+        || !evaluated.target_dir.is_absolute()
+        || !evaluated.target_path.starts_with(&evaluated.target_dir)
+        || evaluated.target_path.extension().is_none()
+    {
+        return Err(bad_build());
+    }
+    let framework = evaluated.target_framework.as_str();
+    let modern = framework
+        .strip_prefix("net")
+        .and_then(|name| name.split_once('.'))
+        .and_then(|(major, _)| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 5);
+    if framework != "netcoreapp3.1" && !modern {
+        return Err(failure(
+            "RuntimeConfigUnverified",
+            "目标运行时不支持已核验的启动钩子",
+        ));
+    }
+    let runtime_config = evaluated.target_path.with_extension("runtimeconfig.json");
+    let runtime_dev_config = evaluated
+        .target_path
+        .with_extension("runtimeconfig.dev.json");
+    check_read(db, &evaluated.target_dir, own_run)?;
+    let selected = evaluated.target_dir.join(&name);
+    let mut files = Vec::new();
+    let mut outputs = BTreeSet::new();
+    for item in evaluated.items {
+        if matches!(item.copy_to_output_directory.as_str(), "" | "Never") {
+            continue;
+        }
+        if item.copy_to_output_directory != "PreserveNewest" {
+            return Err(bad_build());
+        }
+        let target = if item.target_path.as_os_str().is_empty() {
+            &item.identity
+        } else {
+            &item.target_path
+        };
+        let target = scan::normalized_relative(base, target)
+            .filter(|p| p.components().count() == 1)
+            .ok_or_else(bad_build)?;
+        let output = evaluated.target_dir.join(target);
+        let source = project_dir.join(item.identity);
+        if !outputs.insert(workspace::physical_key(&output, true).map_err(|_| bad_build())?) {
+            return Err(bad_build());
+        }
+        check_read(db, &source, own_run)?;
+        let bytes = read_file(&source)
+            .map_err(|_| failure("MissingEnvironmentConfig", "缺少 MSBuild 选定的源配置文件"))?;
+        files.push(BuildFile {
+            source,
+            output,
+            hash: mutation::hash(&bytes),
+        });
+    }
+    let chosen = files
+        .iter()
+        .find(|file| file.output == selected)
+        .ok_or_else(|| {
+            failure(
+                "MissingEnvironmentConfig",
+                "程序基目录没有已核验的选定配置复制规则",
+            )
+        })?;
+    let working_config = if web {
+        config_in_working
+    } else {
+        selected.clone()
+    };
+    let working_hash = web
+        .then(|| read_file(&working_config).map(|bytes| mutation::hash(&bytes)))
+        .transpose()?;
+    let input_hashes = vec![
+        (solution.clone(), mutation::hash(&read_file(&solution)?)),
+        (project.clone(), mutation::hash(&read_file(&project)?)),
+        (settings.clone(), mutation::hash(&settings_docs)),
+    ];
+    let parsed = parse_config(&read_file(&chosen.source)?)?;
+    let urls = parsed
+        .as_object()
+        .and_then(|object| {
+            object
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("urls"))
+                .and_then(|(_, value)| value.as_str())
+        })
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| vars.get("ASPNETCORE_URLS").and_then(Value::as_str))
+        .or_else(|| launch.get("applicationUrl").and_then(Value::as_str))
+        .unwrap_or("http://localhost:5000");
+    let endpoints = local_endpoints(urls)?;
+    let probe = host.probe.clone().unwrap_or(HostProbe {
+        path: "/".into(),
+        status: 200,
+        marker: web.then(|| "type=\"password\"".into()),
+    });
+    if !probe.path.starts_with('/')
+        || probe.path.starts_with("//")
+        || probe.path.contains(['?', '#', '\\'])
+        || !(200..500).contains(&probe.status)
+        || (web && probe.marker.as_deref().is_none_or(str::is_empty))
+    {
+        return Err(failure(
+            "HostProbeUnverified",
+            "请配置同源只读路径和预期响应",
+        ));
+    }
+    let source_hash = chosen.hash.clone();
+    Ok(Host {
+        component,
+        solution,
+        project,
+        unique_name,
+        mapping,
+        launch_profile: host.launch_profile.clone(),
+        single_launch_profile: profiles.len() == 1,
+        environment: environment.into(),
+        working,
+        selected,
+        working_config,
+        target: evaluated.target_path,
+        runtime_config,
+        runtime_dev_config,
+        files,
+        endpoints,
+        probe,
+        settings,
+        input_hashes,
+        working_hash,
+        source_hash,
+        changed_source: None,
+    })
+}
+
+fn local_endpoints(value: &str) -> Result<Vec<Url>> {
+    let mut endpoints = Vec::new();
+    for address in value.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut candidate = address.to_owned();
+        for wildcard in ["://*", "://+", "://0.0.0.0", "://[::]"] {
+            if candidate.contains(wildcard) {
+                candidate = candidate.replacen(wildcard, "://localhost", 1);
+            }
+        }
+        let url =
+            Url::parse(&config_profile::public_endpoint(&candidate)?).map_err(|_| bad_config())?;
+        if !local(&url) || url.path() != "/" || url.port_or_known_default() == Some(0) {
+            return Err(failure(
+                "EndpointUnverified",
+                "只支持可验证的本机宿主监听地址",
+            ));
+        }
+        if !endpoints.contains(&url) {
+            endpoints.push(url);
+        }
+    }
+    if endpoints.is_empty() {
+        return Err(bad_config());
+    }
+    Ok(endpoints)
+}
+
+fn local(url: &Url) -> bool {
+    url.host_str() == Some("localhost")
+        || url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+pub(super) fn listeners(app: &AppHandle, ports: &[u16]) -> Result<Vec<Listener>> {
+    if ports.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reply: ListenerReply = helper::call(app, "inspectPorts", &json!({"ports": ports}), SHORT)?;
+    for listener in &reply.listeners {
+        if !ports.contains(&listener.port)
+            || listener.pid == 0
+            || filetime(&listener.created).is_none()
+        {
+            return Err(run::error("OwnershipUnknown"));
+        }
+    }
+    Ok(reply.listeners)
+}
+
+pub(super) fn filetime(value: &str) -> Option<i64> {
+    if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<i64>().ok().filter(|ticks| *ticks > 0)
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let metadata = fs::symlink_metadata(path).map_err(|_| bad_config())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > FILE_LIMIT {
+        return Err(bad_config());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| bad_config())?
+        .take(FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| bad_config())?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(bad_config());
+    }
+    Ok(bytes)
+}
+
+fn jsonc(bytes: &[u8]) -> Result<Vec<u8>> {
+    std::str::from_utf8(bytes).map_err(|_| bad_config())?;
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        out[..3].fill(b' ');
+        i = 3;
+    }
+    let mut commas = Vec::new();
+    let mut previous = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = after_string(bytes, i)?;
+                previous = Some(b'"');
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let end = bytes[i..]
+                    .iter()
+                    .position(|b| *b == b'\r' || *b == b'\n')
+                    .map_or(bytes.len(), |offset| i + offset);
+                out[i..end].fill(b' ');
+                i = end;
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let end = bytes[i + 2..]
+                    .windows(2)
+                    .position(|p| p == b"*/")
+                    .map(|offset| i + offset + 4)
+                    .ok_or_else(bad_config)?;
+                for byte in &mut out[i..end] {
+                    if *byte != b'\r' && *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                i = end;
+                continue;
+            }
+            b'}' | b']' if previous == Some(b',') => {
+                if let Some(comma) = commas.last() {
+                    out[*comma] = b' ';
+                }
+            }
+            b',' => commas.push(i),
+            _ => {}
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            previous = Some(bytes[i]);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn after_string(bytes: &[u8], first_quote: usize) -> Result<usize> {
+    let mut i = first_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Ok(i + 1),
+            _ => i += 1,
+        }
+    }
+    Err(bad_config())
+}
+
+fn parse_config(bytes: &[u8]) -> Result<Value> {
+    let clean = jsonc(bytes)?;
+    let value = serde_json::from_slice(&clean).map_err(|_| bad_config())?;
+    let mut objects = Vec::new();
+    let mut index = 0;
+    while index < clean.len() {
+        match clean[index] {
+            b'{' => objects.push(Some(BTreeSet::new())),
+            b'[' => objects.push(None),
+            b'}' | b']' => {
+                objects.pop();
+            }
+            b'"' => {
+                let end = after_string(&clean, index)?;
+                if clean[end..].iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b':') {
+                    let key: String =
+                        serde_json::from_slice(&clean[index..end]).map_err(|_| bad_config())?;
+                    let keys = objects
+                        .last_mut()
+                        .and_then(Option::as_mut)
+                        .ok_or_else(bad_config)?;
+                    if !keys.insert(key.to_ascii_lowercase()) {
+                        return Err(bad_config());
+                    }
+                }
+                index = end;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Ok(value)
+}
+
+// The cleaned JSON has the same byte positions as the original JSONC.
+fn object_member(json: &[u8], object: usize, key: &str) -> Result<Option<std::ops::Range<usize>>> {
+    if json.get(object) != Some(&b'{') {
+        return Err(bad_config());
+    }
+    let mut index = object + 1;
+    while let Some(byte) = json.get(index) {
+        if byte.is_ascii_whitespace() || *byte == b',' {
+            index += 1;
+            continue;
+        }
+        if *byte == b'}' {
+            return Ok(None);
+        }
+        let end = after_string(json, index)?;
+        let name: String = serde_json::from_slice(&json[index..end]).map_err(|_| bad_config())?;
+        let colon = end
+            + json[end..]
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .ok_or_else(bad_config)?;
+        if json[colon] != b':' {
+            return Err(bad_config());
+        }
+        let start = colon
+            + 1
+            + json[colon + 1..]
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .ok_or_else(bad_config)?;
+        index = start;
+        let mut depth = 0;
+        while let Some(byte) = json.get(index) {
+            match byte {
+                b'"' => {
+                    index = after_string(json, index)?;
+                    continue;
+                }
+                b',' | b'}' if depth == 0 => break,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+            index += 1;
+        }
+        if name == key {
+            let end = start
+                + json[start..index]
+                    .iter()
+                    .rposition(|byte| !byte.is_ascii_whitespace())
+                    .ok_or_else(bad_config)?
+                + 1;
+            return Ok(Some(start..end));
+        }
+    }
+    Err(bad_config())
+}
+
+pub(super) fn edit_launch_probe(
+    original: &[u8],
+    profile_name: &str,
+    assembly: &str,
+    target: &str,
+    spec: &str,
+    disable_hot_reload: bool,
+) -> Result<Vec<u8>> {
+    if assembly.contains(';') {
+        return Err(bad_config());
+    }
+    let clean = jsonc(original)?;
+    let mut expected = parse_config(original)?;
+    let env = expected
+        .pointer_mut("/profiles")
+        .and_then(|profiles| profiles.get_mut(profile_name))
+        .and_then(|profile| profile.get_mut("environmentVariables"))
+        .and_then(Value::as_object_mut)
+        .filter(|vars| !vars.is_empty())
+        .ok_or_else(bad_config)?;
+    let object = clean
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .ok_or_else(bad_config)?;
+    let profiles = object_member(&clean, object, "profiles")?.ok_or_else(bad_config)?;
+    let profile = object_member(&clean, profiles.start, profile_name)?.ok_or_else(bad_config)?;
+    let environment =
+        object_member(&clean, profile.start, "environmentVariables")?.ok_or_else(bad_config)?;
+    let mut additions = serde_json::Map::new();
+    let mut edits = Vec::new();
+    let hook_key = env
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("DOTNET_STARTUP_HOOKS"))
+        .cloned();
+    if let Some(key) = hook_key {
+        let prior = env[&key].as_str().ok_or_else(bad_config)?;
+        let hooks = if prior.trim().is_empty() {
+            assembly.to_owned()
+        } else {
+            format!("{prior};{assembly}")
+        };
+        let old = object_member(&clean, environment.start, &key)?.ok_or_else(bad_config)?;
+        edits.push((old, serde_json::to_vec(&hooks).map_err(|_| bad_config())?));
+        env.insert(key, hooks.into());
+    } else {
+        additions.insert("DOTNET_STARTUP_HOOKS".into(), assembly.into());
+    }
+    for (key, value) in [
+        ("SMOM_TEST_STARTUP_TARGET", target),
+        ("SMOM_TEST_STARTUP_SPEC", spec),
+    ] {
+        if env.keys().any(|name| name.eq_ignore_ascii_case(key)) {
+            return Err(bad_config());
+        }
+        additions.insert(key.into(), value.into());
+    }
+    let members = serde_json::to_vec(&additions).map_err(|_| bad_config())?;
+    let first = environment.start + 1;
+    edits.push((
+        first..first,
+        members[1..members.len() - 1]
+            .iter()
+            .copied()
+            .chain([b','])
+            .collect::<Vec<_>>(),
+    ));
+    env.extend(additions);
+    if disable_hot_reload {
+        let settings = expected["profiles"][profile_name]
+            .as_object_mut()
+            .ok_or_else(bad_config)?;
+        let configured = settings
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case("hotReloadEnabled"))
+            .cloned();
+        if let Some(key) = configured {
+            let value = object_member(&clean, profile.start, &key)?.ok_or_else(bad_config)?;
+            edits.push((value, b"false".to_vec()));
+            settings.insert(key, Value::Bool(false));
+        } else {
+            let index = profile.start + 1;
+            edits.push((index..index, br#""hotReloadEnabled":false,"#.to_vec()));
+            settings.insert("hotReloadEnabled".into(), Value::Bool(false));
+        }
+    }
+    let mut edited = original.to_vec();
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, replacement) in edits {
+        edited.splice(range, replacement);
+    }
+    if parse_config(&edited)? != expected {
+        return Err(bad_config());
+    }
+    Ok(edited)
+}
+
+pub(super) fn launch_probe_referenced(bytes: &[u8], assembly: &str) -> Result<bool> {
+    let config = parse_config(bytes)?;
+    let profiles = config["profiles"].as_object().ok_or_else(bad_config)?;
+    Ok(profiles
+        .values()
+        .filter_map(|profile| profile["environmentVariables"].as_object())
+        .any(|environment| {
+            environment.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("DOTNET_STARTUP_HOOKS")
+                    && value.as_str().is_none_or(|hooks| {
+                        hooks.split(';').any(|hook| {
+                            hook.trim().trim_matches('"').eq_ignore_ascii_case(assembly)
+                        })
+                    })
+            })
+        }))
+}
+
+fn edit_web_config(bytes: &[u8], mode: WebMode, endpoint: Option<&Url>) -> Result<Option<Vec<u8>>> {
+    let clean = jsonc(bytes)?;
+    let original = parse_config(&clean)?;
+    let mode = match mode {
+        WebMode::Local => "Local",
+        WebMode::Remote => "Remote",
+    };
+    let url = endpoint.map(Url::as_str);
+    let mut required = BTreeMap::from([("DataPortal.Mode", (mode, None))]);
+    if let Some(url) = url {
+        required.insert("DataPortal.Url", (url, None));
+    }
+    let mut i = 0;
+    let mut depth = 0;
+    while i < clean.len() {
+        match clean[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b'"' => {
+                let end = after_string(&clean, i)?;
+                if depth == 1 {
+                    let name: String =
+                        serde_json::from_slice(&clean[i..end]).map_err(|_| bad_config())?;
+                    let mut next = end;
+                    while clean.get(next).is_some_and(u8::is_ascii_whitespace) {
+                        next += 1;
+                    }
+                    if clean.get(next) == Some(&b':') {
+                        if let Some((_, (_, range))) = required
+                            .iter_mut()
+                            .find(|(key, _)| name.eq_ignore_ascii_case(key))
+                        {
+                            if range.is_some() {
+                                return Err(bad_config());
+                            }
+                            next += 1;
+                            while clean.get(next).is_some_and(u8::is_ascii_whitespace) {
+                                next += 1;
+                            }
+                            if clean.get(next) != Some(&b'"') {
+                                return Err(bad_config());
+                            }
+                            *range = Some((next..after_string(&clean, next)?, name));
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut edits = Vec::new();
+    let mut expected = original.clone();
+    for (value, range) in required.into_values() {
+        let (range, name) = range.ok_or_else(bad_config)?;
+        if original.get(&name).and_then(Value::as_str) != Some(value) {
+            expected[&name] = value.into();
+            edits.push((range, serde_json::to_vec(value).map_err(|_| bad_config())?));
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut edited = bytes.to_vec();
+    for (range, value) in edits {
+        edited.splice(range, value);
+    }
+    if parse_config(&edited)? != expected {
+        return Err(bad_config());
+    }
+    Ok(Some(edited))
+}
+
+fn collect_sql(document: &Value, component: &str, all: &mut Vec<(String, String)>) -> Result<()> {
+    let connections = document
+        .get("ConnectionStrings@Section")
+        .and_then(Value::as_object)
+        .filter(|items| !items.is_empty())
+        .ok_or_else(unverified)?;
+    let mut aliases = BTreeSet::new();
+    for (key, item) in connections {
+        if item.get("Enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let name = item
+            .get("Name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 100 && !s.chars().any(char::is_control))
+            .ok_or_else(unverified)?;
+        if !name.eq_ignore_ascii_case(key) || !aliases.insert(name.to_ascii_lowercase()) {
+            return Err(unverified());
+        }
+        let provider = item
+            .get("ProviderName")
+            .and_then(Value::as_str)
+            .ok_or_else(unverified)?;
+        if !["System.Data.SqlClient", "Microsoft.Data.SqlClient"]
+            .iter()
+            .any(|known| provider.eq_ignore_ascii_case(known))
+        {
+            return Err(failure(
+                "UnsupportedDatabaseType",
+                &format!("连接别名 {name} 的数据库类型未受支持"),
+            ));
+        }
+        let connection = item
+            .get("ConnectionString")
+            .and_then(Value::as_str)
+            .ok_or_else(unverified)?;
+        all.push((format!("{component}/{name}"), connection.into()));
+    }
+    if aliases.is_empty() {
+        return Err(unverified());
+    }
+    Ok(())
+}
+
+fn verify_databases(
+    app: &AppHandle,
+    snapshot: &Snapshot,
+    database: Option<&Database>,
+    bindings: &[(String, String)],
+) -> Result<Vec<VerifiedDatabase>> {
+    let target = database
+        .filter(|db| db.environment == DatabaseEnvironment::Test)
+        .ok_or_else(unverified)?;
+    if !["SQL Server", "SqlServer"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&target.database_type))
+    {
+        return Err(run::error("UnsupportedDatabaseType"));
+    }
+    let strings = bindings
+        .iter()
+        .map(|(_, connection)| connection)
+        .collect::<Vec<_>>();
+    let reply: SqlReply = helper::call(app, "parseSql", &json!({"connections":strings}), SHORT)?;
+    if reply.bindings.len() != bindings.len() || strings.is_empty() {
+        return Err(unverified());
+    }
+    let mut groups = BTreeMap::<(&str, &str), Vec<(&str, SqlBinding)>>::new();
+    for ((alias, _), binding) in bindings.iter().zip(reply.bindings) {
+        let binding = binding.ok_or_else(|| {
+            failure(
+                "DatabaseIdentityUnverified",
+                &format!("无法解析数据库连接别名 {alias}"),
+            )
+        })?;
+        let mapping = target
+            .alias_targets
+            .iter()
+            .find(|entry| entry.alias.trim().eq_ignore_ascii_case(alias));
+        let connector = mapping
+            .and_then(|entry| entry.connector_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&target.connector_id);
+        let project = mapping.map_or(target.project.as_str(), |entry| entry.project.trim());
+        groups
+            .entry((connector, project))
+            .or_default()
+            .push((alias, binding));
+    }
+    if groups.len() > 8 {
+        return Err(unverified());
+    }
+    let mut databases = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for ((id, project), group) in groups {
+        let connector = snapshot
+            .connectors
+            .iter()
+            .find(|c| c.item.id == id)
+            .ok_or_else(|| run::error("ConnectorUnavailable"))?;
+        let (session, identity) = tauri::async_runtime::block_on(async {
+            let session = Session::open(connector).await?;
+            let identity = session
+                .query(project, "测试", &target.database_type, false)
+                .await?
+                .identity;
+            Ok::<_, TestEnvError>((session, identity))
+        })?;
+        let mut aliases = BTreeSet::new();
+        for (alias, binding) in group {
+            if binding_matches(&binding, &identity) {
+                aliases.insert(alias.into());
+            } else {
+                unconfirmed.push(format!(
+                    "{alias}（连接器返回 {} / {}）",
+                    identity.instance, identity.database
+                ));
+            }
+        }
+        databases.push(VerifiedDatabase {
+            target: Database {
+                project: project.into(),
+                ..target.clone()
+            },
+            connector: connector.clone(),
+            session: Some(session),
+            identity,
+            aliases,
+            primary: id == target.connector_id && project == target.project,
+        });
+    }
+    if !unconfirmed.is_empty() {
+        return Err(failure(
+            "DatabaseIdentityUnverified",
+            &format!("尚未核实数据库别名 {}", unconfirmed.join("、")),
+        ));
+    }
+    Ok(databases)
+}
+
+fn binding_matches(binding: &SqlBinding, identity: &DatabaseIdentity) -> bool {
+    if !binding
+        .database
+        .trim()
+        .eq_ignore_ascii_case(&identity.database)
+    {
+        return false;
+    }
+    let data = binding.data_source.trim();
+    let data = if data
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tcp:"))
+    {
+        &data[4..]
+    } else {
+        data
+    };
+    let (server, explicit_port) = if let Some((host, port)) = data.rsplit_once(',') {
+        let Ok(port) = port.trim().parse::<u16>() else {
+            return false;
+        };
+        (host.trim(), Some(port))
+    } else {
+        (data, None)
+    };
+    let (host, instance) = server
+        .split_once('\\')
+        .map_or((server, None), |(host, instance)| (host, Some(instance)));
+    let (reported_host, reported_instance) = identity
+        .instance
+        .split_once('\\')
+        .map_or((identity.instance.as_str(), None), |(host, instance)| {
+            (host, Some(instance))
+        });
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+    let matches_host = ip.map_or_else(
+        || host.eq_ignore_ascii_case(reported_host),
+        |ip| identity.address == Some(ip),
+    );
+    let matches_instance = match (instance, reported_instance) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        (None, Some(_)) => explicit_port.is_some(),
+        (Some(_), None) => false,
+    };
+    let port = explicit_port.or_else(|| instance.is_none().then_some(1433));
+    matches_host && matches_instance && port.is_none_or(|port| identity.port == Some(port))
+}
+
+fn is_hangfire_store(database: &str, aliases: &BTreeSet<String>) -> bool {
+    database.eq_ignore_ascii_case("MES_HANGFIRE")
+        && !aliases.is_empty()
+        && aliases.iter().all(|alias| {
+            alias
+                .rsplit_once('/')
+                .is_some_and(|(_, name)| name.eq_ignore_ascii_case("hangfire"))
+        })
+}
+
+impl VerifiedDatabase {
+    fn hangfire_identity_check(&self) -> RunCheck {
+        result_check(
+            None,
+            "HangfireDatabaseIdentity",
+            Some("database"),
+            Ok(format!(
+                "{} / {} · 调度库身份已核验 · 授权计数不适用 · 别名 {}",
+                self.identity.instance,
+                self.identity.database,
+                self.aliases
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            )),
+        )
+    }
+
+    pub fn sample(&mut self, baseline: bool) -> Result<RunCheck> {
+        let count_license = !is_hangfire_store(&self.identity.database, &self.aliases);
+        if baseline && !count_license {
+            return Ok(self.hangfire_identity_check());
+        }
+        let checked = tauri::async_runtime::block_on(async {
+            if self.session.is_none() {
+                let session = Session::open(&self.connector).await?;
+                let current = session
+                    .query(
+                        &self.target.project,
+                        "测试",
+                        &self.target.database_type,
+                        false,
+                    )
+                    .await?;
+                if current.identity != self.identity {
+                    return Err(unverified());
+                }
+                self.session = Some(session);
+            }
+            let session = self.session.as_ref().ok_or_else(unverified)?;
+            session
+                .query(
+                    &self.target.project,
+                    "测试",
+                    &self.target.database_type,
+                    count_license,
+                )
+                .await
+        });
+        let reading = match checked {
+            Ok(reading) => reading,
+            Err(error) => {
+                self.session = None;
+                return Err(error);
+            }
+        };
+        if reading.identity != self.identity {
+            return Err(unverified());
+        }
+        if !count_license {
+            return Ok(self.hangfire_identity_check());
+        }
+        if reading.count != Some(0) {
+            let code = if baseline {
+                "LicenseBaselineNotClean"
+            } else {
+                "LicenseChanged"
+            };
+            return Err(failure(
+                code,
+                &format!(
+                    "{} / {}，未授权计数 {}",
+                    self.identity.instance,
+                    self.identity.database,
+                    reading.count.unwrap_or_default()
+                ),
+            ));
+        }
+        let phase = if baseline {
+            "LicenseBaseline"
+        } else {
+            "LicenseObservation"
+        };
+        Ok(result_check(
+            None,
+            phase,
+            Some("database"),
+            Ok(format!(
+                "{} / {} · 计数 0 · 连接器版本 {} · 别名 {}",
+                self.identity.instance,
+                self.identity.database,
+                self.connector.item.version,
+                self.aliases
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            )),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalDebugger {
+    vs_pid: u32,
+    vs_created: String,
+    host_pid: u32,
+    host_created: String,
+}
+
+fn matching_debugger(listener: &Listener, debuggers: &[LocalDebugger]) -> Result<(u32, i64)> {
+    let unverified = || run::error("LocalApiVsUnverified");
+    let [debugger] = debuggers else {
+        return Err(unverified());
+    };
+    if debugger.host_pid != listener.pid
+        || debugger.host_created != listener.created
+        || debugger.vs_pid == 0
+        || debugger.vs_pid == listener.pid
+    {
+        return Err(unverified());
+    }
+    let created = filetime(&debugger.vs_created).ok_or_else(unverified)?;
+    Ok((debugger.vs_pid, created))
+}
+
+fn inspect_local_debugger(app: &AppHandle, listener: &Listener) -> Result<(u32, i64)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        debuggers: Vec<LocalDebugger>,
+    }
+
+    let reply: Reply = helper::call(
+        app,
+        "inspectLocalDebugger",
+        &json!({ "pid": listener.pid, "created": listener.created }),
+        SHORT,
+    )
+    .map_err(|_| run::error("LocalApiVsUnverified"))?;
+    matching_debugger(listener, &reply.debuggers)
+}
+
+fn external_api(app: &AppHandle, backend: &Backend) -> Result<ExternalApi> {
+    let endpoint = backend
+        .url
+        .as_deref()
+        .and_then(|raw| config_profile::public_endpoint(raw).ok())
+        .and_then(|url| Url::parse(&url).ok())
+        .filter(|url| url.path().eq_ignore_ascii_case(EXECUTE_PATH))
+        .ok_or_else(unverified)?;
+    let evidence = backend.evidence_source.clone().ok_or_else(unverified)?;
+    let (listener, config_hash, debugger) = match &evidence {
+        EvidenceSource::LocalConfig { path } if local(&endpoint) => {
+            let port = endpoint.port_or_known_default().ok_or_else(unverified)?;
+            let found = listeners(app, &[port])?;
+            let first = found.first().ok_or_else(unverified)?;
+            if found
+                .iter()
+                .any(|l| l.pid != first.pid || l.created != first.created)
+            {
+                return Err(unverified());
+            }
+            let debugger = inspect_local_debugger(app, first)?;
+            let install = first
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .ok_or_else(unverified)?;
+            let directory = Path::new(path).parent().ok_or_else(unverified)?;
+            if workspace::physical_key(install, false).map_err(|_| unverified())?
+                != workspace::physical_key(directory, false).map_err(|_| unverified())?
+            {
+                return Err(unverified());
+            }
+            let path = Path::new(path);
+            let (_, log_time) = mutation::snapshot_file(&install.join("logs/Host.log"))
+                .map_err(|_| unverified())?
+                .ok_or_else(unverified)?;
+            let (config, config_time) = mutation::snapshot_file(path)
+                .map_err(|_| unverified())?
+                .ok_or_else(unverified)?;
+            let created = filetime(&first.created).ok_or_else(unverified)?;
+            if log_time < created || config_time > created {
+                return Err(unverified());
+            }
+            let log = read_file(&install.join("logs/Host.log")).map_err(|_| unverified())?;
+            let environment = String::from_utf8_lossy(&log)
+                .lines()
+                .rev()
+                .find_map(|line| {
+                    let (_, declaration) = line.split_once("宿主环境:")?;
+                    declaration
+                        .split_once(" urls:")
+                        .map(|(environment, _)| environment.to_owned())
+                })
+                .ok_or_else(unverified)?;
+            let chosen = if environment == "Production" {
+                "appsettings.json".into()
+            } else {
+                format!(
+                    "appsettings.{}.json",
+                    scan::single_path_segment(&environment).ok_or_else(unverified)?
+                )
+            };
+            if !path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&chosen))
+            {
+                return Err(unverified());
+            }
+            (
+                Some(first.clone()),
+                Some(mutation::hash(&config)),
+                Some(debugger),
+            )
+        }
+        EvidenceSource::IdentityEndpoint { url } if !local(&endpoint) => {
+            let identity =
+                Url::parse(&config_profile::public_endpoint(url)?).map_err(|_| unverified())?;
+            if identity.origin() != endpoint.origin() || identity == endpoint {
+                return Err(unverified());
+            }
+            (None, None, None)
+        }
+        _ => return Err(unverified()),
+    };
+    Ok(ExternalApi {
+        endpoint,
+        evidence,
+        listener,
+        config_hash,
+        debugger,
+    })
+}
+
+impl ExternalApi {
+    pub(super) fn debug_target(&self) -> Option<ExternalDebugTarget> {
+        let listener = self.listener.as_ref()?;
+        Some(ExternalDebugTarget {
+            vs: self.debugger?,
+            host: (listener.pid, filetime(&listener.created)?),
+        })
+    }
+
+    fn verify(&self, app: &AppHandle, database: &DatabaseIdentity) -> Result<()> {
+        if let Some(previous) = &self.listener {
+            let current = listeners(app, &[previous.port])?;
+            if current.is_empty()
+                || current
+                    .iter()
+                    .any(|l| l.pid != previous.pid || l.created != previous.created)
+            {
+                return Err(unverified());
+            }
+            if Some(inspect_local_debugger(app, previous)?) != self.debugger {
+                return Err(run::error("LocalApiVsUnverified"));
+            }
+        }
+        if let EvidenceSource::LocalConfig { path } = &self.evidence {
+            let expected = self.config_hash.as_deref().ok_or_else(unverified)?;
+            if mutation::hash(&read_file(Path::new(path)).map_err(|_| unverified())?) != expected {
+                return Err(unverified());
+            }
+        }
+        tauri::async_runtime::block_on(async {
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(SHORT)
+                .no_proxy()
+                .build()
+                .map_err(|_| unverified())?;
+            if let EvidenceSource::IdentityEndpoint { url } = &self.evidence {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct RemoteIdentity {
+                    endpoint: Url,
+                    instance_name: String,
+                    database_name: String,
+                    local_net_address: IpAddr,
+                    local_tcp_port: u16,
+                }
+                let value: RemoteIdentity =
+                    serde_json::from_slice(&http_get(&http, url, 200, true).await?)
+                        .map_err(|_| unverified())?;
+                if value.endpoint != self.endpoint
+                    || value.instance_name != database.instance
+                    || value.database_name != database.database
+                    || Some(value.local_net_address) != database.address
+                    || Some(value.local_tcp_port) != database.port
+                {
+                    return Err(unverified());
+                }
+            }
+            let status = http
+                .get(self.endpoint.clone())
+                .send()
+                .await
+                .map_err(|_| unverified())?
+                .status();
+            if !(status.is_success() || status.as_u16() == 405) {
+                return Err(unverified());
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Plan {
+    pub(super) fn verify_external(&self, app: &AppHandle) -> Result<()> {
+        if let Some(api) = &self.external {
+            let database = self
+                .databases
+                .iter()
+                .find(|target| target.primary)
+                .ok_or_else(unverified)?;
+            api.verify(app, &database.identity)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn observations(&mut self) -> impl Iterator<Item = Result<RunCheck>> + '_ {
+        self.databases
+            .iter_mut()
+            .map(|database| database.sample(false))
+    }
+}
+
+pub(super) async fn http_get(
+    client: &reqwest::Client,
+    url: &str,
+    status: u16,
+    read_body: bool,
+) -> Result<Vec<u8>> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| run::error("HostProbeFailed"))?;
+    if response.status().as_u16() != status {
+        return Err(run::error("HostProbeFailed"));
+    }
+    if !read_body {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| run::error("HostProbeFailed"))?
+    {
+        if bytes.len() + chunk.len() > 1024 * 1024 {
+            return Err(run::error("HostProbeFailed"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase3_launch_probe_appends_one_hook_and_preserves_jsonc_and_other_profiles() {
+        let original = br#"{
+  "profiles": {
+    "API": {
+      "commandName": "Project",
+      "environmentVariables": {
+        // keep this comment and the original casing
+        "dotnet_startup_hooks": "C:\\Dev\\Existing.dll",
+        "ASPNETCORE_ENVIRONMENT": "Development",
+      },
+    },
+    "Web": { "environmentVariables": { "DOTNET_STARTUP_HOOKS": "Unchanged.dll" } }
+  },
+}"#;
+        let assembly = r"C:\SMOM\StartupProbe.dll";
+        let next = edit_launch_probe(
+            original,
+            "API",
+            assembly,
+            r"C:\Build\Api.dll",
+            r"C:\SMOM\start.txt",
+            true,
+        )
+        .unwrap();
+        let previous = parse_config(original).unwrap();
+        let actual = parse_config(&next).unwrap();
+        assert_eq!(actual["profiles"]["Web"], previous["profiles"]["Web"]);
+        assert_eq!(actual["profiles"]["API"]["hotReloadEnabled"], false);
+        let env = &actual["profiles"]["API"]["environmentVariables"];
+        assert_eq!(
+            env["dotnet_startup_hooks"],
+            format!(r"C:\Dev\Existing.dll;{assembly}")
+        );
+        assert_eq!(env["SMOM_TEST_STARTUP_TARGET"], r"C:\Build\Api.dll");
+        assert_eq!(env["SMOM_TEST_STARTUP_SPEC"], r"C:\SMOM\start.txt");
+        assert_eq!(env["ASPNETCORE_ENVIRONMENT"], "Development");
+        assert!(String::from_utf8(next.clone())
+            .unwrap()
+            .contains("// keep this comment"));
+        assert!(launch_probe_referenced(&next, assembly).unwrap());
+        assert!(!launch_probe_referenced(original, assembly).unwrap());
+        assert!(edit_launch_probe(&next, "API", assembly, "target", "spec", false).is_err());
+    }
+
+    #[test]
+    fn phase3_existing_local_api_requires_one_matching_visual_studio_debugger() {
+        let listener = Listener {
+            port: 1102,
+            address: "127.0.0.1".parse().unwrap(),
+            pid: 23,
+            created: "134414529470907592".into(),
+            path: None,
+        };
+        let debugger = |vs_pid, host_created: &str| LocalDebugger {
+            vs_pid,
+            vs_created: "134414529470907590".into(),
+            host_pid: listener.pid,
+            host_created: host_created.into(),
+        };
+        assert_eq!(
+            matching_debugger(&listener, &[debugger(42, &listener.created)]).unwrap(),
+            (42, 134414529470907590)
+        );
+        for replies in [
+            Vec::new(),
+            vec![debugger(42, "134414529470907593")],
+            vec![
+                debugger(42, &listener.created),
+                debugger(43, &listener.created),
+            ],
+        ] {
+            assert_eq!(
+                matching_debugger(&listener, &replies).unwrap_err().code,
+                "LocalApiVsUnverified"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn phase3_status_probe_does_not_require_a_small_response_body() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new()
+            .route("/", get(|| async { vec![b'a'; 1024 * 1024 + 1] }))
+            .route(
+                "/unavailable",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        assert!(http_get(&client, &base, 200, false)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(http_get(&client, &base, 200, true).await.is_err());
+        assert!(
+            http_get(&client, &format!("{base}/unavailable"), 200, false)
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn phase3_tfs_diff_requires_an_explicit_untracked_local_path() {
+        let path = r"C:\Fixture\bin\appsettings.json";
+        assert_eq!(
+            reported_untracked_file(&format!(
+                "错误 [UNKNOWN]: 未在源代码管理中找到文件 {path}。"
+            )),
+            Some(Path::new(path)),
+        );
+        assert!(reported_untracked_file(
+            "错误 [UNKNOWN]: 未在源代码管理中找到文件 bin/appsettings.json。"
+        )
+        .is_none());
+        assert!(reported_untracked_file("错误 [UNKNOWN]: 获取历史记录失败: Not Found").is_none());
+        assert!(reported_untracked_file("错误 [UNKNOWN]: 没有权限。").is_none());
+    }
+
+    #[test]
+    fn phase3_preflight_license_excludes_only_a_verified_dedicated_hangfire_store() {
+        let hangfire = BTreeSet::from([
+            "WebClient/hangfire".into(),
+            "WebClientBackend/Hangfire".into(),
+        ]);
+        assert!(is_hangfire_store("MES_HANGFIRE", &hangfire));
+        assert!(!is_hangfire_store("MES_TEST", &hangfire));
+        assert!(!is_hangfire_store("MES_HANGFIRE", &BTreeSet::new()));
+
+        let mut shared = hangfire;
+        shared.insert("WebClient/MES".into());
+        assert!(!is_hangfire_store("MES_HANGFIRE", &shared));
+    }
+
+    #[test]
+    fn phase3_preflight_jsonc_preserves_comments_bom_and_unrelated_settings() {
+        let input = b"\xef\xbb\xbf{\r\n  \"DataPortal.Mode\": \"Local\", // example: \"Remote\"\r\n  \"DataPortal.Url\": \"http://localhost:1102/api/dataportal/Execute\",\r\n  \"other\": true,\r\n}\r\n";
+        let api = Url::parse("http://localhost:4102/api/dataportal/Execute").unwrap();
+        let edited = edit_web_config(input, WebMode::Remote, Some(&api))
+            .unwrap()
+            .unwrap();
+        let expected = std::str::from_utf8(input)
+            .unwrap()
+            .replace("\"Local\"", "\"Remote\"")
+            .replace("localhost:1102", "localhost:4102");
+        assert_eq!(edited, expected.as_bytes());
+        assert!(edit_web_config(
+            br#"{"DataPortal.Mode":"Local","DataPortal.Mode":"Remote"}"#,
+            WebMode::Local,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn phase3_preflight_distinguishes_addresses_instances_and_database_aliases() {
+        let identity = DatabaseIdentity {
+            instance: "SQL-SERVER".into(),
+            database: "MES_TEST".into(),
+            address: Some("192.0.2.1".parse().unwrap()),
+            port: Some(1433),
+        };
+        for (source, database, expected) in [
+            ("192.0.2.1", "MES_TEST", true),
+            ("TCP:192.0.2.1,1433", "MES_TEST", true),
+            ("192.0.2.2", "MES_TEST", false),
+            ("SQL-SERVER", "HANGFIRE", false),
+            ("192.0.2.1,1434", "MES_TEST", false),
+            ("SQL-SERVER\\Named", "MES_TEST", false),
+        ] {
+            assert_eq!(
+                binding_matches(
+                    &SqlBinding {
+                        data_source: source.into(),
+                        database: database.into()
+                    },
+                    &identity
+                ),
+                expected
+            );
+        }
+        let value = json!({"ConnectionStrings@Section": {
+            "MES":{"Name":"MES","ProviderName":"System.Data.SqlClient","ConnectionString":"test"},
+            "hangfire":{"Name":"hangfire","ProviderName":"Microsoft.Data.SqlClient","ConnectionString":"test"}
+        }, "RedisConnectionStrings":{"Name":"Redis"}});
+        let mut bindings = Vec::new();
+        collect_sql(&value, "WebClient", &mut bindings).unwrap();
+        assert_eq!(
+            bindings
+                .into_iter()
+                .map(|(alias, _)| alias)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["WebClient/MES".into(), "WebClient/hangfire".into()])
+        );
+    }
+
+    #[test]
+    fn phase3_preflight_endpoints_use_local_probe_addresses_and_default_ports() {
+        let urls = local_endpoints("http://*:1102;http://localhost:1102/;https://[::];").unwrap();
+        assert_eq!(
+            urls.iter()
+                .map(Url::port_or_known_default)
+                .collect::<Vec<_>>(),
+            [Some(1102), Some(443)]
+        );
+        assert!(local_endpoints("http://example.invalid:1102").is_err());
+    }
+}

@@ -69,12 +69,68 @@ struct LaunchCandidate {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PlatformMapping {
-    solution_config: String,
-    solution_platform: String,
+pub(super) struct PlatformMapping {
+    pub solution_config: String,
+    pub solution_platform: String,
     #[serde(skip)]
-    project_config: String,
-    project_platform: String,
+    pub project_config: String,
+    pub project_platform: String,
+}
+
+pub(super) fn selected_project(
+    root: &Path,
+    solution: &Path,
+    project: &Path,
+    config: &str,
+    platform: Option<&str>,
+) -> Result<(String, PlatformMapping), TestEnvError> {
+    let invalid = || {
+        TestEnvError::new(
+            "ProjectSelectionUnverified",
+            "无法确认所选解决方案、项目和平台的完整映射",
+        )
+    };
+    let solution = normalized_relative(Path::new(""), solution).ok_or_else(invalid)?;
+    let project = normalized_relative(Path::new(""), project).ok_or_else(invalid)?;
+    if !has_extension(&solution, "sln")
+        || !has_extension(&project, "csproj")
+        || !local_metadata(root, &project, false).is_some_and(|m| m.is_file())
+    {
+        return Err(invalid());
+    }
+    let text = decode_sln(&read_under(root, &solution).ok_or_else(invalid)?);
+    let solution_dir = solution.parent().ok_or_else(invalid)?;
+    let mut candidates = PROJECT_GUID.captures_iter(&text).filter(|candidate| {
+        normalized_relative(solution_dir, Path::new(&candidate[1]))
+            .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(project.as_os_str()))
+    });
+    let candidate = candidates
+        .next()
+        .filter(|_| candidates.next().is_none())
+        .ok_or_else(invalid)?;
+    let mappings = parse_platform_mappings(&text)
+        .remove(&candidate[2].to_ascii_uppercase())
+        .ok_or_else(invalid)?;
+    let platform = platform.filter(|p| !p.is_empty());
+    let mut matches = mappings.into_iter().filter(|entry| {
+        entry.solution_config.eq_ignore_ascii_case(config)
+            && platform.is_none_or(|p| entry.solution_platform.eq_ignore_ascii_case(p))
+    });
+    let mapping = matches.next().ok_or_else(invalid)?;
+    if matches.next().is_some() {
+        return Err(invalid());
+    }
+    let build_key = format!(
+        "{}.{}|{}.Build.0",
+        &candidate[2], mapping.solution_config, mapping.solution_platform
+    );
+    if !text.lines().any(|line| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(&build_key))
+    }) {
+        return Err(invalid());
+    }
+    Ok((candidate[1].replace('/', "\\"), mapping))
 }
 
 pub(super) fn scan(request: ScanRequest) -> Result<ScanResult, TestEnvError> {
@@ -453,7 +509,7 @@ fn config_candidate(root: &Path, dir: &Path, environment: Option<&str>) -> Optio
         .map(|path| display_path(root, &path))
 }
 
-fn normalized_relative(base: &Path, addition: &Path) -> Option<PathBuf> {
+pub(super) fn normalized_relative(base: &Path, addition: &Path) -> Option<PathBuf> {
     let mut output = base.to_path_buf();
     for component in addition.components() {
         match component {
@@ -466,7 +522,7 @@ fn normalized_relative(base: &Path, addition: &Path) -> Option<PathBuf> {
     Some(output)
 }
 
-fn local_metadata(root: &Path, path: &Path, allow_bin: bool) -> Option<Metadata> {
+pub(super) fn local_metadata(root: &Path, path: &Path, allow_bin: bool) -> Option<Metadata> {
     let mut current = root.to_path_buf();
     let mut metadata = fs::symlink_metadata(root).ok()?;
     for component in path.components() {
@@ -485,7 +541,7 @@ fn local_metadata(root: &Path, path: &Path, allow_bin: bool) -> Option<Metadata>
     Some(metadata)
 }
 
-fn read_under(root: &Path, path: &Path) -> Option<Vec<u8>> {
+pub(super) fn read_under(root: &Path, path: &Path) -> Option<Vec<u8>> {
     let metadata = local_metadata(root, path, false)?;
     if !metadata.is_file() || metadata.len() > MAX_SCAN_FILE {
         return None;
@@ -523,7 +579,7 @@ fn has_extension(path: &Path, extension: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
 }
 
-fn single_path_segment(value: &str) -> Option<&str> {
+pub(super) fn single_path_segment(value: &str) -> Option<&str> {
     (!value.is_empty()
         && !value.ends_with(['.', ' '])
         && value

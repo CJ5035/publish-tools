@@ -7,18 +7,26 @@
 	</el-form-item>
 	<template v-if="modelValue?.source === 'existingApi'">
 		<el-form-item :label="label('backendUrl')">
-			<el-input :model-value="modelValue.url" type="password" show-password :autocomplete="'off'"
-				@update:model-value="$emit('update:modelValue', { source: 'existingApi', url: $event })" />
+			<el-input :model-value="modelValue.url" @update:model-value="update({ url: $event })" />
 		</el-form-item>
 		<el-form-item :label="label('identityEvidence')">
-			<el-input :model-value="modelValue.identityEvidence" @update:model-value="setEvidence" />
+			<el-select :model-value="modelValue.evidenceSource?.kind" clearable @update:model-value="setEvidenceKind">
+				<el-option :label="label('localConfig')" value="localConfig" />
+				<el-option :label="label('identityEndpoint')" value="identityEndpoint" />
+			</el-select>
+		</el-form-item>
+		<el-form-item v-if="modelValue.evidenceSource?.kind === 'localConfig'" :label="label('localConfig')">
+			<el-input :model-value="modelValue.evidenceSource.path" @update:model-value="update({ evidenceSource: { kind: 'localConfig', path: $event } })" />
+		</el-form-item>
+		<el-form-item v-if="modelValue.evidenceSource?.kind === 'identityEndpoint'" :label="label('identityEndpoint')">
+			<el-input :model-value="modelValue.evidenceSource.url" @update:model-value="update({ evidenceSource: { kind: 'identityEndpoint', url: $event } })" />
 		</el-form-item>
 	</template>
 </template>
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n';
-import type { Backend } from '@/types/testEnvironment';
+import type { Backend, EvidenceSource } from '@/types/testEnvironment';
 
 const props = defineProps<{ modelValue?: Backend }>();
 const emit = defineEmits<{ 'update:modelValue': [value: Backend | undefined] }>();
@@ -29,7 +37,12 @@ function setSource(source?: Backend['source']) {
 	emit('update:modelValue', source ? { source } : undefined);
 }
 
-function setEvidence(identityEvidence: string) {
-	emit('update:modelValue', { source: 'existingApi', url: props.modelValue?.url, identityEvidence });
+function update(fields: Partial<Backend>) {
+	if (props.modelValue) emit('update:modelValue', { ...props.modelValue, ...fields });
+}
+
+function setEvidenceKind(kind?: EvidenceSource['kind']) {
+	update({ evidenceSource: kind === 'localConfig' ? { kind, path: '' }
+		: kind === 'identityEndpoint' ? { kind, url: '' } : undefined });
 }
 </script>
