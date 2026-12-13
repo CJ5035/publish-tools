@@ -143,7 +143,9 @@ import { formatDate } from "@/utils/formatTime";
 import { CircleClose } from "@element-plus/icons-vue";
 import { Promotion, VideoPause, VideoPlay, Close } from "@element-plus/icons-vue";
 import { acquireWorkspace, finishWorkspace, workspaceInvoke, workspaceScope, type WorkspaceOutcome } from "@/utils/workspaceLease";
-import { onBeforeUnmount } from "vue";
+import { cmdInvoke } from "@/utils/command";
+import { shutdown, pendingSelections } from "@/utils/workspaceLease";
+import { onBeforeUnmount, watch } from "vue";
 import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
 import { uploadServerFilesWithRetry } from "@/utils/uploadServerFilesWithRetry";
 import { removeSlash, displayEnvironment, displayOs, aesDecrypt } from "@/utils/other";
@@ -231,24 +233,50 @@ async function releaseSelection(outcome: WorkspaceOutcome) {
   selectionReady = false;
   const id = selectionId;
   if (!id) return;
-  const result = await workspaceInvoke(id, "delete_paths", { paths: [await papersPublishDir()] });
-  if (result.code !== 0) throw new Error(String(result.data));
-  await finishWorkspace(id, outcome);
+  try {
+    const result = await workspaceInvoke(id, "delete_paths", { paths: [await papersPublishDir()], missingOk: true });
+    if (result.code !== 0) throw new Error(String(result.data));
+    await finishWorkspace(id, outcome);
+  } catch (error) {
+    pendingSelections.set(id, releaseIdleSelection);
+    await cmdInvoke("workspace_cleanup_failed", { operationId: id });
+    throw error;
+  }
+  pendingSelections.delete(id);
+  if (id !== selectionId) return;
   selectionId = undefined;
   localPublishConfig.value = undefined;
   remotePublishConfig.value = undefined;
   for (const key of Object.keys(publishConfig)) delete publishConfig[key];
 }
+const closing = () => !!shutdown.value && shutdown.value.phase !== "Running";
+async function releaseIdleSelection() {
+  if (!closing() || selectionBusy || !selectionId || publishItem.value.loading) return;
+  selectionBusy = true;
+  try {
+    await releaseSelection("completed");
+  } catch {
+    ElMessage.error("选包暂存清理失败，请重新核对或取消退出后重试");
+  } finally {
+    selectionBusy = false;
+  }
+}
+watch(() => shutdown.value?.phase, phase => {
+  if (phase === "ShuttingDown" || phase === "Blocked") void releaseIdleSelection();
+});
 onBeforeUnmount(() => {
   selectionClosed = true;
-  if (!selectionBusy && !publishItem.value.loading) void releaseSelection("failed").catch(console.error);
+  if (!selectionBusy && !publishItem.value.loading) {
+    selectionBusy = true;
+    void releaseSelection("failed").catch(console.error).finally(() => { selectionBusy = false; });
+  }
 });
 const onSelectPublishFile = async () => {
   if (publishItem.value.loading) {
     ElMessage.info(`发布中，请稍后重试！`);
     return;
   }
-  if (selectionBusy) return;
+  if (closing() || selectionBusy) return;
   selectionBusy = true;
   let parsed = false;
   let acquired = false;
@@ -334,6 +362,7 @@ const onSelectPublishFile = async () => {
     } finally {
       publishItem.value.loading = false;
       selectionBusy = false;
+      if (parsed) await releaseIdleSelection();
     }
   }
 };
@@ -344,10 +373,12 @@ const onPublish = async () => {
     ElMessage.info(`发布中，请稍等！`);
     return;
   }
-  if (selectionBusy || !selectionId || !selectionReady) return;
+  if (closing() || selectionBusy || !selectionId || !selectionReady) return;
   selectionBusy = true;
   let succeeded = false;
   try {
+    const admitted = await cmdInvoke("workspace_begin_deploy", { operationId: selectionId });
+    if (admitted.code !== 0) throw new Error(String(admitted.data));
     const form = localPublishConfig.value;
     if (publishConfig.publishMode === 1 && form) {
       const items = [form.webApiHost, form.scheduleServer, form.webClient, form.spcMonitor]

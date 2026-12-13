@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { acceptReport, shutdown, matchesStop, type ShutdownReport } from "@/utils/workspaceLease";
+import { returnMcpResult } from "@/utils/mcpPending";
 import { nextTick } from "vue";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -133,4 +135,50 @@ it("等待父页提取程序集时持续占用，到生成结束只释放一次"
   expect(mock.invoke.mock.calls.filter(([cmd]) => cmd === "workspace_finish")).toHaveLength(1);
   expect(mock.invoke.mock.calls.filter(([cmd]) => cmd === "zip_dir")).toHaveLength(1);
   expect(mock.invoke.mock.calls.find(([cmd]) => cmd === "zip_dir")?.[1].workspaceOperationId).toBe(id);
+});
+
+it("phase5 仅停止关联的发布且忽略旧快照", () => {
+  expect(matchesStop({}, 7, "abc")).toBe(false);
+  expect(matchesStop({job_id: 8}, 7, "abc")).toBe(false);
+  expect(matchesStop({job_id: 7, request_id: "stale"}, 7, "abc")).toBe(false);
+  expect(matchesStop({request_id: "abc"}, 7, "abc")).toBe(true);
+  expect(matchesStop({job_id: 7}, 7, "abc")).toBe(true);
+  try {
+    expect(acceptReport({epoch: "new", revision: 10, phase: "Running"} as ShutdownReport)).toBe(true);
+    expect(acceptReport({epoch: "old", revision: 9, phase: "Blocked"} as ShutdownReport)).toBe(false);
+    expect(shutdown.value?.epoch).toBe("new");
+  } finally {shutdown.value = undefined;}
+});
+
+it("phase5 传输失败只重交原结果", async () => {
+  vi.useFakeTimers();
+  try {
+    mock.invoke.mockResolvedValueOnce({ code: -1 }).mockResolvedValueOnce({ code: 0, data: false });
+    const result = { requestId: "one", success: true, message: "ok", code: null };
+    const done = returnMcpResult(result);
+    await vi.advanceTimersByTimeAsync(2000);
+    await done;
+    expect(mock.invoke.mock.calls).toEqual([["mcp_action_result", result], ["mcp_action_result", result]]);
+  } finally { vi.useRealTimers(); }
+});
+
+it("phase5 暂存清理失败保留原 ID，可在退出期间重试", async () => {
+  const { state } = setup(Papers);
+  mock.open.mockResolvedValue(join(mock.root, "sample.smom"));
+  let fail = false;
+  mock.invoke.mockImplementation(async (name) => ({
+    code: name === "exists" || (name === "delete_paths" && fail) ? -1 : 0,
+    data: name === "workspace_acquire" ? id : name === "read_content_to_file" ? '{"publishMode":0}' : true,
+  }));
+  await state.onSelectPublishFile();
+  fail = true;
+  try {
+    shutdown.value = { phase: "ShuttingDown" } as ShutdownReport;
+    await vi.waitFor(() => expect(mock.invoke).toHaveBeenCalledWith("workspace_cleanup_failed", {operationId: id}));
+    await state.onPublish();
+    expect(mock.invoke.mock.calls.some(([cmd]) => cmd === "workspace_begin_deploy")).toBe(false);
+    fail = false;
+    shutdown.value = { phase: "Blocked" } as ShutdownReport;
+    await vi.waitFor(() => expect(mock.invoke.mock.calls.some(([cmd]) => cmd === "workspace_finish")).toBe(true));
+  } finally { shutdown.value = undefined; }
 });

@@ -26,7 +26,7 @@ pub fn smom_menu(app: &AppHandle) -> tauri::Result<TrayIcon> {
                     .show_confirm();
                 match result {
                     Ok(true) => {
-                        std::process::exit(0);
+                        let _ = crate::shutdown::request_exit(app, 0);
                     }
                     Ok(false) => {
                         println!("用户选择了【否】");

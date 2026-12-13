@@ -112,7 +112,7 @@ import { displayEnvironment } from "@/utils/other";
 import mittBus from "@/utils/mitt";
 import { cmdInvoke } from "@/utils/command";
 import { safeJsonParse } from "@/utils/safeJsonParse";
-import { takePendingMcpAction } from "@/utils/mcpPending";
+import { claimMcpAction, returnMcpResult, takePendingMcpAction } from "@/utils/mcpPending";
 
 // 引入备份管理数据库
 const backupDb = useBackupDb();
@@ -276,7 +276,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
   if (!requestId) return;
 
   if (!payload.backup) {
-    await cmdInvoke("mcp_action_result", {
+    await returnMcpResult({
       requestId,
       success: false,
       message: "缺少备份记录参数",
@@ -330,7 +330,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
     if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
   }
 
-  await cmdInvoke("mcp_action_result", {
+  await returnMcpResult({
     requestId,
     success,
     message,
@@ -340,7 +340,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
 
 const consumePendingMcpAction = async () => {
   const pending = takePendingMcpAction((p) => p.action === "restoreBackup");
-  if (pending) {
+  if (pending && await claimMcpAction(pending)) {
     await onMcpAction(pending);
   }
 };
@@ -350,7 +350,7 @@ onBeforeMount(async () => {
 });
 
 onMounted(() => {
-  mittBus.on("mcp-action", onMcpAction);
+  mittBus.on("mcp-action", consumePendingMcpAction);
   void consumePendingMcpAction();
 });
 
@@ -359,7 +359,7 @@ onActivated(() => {
 });
 
 onUnmounted(() => {
-  mittBus.off("mcp-action", onMcpAction);
+  mittBus.off("mcp-action", consumePendingMcpAction);
 });
 </script>
 

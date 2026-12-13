@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { db } from '@/database/sqlite';
 import { formatDate } from "@/utils/formatTime";
 
@@ -122,38 +123,16 @@ export function usePublishScheduleDb() {
          * @param data 定时发布数据
          */
         insertSchedule: async (data: RowPublishScheduleType) => {
-            let insertSql = "INSERT INTO t_publish_schedule (project_id, project_name, environment, appconfig_id, publish_type, scheduled_time, status, create_time) VALUES($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id;";
-
-            let dataResult: DataResultType<number> = {
-                code: 1,
-                msg: "",
-                data: 0,
-            };
             try {
-                let rowResult = await (await db()).execute(insertSql, [
-                    data.projectId,
-                    data.projectName,
-                    data.environment,
-                    data.appconfigId,
-                    data.publishType,
-                    data.scheduledTime,
-                    'pending',
-                    formatDate(new Date(), "YYYY-mm-dd HH:MM:SS"),
-                ]);
-                if (rowResult.lastInsertId && rowResult.lastInsertId > 0) {
-                    dataResult.code = 0;
-                    dataResult.data = rowResult.lastInsertId;
-                    dataResult.msg = "新增定时发布任务成功！";
-                } else {
-                    dataResult.code = 1;
-                    dataResult.msg = "新增定时发布任务失败！";
-                }
+                await db();
+                const { projectId, projectName, environment, appconfigId, publishType, scheduledTime } = data;
+                const id = await invoke<number>("create_publish_schedule", {
+                    projectId, projectName, environment, appconfigId, publishType, scheduledTime,
+                });
+                return { code: 0, data: id, msg: "新增定时发布任务成功！" };
             } catch (error) {
-                dataResult.code = -1;
-                dataResult.msg = "新增定时发布任务出错：" + JSON.stringify(error);
-                console.error(error);
+                return { code: -1, data: 0, msg: "新增定时发布任务出错：" + String(error) };
             }
-            return dataResult;
         },
 
         /**
@@ -162,7 +141,7 @@ export function usePublishScheduleDb() {
          * @param status 状态
          * @param resultLog 结果日志
          */
-        updateScheduleStatus: async (id: number, status: PublishScheduleStatus, resultLog?: string) => {
+        updateScheduleStatus: async (id: number, status: "cancelled", resultLog?: string) => {
             let updateSql = "UPDATE t_publish_schedule SET status = $1, execute_time = $2";
             let bindValues: any[] = [status, formatDate(new Date(), "YYYY-mm-dd HH:MM:SS")];
 
@@ -170,7 +149,7 @@ export function usePublishScheduleDb() {
                 updateSql += ", result_log = $3";
                 bindValues.push(resultLog);
             }
-            updateSql += " WHERE id = $4";
+            updateSql += ` WHERE id = $${bindValues.length + 1} AND status = 'pending'`;
             bindValues.push(id);
 
             let dataResult: DataResultType<number> = {
@@ -180,13 +159,13 @@ export function usePublishScheduleDb() {
             };
             try {
                 let rowResult = await (await db()).execute(updateSql, bindValues);
-                if (rowResult.rowsAffected > 0) {
+                if (rowResult.rowsAffected === 1) {
                     dataResult.code = 0;
                     dataResult.data = id;
                     dataResult.msg = "更新定时发布任务状态成功！";
                 } else {
                     dataResult.code = 1;
-                    dataResult.msg = "更新定时发布任务状态失败！";
+                    dataResult.msg = "任务状态已变化，请刷新后重试";
                 }
             } catch (error) {
                 dataResult.code = -1;
@@ -202,7 +181,7 @@ export function usePublishScheduleDb() {
          * @param newTime 新的计划时间
          */
         updateScheduleTime: async (id: number, newTime: string) => {
-            let updateSql = "UPDATE t_publish_schedule SET scheduled_time = $1 WHERE id = $2";
+            let updateSql = "UPDATE t_publish_schedule SET scheduled_time = $1 WHERE id = $2 AND status = 'pending'";
 
             let dataResult: DataResultType<number> = {
                 code: 1,
@@ -211,7 +190,7 @@ export function usePublishScheduleDb() {
             };
             try {
                 let rowResult = await (await db()).execute(updateSql, [newTime, id]);
-                if (rowResult.rowsAffected > 0) {
+                if (rowResult.rowsAffected === 1) {
                     dataResult.code = 0;
                     dataResult.data = id;
                     dataResult.msg = "更新定时发布任务时间成功！";
@@ -232,7 +211,9 @@ export function usePublishScheduleDb() {
          * @param id 任务ID
          */
         deleteSchedule: async (id: number) => {
-            let deleteSql = "DELETE FROM t_publish_schedule WHERE id = $1";
+            let deleteSql = `DELETE FROM t_publish_schedule WHERE id = $1 AND status <> 'executing'
+                AND NOT EXISTS (SELECT 1 FROM t_workspace_lease WHERE owner_kind = 'schedule'
+                  AND owner_ref = CAST(t_publish_schedule.id AS TEXT) AND owner_state <> 'ReleasedConfirmed')`;
 
             let dataResult: DataResultType<number> = {
                 code: 1,
@@ -241,13 +222,13 @@ export function usePublishScheduleDb() {
             };
             try {
                 let rowResult = await (await db()).execute(deleteSql, [id]);
-                if (rowResult.rowsAffected > 0) {
+                if (rowResult.rowsAffected === 1) {
                     dataResult.code = 0;
                     dataResult.data = id;
                     dataResult.msg = "删除定时发布任务成功！";
                 } else {
                     dataResult.code = 1;
-                    dataResult.msg = "删除定时发布任务失败！";
+                    dataResult.msg = "任务状态已变化或仍占用工作区，暂时无法删除";
                 }
             } catch (error) {
                 dataResult.code = -1;

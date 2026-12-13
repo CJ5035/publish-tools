@@ -13,12 +13,12 @@
     <!-- 升级弹窗（与 App.vue 启动时检查更新共用同一组件与流程） -->
     <upgrade
       v-if="hasUpdate"
+      :key="pendingUpdate?.rid"
       ref="upgradeRef"
       :date="pendingUpdate?.date"
       :version="pendingUpdate?.version"
       :body="upgradeBody"
-      @confirm-updater="onConfirmUpdater"
-      @download-finished="onDownloadFinished"
+      :update="pendingUpdate"
     />
   </div>
 </template>
@@ -29,7 +29,6 @@ import { ElMessage } from "element-plus";
 import { Platform } from "@element-plus/icons-vue";
 import { useI18n } from "vue-i18n";
 import { check, Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { getVersion } from "@tauri-apps/api/app";
 import { fetchGithubReleaseNotes } from "@/utils/githubRelease";
 
@@ -77,24 +76,6 @@ const onCheckUpdate = async () => {
   }
 };
 
-// 确认更新（下载并安装，进度回调给弹窗）
-const onConfirmUpdater = async (isUpdater: boolean) => {
-  if (!isUpdater || !pendingUpdate) return;
-  await pendingUpdate.downloadAndInstall((event) => {
-    upgradeRef.value?.downloadEvent(event);
-  });
-};
-
-// 下载完成：提示后重启应用
-const onDownloadFinished = () => {
-  ElMessage.success({
-    duration: 5 * 1000,
-    message: "更新成功，正在重启！",
-    onClose: async () => {
-      await relaunch();
-    },
-  });
-};
 </script>
 
 <style scoped lang="scss">

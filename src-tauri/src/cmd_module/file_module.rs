@@ -2153,7 +2153,6 @@ async fn exec_local_command(command: &str, args: Vec<String>) -> Result<String, 
 /// # Returns
 /// * `Ok(String)` 成功
 /// * `Err(String)` 失败
-#[tauri::command]
 pub async fn exec_local_command_spawn(command: &str, args: Vec<String>) -> Result<(), String> {
     let mut child = Command::new(command)
         .args(args)

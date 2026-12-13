@@ -345,9 +345,16 @@ pub(super) fn list(
         .map_err(Into::into)
 }
 
-pub(super) fn accept(
+#[cfg(test)]
+fn accept(db: &mut Connection, request: StartRequest) -> Result<(RunSummary, bool), TestEnvError> {
+    accept_gated(db, request, true)
+}
+
+pub(super) fn accept_gated(
     db: &mut Connection,
+
     mut request: StartRequest,
+    allowed: bool,
 ) -> Result<(RunSummary, bool), TestEnvError> {
     let hash = request.normalize()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -367,6 +374,9 @@ pub(super) fn accept(
         return Ok((without_sessions(summary), false));
     }
 
+    if !allowed {
+        return Err(super::closing("ShuttingDown".into()));
+    }
     if request.web_client_mode.is_some() && !request.components.contains(&Component::WebClient) {
         return Err(invalid_input());
     }
@@ -881,7 +891,10 @@ mod tests {
             .0
             .run_id;
         let tx = db.transaction().unwrap();
-        let browser = super::super::browser::resolve("smom-phase4-fixture").unwrap();
+        let browser = super::super::browser::resolve(
+            &std::env::var("SMOM_BROWSER_FIXTURE").unwrap_or_else(|_| "smom-phase4-fixture".into()),
+        )
+        .unwrap();
         let intent = ResourceIntent {
             component: "PdaBrowser".into(),
             endpoint: browser.clone(),
@@ -1080,6 +1093,115 @@ fetch('/api/DataPortal/Query',{method:'POST',body:JSON.stringify({type:'SIE.Web.
              VALUES ('other','another-run','WebApiHost','Bound','borrowed','planned',42,134414529470907592,'{}','now')",
             [],
         ).is_err());
+    }
+
+    #[test]
+    fn phase5_recovery_crash_after_accept_or_dispatch() {
+        const KEY: &str = "SMOM_PHASE5_CRASH_DB";
+        if let Some(path) = std::env::var_os(KEY) {
+            let mut db = Connection::open(path).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+            prepare(&mut db);
+            let id = accept(&mut db, request(&["WebApiHost"], None))
+                .unwrap()
+                .0
+                .run_id;
+            let window = std::env::var("SMOM_PHASE5_DISPATCH").unwrap();
+            if window != "Accepted" {
+                db.execute("UPDATE t_test_env_run SET status='Starting'", [])
+                    .unwrap();
+                let tx = db.transaction().unwrap();
+                crate::workspace::acquire_test(
+                    &tx,
+                    "fixture",
+                    &id,
+                    &[crate::workspace::Scope {
+                        path: std::env::temp_dir().to_string_lossy().into(),
+                        access: "write".into(),
+                    }],
+                )
+                .unwrap();
+                // Recreate the durable marker before any external receipt can be recorded.
+                if window == "Opening" {
+                    tx.execute("INSERT INTO t_test_env_resource(id,run_id,component,resource_key,phase,vs_owner,host_owner,intent_json,updated_utc)
+                      VALUES(?1,?1,'WebBrowser','browser','Opening','none','none',?2,'now')",params![id,serde_json::json!({"sessionName":format!("smom-{id}-web"),"browserId":"fixture","dispatchId":Uuid::new_v4().to_string()}).to_string()]).unwrap();
+                } else {
+                    tx.execute("INSERT INTO t_test_env_resource(id,run_id,component,resource_key,phase,vs_owner,host_owner,intent_json,updated_utc)
+                      VALUES(?1,?1,'WebApiHost','host','Bound','borrowed','planned','{}','now')",[&id]).unwrap();
+                }
+                tx.commit().unwrap();
+                if window == "VS" {
+                    super::super::csharp::record_test_dispatch(&mut db, &id);
+                }
+            }
+            std::process::exit(73);
+        }
+        for window in ["Accepted", "Opening", "VS"] {
+            let root = std::env::temp_dir().join(format!("phase5-{}", Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("store.db");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("phase5_recovery_crash_after_accept_or_dispatch")
+                .env(KEY, &path)
+                .env("SMOM_PHASE5_DISPATCH", window)
+                .status()
+                .unwrap();
+            assert_eq!(result.code(), Some(73));
+            let mut db = Connection::open(&path).unwrap();
+            let id = unfinished(&db).unwrap().pop().unwrap();
+            assert_eq!(
+                accept_gated(&mut db, request(&["WebApiHost"], None), false)
+                    .unwrap()
+                    .0
+                    .run_id,
+                id
+            );
+            claim_cleanup(&mut db, &id, None, true).unwrap();
+            finish_cleanup(&mut db, &id).unwrap();
+            let clear = window == "Accepted";
+            assert_eq!(unfinished(&db).unwrap().is_empty(), clear);
+            assert_eq!(
+                status(&db, &id).unwrap().cleanup,
+                if clear { "Complete" } else { "NeedsAttention" }
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM t_workspace_lease WHERE operation_id=?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap(),
+                !clear
+            );
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn phase5_recovery_duplicate_and_workerless_pair() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let make = || request(&["WebApiHost"], None);
+        assert_eq!(
+            accept_gated(&mut db, make(), false).unwrap_err().code,
+            "ShuttingDown"
+        );
+        let a = accept(&mut db, make()).unwrap().0.run_id;
+        assert_eq!(accept_gated(&mut db, make(), false).unwrap().0.run_id, a);
+        let mut b = make();
+        b.request_id = Uuid::new_v4().to_string();
+        let b = accept(&mut db, b).unwrap().0.run_id;
+        stop(&mut db, &a).unwrap();
+        assert!(enter(&mut db, &b, "Accepted", "Preflighting", "Check").unwrap());
+        assert_eq!(unfinished(&db).unwrap().len(), 2);
+        for id in [a, b] {
+            stop(&mut db, &id).unwrap();
+            assert!(claim_cleanup(&mut db, &id, None, true).unwrap());
+            finish_cleanup(&mut db, &id).unwrap();
+            assert_eq!(status(&db, &id).unwrap().cleanup, "Complete");
+        }
+        assert!(unfinished(&db).unwrap().is_empty());
     }
 
     #[test]
@@ -1379,8 +1501,17 @@ fetch('/api/DataPortal/Query',{method:'POST',body:JSON.stringify({type:'SIE.Web.
             .unwrap()
             .to_string_lossy()
             .starts_with("smom-phase2-desktop-"));
+        let app_id = std::env::var("SMOM_PHASE5_APP_ID")
+            .unwrap_or_else(|_| "com.smompublish.phase2validation".into());
+        assert!(
+            app_id == "com.smompublish.phase2validation"
+                || (app_id.starts_with("com.smompublish.phase5.fixture.")
+                    && app_id
+                        .bytes()
+                        .all(|v| v.is_ascii_alphanumeric() || v == b'.'))
+        );
         let app_data = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap())
-            .join("com.smompublish.phase2validation")
+            .join(app_id)
             .join("smom.db");
         let path = root.join("workspace").join("sample.txt");
         let mut db =

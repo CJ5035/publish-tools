@@ -34,118 +34,60 @@
           size="default"
           @click="onUpgrade"
           :loading="state.isLoading"
-          >{{ state.btnTxt }}</el-button
+          >{{ $t("message.upgrade.btnTwo") }}</el-button
         >
-      </div>
-      <div class="download-progress-box" v-show="state.isLoading">
-        <el-progress
-          :text-inside="true"
-          :stroke-width="20"
-          :percentage="currPercentage"
-          status="success"
-        />
       </div>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts" name="layoutUpgrade">
-import { reactive, ref, defineProps, computed, onMounted } from "vue";
-import { useI18n } from "vue-i18n";
-import { DownloadEvent } from "@tauri-apps/plugin-updater";
+import { reactive, onMounted, onBeforeUnmount, type PropType } from "vue";
+import type { Update } from "@tauri-apps/plugin-updater";
+import { ElMessage } from "element-plus";
+import { cmdInvoke } from "@/utils/command";
+import { shutdown } from "@/utils/workspaceLease";
+import { watch } from "vue";
 
-// 定义父组件传过来的值
 const props = defineProps({
-  version: {
-    type: String,
-    default: () => "",
-  },
-  date: {
-    type: String,
-    default: () => "",
-  },
-  body: {
-    type: String,
-    default: () => "",
-  },
+  update: { type: Object as PropType<Update | null>, required: true },
+  version: String,
+  date: String,
+  body: String,
 });
-const emit = defineEmits(["confirm-updater", "download-finished"]);
-
-// 定义变量内容
-const { t } = useI18n();
-let downloaded = ref(0);
-let contentLength = ref(0);
-const state = reactive({
-  isUpgrade: false,
-  isLoading: false,
-  btnTxt: "",
-});
-
-// 稍后更新
-const onCancel = () => {
+const state = reactive({ isUpgrade: false, isLoading: false });
+let timer: number | undefined;
+let released = false;
+function open() {
+  if (!released && (!shutdown.value || shutdown.value.phase === "Running")) state.isUpgrade = true;
+}
+function onCancel() {
+  window.clearTimeout(timer);
   state.isUpgrade = false;
-};
-
-// 马上更新
-const onUpgrade = async () => {
+  if (!released && !state.isLoading) {
+    released = true;
+    void props.update?.close().catch(() => {});
+  }
+}
+async function onUpgrade() {
+  if (state.isLoading || !props.update || released) return;
   state.isLoading = true;
-  state.btnTxt = `更新中`;
-  downloaded.value = 0;
-  contentLength.value = 0;
-  emit("confirm-updater", state.isLoading);
-};
-
-// 监听下载事件
-const downloadEvent = async (event: DownloadEvent) => {
-  switch (event.event) {
-    case "Started":
-      if (event.data.contentLength) contentLength.value = event.data.contentLength;
-      break;
-    case "Progress":
-      downloaded.value += event.data.chunkLength;
-      break;
-    case "Finished":
-      emit("download-finished");
-      state.isLoading = false;
-      state.btnTxt = t("message.upgrade.btnTwo");
-      break;
+  try {
+    const result = await cmdInvoke<{ downloadId: string }>("prepare_update", {
+      rid: props.update.rid, version: props.update.version,
+    });
+    if (result.code !== 0) ElMessage.error(String(result.data));
+  } finally {
+    state.isLoading = false;
+    onCancel();
   }
-};
-
-// 当前进度
-const currPercentage = computed(() => {
-  let percentage = 0;
-  if (contentLength.value > 0) {
-    percentage = (downloaded.value / contentLength.value) * 100;
-  }
-  return percentage.toFixed(2);
+}
+watch(() => shutdown.value?.phase, phase => {
+  if (phase && phase !== "Running") onCancel();
 });
-
-// 立即显示弹窗（手动触发检查更新时调用，跳过 delayShow 的延迟）
-const open = () => {
-  state.isUpgrade = true;
-};
-
-// 暴露变量
-defineExpose({
-  downloadEvent,
-  open,
-});
-
-// 延迟显示，防止刷新时界面显示太快
-const delayShow = () => {
-  setTimeout(() => {
-    state.isUpgrade = true;
-  }, 2000);
-};
-
-// 页面加载完时
-onMounted(() => {
-  delayShow();
-  setTimeout(() => {
-    state.btnTxt = t("message.upgrade.btnTwo");
-  }, 200);
-});
+defineExpose({ open });
+onMounted(() => { timer = window.setTimeout(open, 2000); });
+onBeforeUnmount(onCancel);
 </script>
 
 <style scoped lang="scss">

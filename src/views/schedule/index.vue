@@ -72,7 +72,7 @@
             </template>
             <el-button v-if="row.status === 'executing'" size="small" type="primary" link @click="onViewLog(row)">实时日志</el-button>
             <el-button v-if="row.status === 'failed' || row.status === 'completed'" size="small" type="primary" link @click="onViewLog(row)">查看日志</el-button>
-            <el-button size="small" type="danger" @click="onDeleteSchedule(row)">删除</el-button>
+            <el-button v-if="row.status !== 'executing'" size="small" type="danger" @click="onDeleteSchedule(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>

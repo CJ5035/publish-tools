@@ -71,10 +71,28 @@ pub(crate) fn ensure_mcp_token(allow_create: bool) -> Result<(), TestEnvError> {
     }
 }
 
+fn closing(code: String) -> TestEnvError {
+    TestEnvError::new(&code, "应用正在退出")
+}
+
+enum Worker {
+    Execution(CancellationToken),
+    Recovery,
+}
+type Workers = std::sync::Arc<Mutex<HashMap<String, Worker>>>;
+struct Registration(Workers, String);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Ok(mut workers) = self.0.lock() {
+            workers.remove(&self.1);
+        }
+    }
+}
+
 pub struct TestEnvironmentManager {
     initialization: Result<(), TestEnvError>,
     config_write: Mutex<()>,
-    workers: Mutex<HashMap<String, CancellationToken>>,
+    workers: Workers,
     held_files: csharp::HeldFiles,
     jobs: pda::Jobs,
 }
@@ -108,7 +126,7 @@ impl TestEnvironmentManager {
         Self {
             initialization,
             config_write: Mutex::new(()),
-            workers: Mutex::new(HashMap::new()),
+            workers: Default::default(),
             jobs: Default::default(),
             held_files: Mutex::new(HashMap::new()),
         }
@@ -137,12 +155,18 @@ impl TestEnvironmentManager {
         app: &AppHandle,
         request: run::StartRequest,
     ) -> Result<run::RunSummary, TestEnvError> {
+        let permit = crate::shutdown::admit();
+        if let Err(code) = &permit {
+            if code != "ShuttingDown" {
+                return Err(TestEnvError::new(code, "启动恢复不可用"));
+            }
+        }
         let (accepted, newly_accepted) = {
             let _guard = self
                 .config_write
                 .lock()
                 .map_err(|_| TestEnvError::unavailable())?;
-            run::accept(&mut self.open(app)?, request)?
+            run::accept_gated(&mut self.open(app)?, request, permit.is_ok())?
         };
         if newly_accepted {
             let id = accepted.run_id.clone();
@@ -150,24 +174,24 @@ impl TestEnvironmentManager {
             self.workers
                 .lock()
                 .map_err(|_| TestEnvError::unavailable())?
-                .insert(id.clone(), token.clone());
+                .insert(id.clone(), Worker::Execution(token.clone()));
+            let registration = Registration(self.workers.clone(), id.clone());
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                let _registration = registration;
                 let manager = app.state::<Self>();
                 if let Err(error) = manager.execute(&app, &id, token) {
                     eprintln!("测试运行 {} 清理未完成，错误码 {}", id, error.code);
                 }
-                if let Ok(mut workers) = manager.workers.lock() {
-                    workers.remove(&id);
-                };
             });
         }
         Ok(accepted)
     }
 
     fn stop(&self, app: &AppHandle, id: &str) -> Result<run::RunSummary, TestEnvError> {
+        let _permit = crate::shutdown::finishing().map_err(closing)?;
         let stopped = run::stop(&mut self.open(app)?, id)?;
-        if let Some(token) = self
+        if let Some(Worker::Execution(token)) = self
             .workers
             .lock()
             .map_err(|_| TestEnvError::unavailable())?
@@ -202,6 +226,8 @@ impl TestEnvironmentManager {
     // Runs before MCP and the publishing queue are started. An unreachable file keeps its hold.
     pub fn recover_startup(&self, app: &AppHandle) -> Result<(), TestEnvError> {
         let mut db = self.open(app)?;
+        crate::workspace::verify(&db)
+            .map_err(|_| TestEnvError::new("WorkspaceUnavailable", "工作区保护不可用"))?;
         for id in run::unfinished(&db)? {
             let result = run::claim_cleanup(&mut db, &id, None, true)
                 .and_then(|_| self.complete_cleanup(app, &mut db, &id, None));
@@ -277,8 +303,9 @@ impl TestEnvironmentManager {
     fn with_recovery<T>(
         &self,
         id: &str,
-        action: impl FnOnce() -> Result<T, TestEnvError>,
+        action: impl FnOnce(&crate::shutdown::Permit) -> Result<T, TestEnvError>,
     ) -> Result<T, TestEnvError> {
+        let permit = crate::shutdown::finishing().map_err(closing)?;
         {
             let mut workers = self
                 .workers
@@ -290,14 +317,10 @@ impl TestEnvironmentManager {
                     "本轮正在处理工作区，请稍后刷新",
                 ));
             }
-            workers.insert(id.to_owned(), CancellationToken::new());
+            workers.insert(id.to_owned(), Worker::Recovery);
         }
-        let result = action();
-        self.workers
-            .lock()
-            .map_err(|_| TestEnvError::unavailable())?
-            .remove(id);
-        result
+        let _registration = Registration(self.workers.clone(), id.to_owned());
+        action(&permit)
     }
 
     fn open(&self, app: &AppHandle) -> Result<rusqlite::Connection, TestEnvError> {
@@ -315,6 +338,7 @@ impl TestEnvironmentManager {
             .lock()
             .map_err(|_| TestEnvError::unavailable())?;
         let mut db = self.open(app)?;
+        let _permit = crate::shutdown::admit().map_err(closing)?;
         let mut created = Vec::new();
         let result = save(&mut db, &mut created);
         if result.is_ok() {
@@ -329,3 +353,111 @@ impl TestEnvironmentManager {
 }
 
 pub mod commands;
+
+impl TestEnvironmentManager {
+    pub(crate) fn prepare_shutdown(
+        &self,
+        app: &AppHandle,
+        report: &mut crate::shutdown::ShutdownReport,
+    ) {
+        if let Err(e) = self.drain_runs(app, report) {
+            report.block(&e.code, "", "测试运行或资源记录不可核对");
+        }
+    }
+
+    fn drain_runs(
+        &self,
+        app: &AppHandle,
+        report: &mut crate::shutdown::ShutdownReport,
+    ) -> Result<(), TestEnvError> {
+        use std::collections::BTreeSet;
+        let mut ids: BTreeSet<String> = self
+            .workers
+            .lock()
+            .map_err(|_| TestEnvError::unavailable())?
+            .keys()
+            .cloned()
+            .collect();
+        ids.extend(
+            self.jobs
+                .lock()
+                .map_err(|_| TestEnvError::unavailable())?
+                .keys()
+                .cloned(),
+        );
+        ids.extend(
+            self.held_files
+                .lock()
+                .map_err(|_| TestEnvError::unavailable())?
+                .keys()
+                .cloned(),
+        );
+        let mut db = self.open(app)?;
+        match run::unfinished(&db) {
+            Ok(runs) => ids.extend(runs),
+            Err(e) => report.block(&e.code, "", "未完成运行列表不可用"),
+        }
+        let mut abandoned = Vec::new();
+        for id in ids {
+            let row=db.query_row("SELECT status,stage,cleanup,attention_code,cancel_requested FROM t_test_env_run WHERE id=?1",[&id],|row|{
+                Ok((crate::shutdown::Run{run_id:id.clone(),status:row.get(0)?,stage:row.get(1)?,cleanup:row.get(2)?,attention_code:row.get(3)?},row.get::<_,bool>(4)?))
+            });
+            let Ok((run, canceled)) = row else {
+                report.block("RunUnknown", &id, "无法核对运行记录");
+                continue;
+            };
+            let active = self
+                .workers
+                .lock()
+                .map_err(|_| TestEnvError::unavailable())?
+                .contains_key(&id);
+            let starting = matches!(
+                run.status.as_str(),
+                "Accepted" | "Preflighting" | "Starting" | "Verifying" | "Ready"
+            );
+            if starting && !canceled {
+                let _permit = crate::shutdown::stopping(&report.epoch).map_err(closing)?;
+                if let Err(e) = self.stop(app, &id) {
+                    report.block(&e.code, &id, "停止请求未确认");
+                }
+            }
+            if !active {
+                if starting || run.status == "Stopping" {
+                    abandoned.push(id);
+                } else {
+                    report.block(
+                        run.attention_code
+                            .as_deref()
+                            .unwrap_or("ResourceUnconfirmed"),
+                        &id,
+                        "请在运行详情核对资源和文件",
+                    );
+                }
+            }
+            report.runs.push(run);
+        }
+        // Notify all live executions before potentially slow recovery of an abandoned one.
+        for id in abandoned {
+            let _permit = crate::shutdown::stopping(&report.epoch).map_err(closing)?;
+            if let Err(e) = self.with_recovery(&id, |_| {
+                if run::unfinished(&db)?.contains(&id)
+                    && run::claim_cleanup(&mut db, &id, None, true)?
+                {
+                    self.complete_cleanup(app, &mut db, &id, None)?;
+                }
+                Ok(())
+            }) {
+                report.block(&e.code, &id, "运行恢复未确认")
+            }
+        }
+        let orphan:bool=db.query_row("SELECT EXISTS(
+          SELECT 1 FROM t_test_env_resource s WHERE s.phase NOT IN ('Released','Detached')
+            AND NOT EXISTS(SELECT 1 FROM t_test_env_run r WHERE r.id=s.run_id)
+          UNION ALL SELECT 1 FROM t_test_env_mutation m WHERE m.phase NOT IN ('Restored','KeptCurrent')
+            AND NOT EXISTS(SELECT 1 FROM t_test_env_run r WHERE r.id=m.run_id))",[],|r|r.get(0))?;
+        if orphan {
+            report.block("OrphanEvidence", "", "存在缺少运行记录的资源或文件变更")
+        }
+        Ok(())
+    }
+}

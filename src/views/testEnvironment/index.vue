@@ -172,7 +172,8 @@
 				<el-table-column :label="label('workspacePath')" prop="displayPath" min-width="200" show-overflow-tooltip />
 				<el-table-column :label="label('runStatus')" width="147" prop="ownerState" />
 				<el-table-column width="128">
-					<template #default="{ row }"><el-button v-if="row.canConfirm" link @click="confirmHold(row)">{{ label('confirmHold') }}</el-button></template>
+					<template #default="{ row }"><el-button v-if="row.canConfirm" link @click="confirmHold(row)">{{ label('confirmHold') }}</el-button>
+                        <el-button v-else-if="row.ownerKind !== 'test' && row.ownerState !== 'ReleasedConfirmed'" link @click="recheckHold(row)">{{ $t('message.shutdown.retry') }}</el-button></template>
 				</el-table-column>
 			</el-table>
 		</el-dialog>
@@ -624,6 +625,13 @@ function openHolds() {
 	void loadHolds();
 }
 
+async function recheckHold(hold: WorkspaceHold) {
+    try {
+        await testEnvironmentDb.recheckWorkspace(hold.operationId, hold.appInstance);
+        await loadHolds();
+    } catch (error) { holdsError.value = runErrorText(error); }
+}
+
 async function confirmHold(hold: WorkspaceHold) {
 	let resolution: string;
 	try {
@@ -968,6 +976,13 @@ async function initializePage() {
 
 const route = useRoute();
 const router = useRouter();
+watch(() => route.query.shutdownView, async view => {
+    if (route.path !== '/testEnvironment' || !view) return;
+    if (view === 'holds') openHolds();
+    if (view === 'runs') await openHistory();
+    const { shutdownView, ...query } = route.query;
+    await router.replace({ query });
+}, { immediate: true });
 const testEndpoint = ref<McpEndpoint>();
 const testMcpSaving = ref(false);
 let testEndpointRead = 0;

@@ -10,3 +10,4 @@ pub mod tray;
 pub mod utils;
 pub mod git;
 pub mod workspace;
+pub mod shutdown;

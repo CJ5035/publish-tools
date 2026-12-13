@@ -46,6 +46,8 @@ export const testEnvironmentDb = {
 	saveRecoveryCopy: (mutationId: string, destination: string) =>
 		requestData<void>('test_env_save_recovery_copy', { mutationId, destination }),
 	workspaceHolds: () => requestData<WorkspaceHold[]>('workspace_list_holds'),
+	recheckWorkspace: (operationId: string, appInstance: string) =>
+		requestData<void>('workspace_recheck', { operationId, appInstance }),
 	confirmWorkspace: (operationId: string, appInstance: string, resolution: string) =>
 		requestData<void>('workspace_confirm_finished', { operationId, appInstance, resolution }),
 };

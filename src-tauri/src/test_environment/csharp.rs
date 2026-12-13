@@ -1535,6 +1535,12 @@ fn begin_dispatch(
     Ok(id)
 }
 
+#[cfg(test)]
+pub(super) fn record_test_dispatch(db: &mut Connection, id: &str) {
+    let resource = load_resource(db, id).unwrap();
+    begin_dispatch(db, &resource, "debugStart", serde_json::json!({}), true).unwrap();
+}
+
 fn complete_dispatch(db: &Connection, resource: &str, dispatch: &str) -> Result<()> {
     let changed = db.execute(
         "UPDATE t_test_env_resource SET intent_json=json_remove(intent_json,'$.dispatch'),updated_utc=?3

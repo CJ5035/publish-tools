@@ -70,7 +70,7 @@
 								<el-button size="small" type="primary" plain @click="onViewFailReason(row)">查看原因</el-button>
 								<el-button size="small" type="danger" @click="onDeleteSchedule(row)">删除</el-button>
 							</template>
-							<template v-else>
+							<template v-else-if="row.status !== 'executing'">
 								<el-button size="small" type="danger" @click="onDeleteSchedule(row)">删除</el-button>
 							</template>
 						</template>

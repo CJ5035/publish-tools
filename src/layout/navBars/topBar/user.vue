@@ -221,9 +221,8 @@ const onHandleCommandClick = (path: string) => {
       .then(async () => {
         // Session.clear(); // 清除缓存、token等
         // await exit(1);
-        await cmdInvoke("exit_app", {
-          code: 0,
-        });
+        const result = await cmdInvoke("exit_app", { code: 0 });
+        if (result.code !== 0) ElMessage.error(String(result.data));
       })
       .catch(() => {});
   } else {

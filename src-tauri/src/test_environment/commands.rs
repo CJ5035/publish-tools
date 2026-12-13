@@ -110,7 +110,7 @@ pub async fn test_env_get_recovery_details(
         let manager = app.state::<TestEnvironmentManager>();
         let db = manager.open(&app)?;
         let run = run::status(&db, &request.run_id)?;
-        manager.with_recovery(&run.run_id, || mutation::details(&db, &run.run_id))
+        manager.with_recovery(&run.run_id, |_| mutation::details(&db, &run.run_id))
     })
     .await
 }
@@ -125,7 +125,8 @@ pub async fn test_env_retry_recovery(
         let manager = app.state::<TestEnvironmentManager>();
         let mut db = manager.open(&app)?;
         let run = run::status(&db, &request.run_id)?;
-        manager.with_recovery(&run.run_id, || {
+        manager.with_recovery(&run.run_id, |_| {
+            let run = run::status(&db, &run.run_id)?;
             if matches!(run.status.as_str(), "NeedsAttention" | "Stopping") {
                 manager.complete_cleanup(&app, &mut db, &run.run_id, Some(&request))?;
             }
@@ -161,7 +162,7 @@ pub async fn test_env_keep_current(
         let manager = app.state::<TestEnvironmentManager>();
         let mut db = manager.open(&app)?;
         let id = mutation::run_id(&db, &request.mutation_id)?;
-        manager.with_recovery(&id, || {
+        manager.with_recovery(&id, |_| {
             mutation::keep(&mut db, request)?;
             manager.settle_cleanup(&app, &mut db, &id)?;
             run::status(&db, &id).map(run::without_sessions)
@@ -180,7 +181,7 @@ pub async fn test_env_save_recovery_copy(
         let manager = app.state::<TestEnvironmentManager>();
         let db = manager.open(&app)?;
         let id = mutation::run_id(&db, &request.mutation_id)?;
-        manager.with_recovery(&id, || mutation::save_copy(&app, &db, request))
+        manager.with_recovery(&id, |permit| mutation::save_copy(&app, &db, request, permit))
     })
     .await
 }
@@ -332,6 +333,7 @@ pub async fn test_env_set_mcp_enabled(
     request: SetTestMcpEnabled,
 ) -> Result<EndpointSettings, TestEnvError> {
     background(move || {
+        let _permit = crate::shutdown::admit().map_err(super::closing)?;
         config::update_test_mcp_enabled(&app, request.enabled)?;
         Ok(endpoints(&app))
     })

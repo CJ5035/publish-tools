@@ -1,7 +1,7 @@
 // 防止在发布时在 Windows 上添加额外的控制台窗口，请勿删除！！
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::process;
+use SmomPublish::shutdown;
 use tauri::Manager;
 use SmomPublish::cmd_module::auto_start_module;
 use SmomPublish::cmd_module::file_module;
@@ -18,8 +18,13 @@ fn greet(name: &str) -> String {
 
 // 退出应用程序
 #[tauri::command]
-fn exit_app(code: i32) -> String {
-    process::exit(code);
+fn exit_app(app: tauri::AppHandle, code: i32) -> Result<shutdown::ShutdownReport,String> {
+    shutdown::request_exit(&app,code)
+}
+
+#[tauri::command]
+fn cancel_shutdown_job(app: tauri::AppHandle, job_id: i64) -> Result<(), String> {
+    SmomPublish::mcp::queue::cancel(&app, job_id).map(|_| ())
 }
 
 /// 获取 MCP 配置
@@ -36,6 +41,7 @@ fn update_mcp_config(
     mcp_enabled: Option<bool>,
     mcp_port: Option<u16>,
 ) -> Result<SmomPublish::config::McpConfig, String> {
+    let _permit = shutdown::admit()?;
     let cfg = SmomPublish::config::update_mcp_config(&app_handle, mcp_enabled, mcp_port)?;
     Ok(cfg.mcp)
 }
@@ -91,6 +97,11 @@ fn main() {
             }
             println!("应用程序已启动，参数: {:?}, 工作目录: {:?}", args, cwd);
         }))
+        .on_page_load(|webview, payload| {
+            if webview.label()=="main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                SmomPublish::mcp::queue::frontend_loading();
+            }
+        })
         .setup(|app| {
             // 窗口标题动态带版本：标题文本取自 tauri.conf.json，版本取自 Cargo.toml（均派生自 package.json 单一事实源）
             // 注意：webview 内 document.title 不会同步到原生窗口标题，必须在 Rust 侧设置
@@ -99,13 +110,13 @@ fn main() {
                 let _ = window.set_title(&format!("{} v{}", base, app.package_info().version));
             }
 
-            // 初始化托盘菜单
-            SmomPublish::tray::smom_menu(app.handle()).expect("初始化托盘失败，请检查！");
+            app.manage(shutdown::coordinator());
 
             let workspace_ready = SmomPublish::mcp::db::open_db(app.handle()).and_then(|mut db| {
                 SmomPublish::workspace::initialize(&mut db).map_err(|error| error.to_string())
             });
             if let Err(error) = workspace_ready {
+                shutdown::coordinator().initialization_failed("WorkspaceUnavailable");
                 eprintln!("工作区保护初始化失败：{}", error);
             }
             app.manage(SmomPublish::workspace::WorkspaceManager::new(app.handle()));
@@ -113,6 +124,7 @@ fn main() {
             if let Err(error) = app.state::<SmomPublish::test_environment::TestEnvironmentManager>()
                 .recover_startup(app.handle())
             {
+                shutdown::coordinator().initialization_failed(&error.code);
                 eprintln!("测试环境启动恢复不可用，错误码 {}", error.code);
             }
 
@@ -121,6 +133,7 @@ fn main() {
 
             // 启动 MCP 发布任务串行队列 worker
             SmomPublish::mcp::queue::start(app.handle().clone());
+            SmomPublish::tray::smom_menu(app.handle())?;
 
             // 开机自启（--autostart）场景：静默驻留系统托盘，不显示主窗口
             if std::env::args().any(|arg| arg == "--autostart") {
@@ -135,12 +148,25 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             greet,
             exit_app,
+            cancel_shutdown_job,
+            shutdown::get_shutdown_status,
+            shutdown::cancel_shutdown,
+            shutdown::retry_shutdown,
+            shutdown::prepare_update,
+            SmomPublish::mcp::queue::create_publish_schedule,
+            SmomPublish::mcp::queue::claim_schedule,
+            SmomPublish::mcp::queue::confirm_schedule,
+            SmomPublish::mcp::queue::scheduler_ready,
+            SmomPublish::workspace::workspace_recheck,
+            SmomPublish::workspace::workspace_begin_deploy,
+            SmomPublish::workspace::workspace_cleanup_failed,
             auto_start_module::get_auto_start,
             auto_start_module::set_auto_start,
             get_mcp_config,
             update_mcp_config,
             get_mcp_status,
             mcp_action_result,
+            SmomPublish::mcp::bridge::claim_mcp_action,
             mcp_action_progress,
             mcp_frontend_ready,
             SmomPublish::test_environment::commands::test_env_list_browsers,
@@ -191,7 +217,7 @@ fn main() {
             workspace_commands::download_server_files,
             workspace_commands::execute_remote_command,
             workspace_commands::execute_local_command,
-            file_module::exec_local_command_spawn,
+            workspace_commands::exec_local_command_spawn,
             workspace_commands::execute_local_command_with_working_dir,
             file_module::server_connection,
             workspace_commands::un_zip,
@@ -235,8 +261,16 @@ fn main() {
             }
             api.prevent_close();
         })
-        .run(tauri::generate_context!())
-        .expect("运行Tauri应用程序出错，请检查！");
+        .build(tauri::generate_context!())
+        .expect("运行Tauri应用程序出错，请检查！")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if !shutdown::coordinator().allows_exit(code) {
+                    api.prevent_exit();
+                    let _ = shutdown::request_exit(app, code.unwrap_or(0));
+                }
+            }
+        });
 
     // 应用退出时停止 MCP 服务（清理管理循环）
     SmomPublish::mcp::manager::stop_after_run();

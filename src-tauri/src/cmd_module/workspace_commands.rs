@@ -68,9 +68,6 @@ pub(crate) async fn run<T: Send + 'static>(
     scopes: Vec<Scope>,
     work: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String> {
-    if scopes.is_empty() && parent.is_none() {
-        return work.await;
-    }
     let manager = app.state::<WorkspaceManager>().inner().clone();
     let own = parent.is_none();
     let id = match parent {
@@ -89,7 +86,9 @@ pub(crate) async fn run<T: Send + 'static>(
     // Dropping the caller's future leaves the actual command and its guard running.
     tauri::async_runtime::spawn(async move {
         let result = work.await;
-        drop(guard);
+        if result.as_ref().is_err_and(|error|error.starts_with("WorkspaceOutcomeUncertain")){
+            drop(guard);
+        } else {guard.returned();}
         if own {
             let outcome = match &result {
                 Ok(_) => "completed",
@@ -169,8 +168,17 @@ vec![read(&source),write(&destination)], async {
     check_copy_scope(&source, &destination)?;
     file_module::copy_dll_files_by_names(&source,file_names,&destination).await
 });
-protected!(delete_paths(paths: Vec<String>) -> bool,
-    paths.iter().map(|path| write(path)).collect(), file_module::delete_paths(paths));
+protected!(delete_paths(paths: Vec<String>, missing_ok: Option<bool>) -> bool,
+    paths.iter().map(|path| write(path)).collect(), async {
+        if missing_ok==Some(true) && paths.len()==1 {
+            match std::fs::symlink_metadata(&paths[0]) {
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(true),
+                Err(_)=>return Err("WorkspaceScopeUnverified".into()),
+                Ok(_)=>{}
+            }
+        }
+        file_module::delete_paths(paths).await
+    });
 protected!(move_file(source: String, destination: String) -> bool,
     vec![write(&source),write(&destination)], file_module::move_file(&source,&destination));
 protected!(download_server_files(local_paths: Vec<String>, remote_paths: Vec<String>, username: String, password: String, server: String) -> bool,
@@ -205,6 +213,8 @@ vec![read(&src_dir),write(&dest_dir)], async {
 });
 protected!(read_dlls_by_name(dir: String, patterns: String) -> Vec<String>,
     vec![read(&dir)], file_module::read_dlls_by_name(&dir,&patterns));
+protected!(exec_local_command_spawn(command: String, args: Vec<String>) -> (),
+    local_command_scopes(&command, &args), file_module::exec_local_command_spawn(&command,args));
 protected!(execute_local_command(command: String, args: Vec<String>, retry_count: Option<u32>, retry_interval_secs: Option<u64>) -> String,
     local_command_scopes(&command, &args), file_module::execute_local_command(&command,args,retry_count,retry_interval_secs));
 protected!(execute_local_command_with_working_dir(command: String, args: Vec<String>, working_dir: String, retry_count: Option<u32>) -> String,

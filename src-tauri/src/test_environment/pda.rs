@@ -740,6 +740,84 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
         assert!(!child.wait().unwrap().success());
     }
     #[test]
+    fn phase5_recovery_launcher_crash_windows() {
+        const KEY: &str = "SMOM_PHASE5_JOB";
+        if let Some(dir) = std::env::var_os(KEY) {
+            let root = std::path::PathBuf::from(dir);
+            let stage = std::env::var("SMOM_PHASE5_STAGE").unwrap();
+            let dispatch = uuid::Uuid::new_v4().to_string();
+            let job = create_job(&dispatch).unwrap();
+            let mut child = Command::new(executable("node.exe").unwrap())
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("target/debug/test_environment/pda.cjs"),
+                )
+                .arg("launch")
+                .arg(root.join("fixture.cjs"))
+                .arg(&root)
+                .stdout(Stdio::piped())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let meta = json!({"launcherPid":child.id(),"launcherCreated":created(child.as_raw_handle()).unwrap().to_string(),"dispatchId":dispatch});
+            fs::write(root.join("identity"), meta.to_string()).unwrap();
+            if stage != "before" {
+                assert_ne!(
+                    unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) },
+                    0
+                );
+                assert!(member(child.as_raw_handle(), &job).unwrap());
+            }
+            if stage == "go" {
+                child.stdin.take().unwrap().write_all(b"GO\n").unwrap();
+                for _ in 0..100 {
+                    if !listeners(&job).unwrap().is_empty() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let rows = listeners(&job).unwrap();
+                assert_eq!(rows.len(), 1);
+                fs::write(
+                    root.join("host"),
+                    serde_json::to_vec(&(rows[0].1, rows[0].2)).unwrap(),
+                )
+                .unwrap();
+            }
+            std::process::exit(73);
+        }
+        for stage in ["before", "bound", "go"] {
+            let root = std::env::temp_dir().join(format!("phase5-job-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            fs::write(
+                root.join("fixture.cjs"),
+                "require('net').createServer().listen(0,'127.0.0.1')",
+            )
+            .unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("phase5_recovery_launcher_crash_windows")
+                .env(KEY, &root)
+                .env("SMOM_PHASE5_STAGE", stage)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73));
+            let meta = serde_json::from_slice(&fs::read(root.join("identity")).unwrap()).unwrap();
+            let host = fs::read(root.join("host"))
+                .ok()
+                .map(|v| serde_json::from_slice(&v).unwrap());
+            assert_eq!(host.is_some(), stage == "go");
+            for _ in 0..100 {
+                if gone(&meta, host).unwrap_or(false) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(gone(&meta, host).unwrap(), "{stage}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn phase4_job_child_listener_requires_go_and_dies_with_job() {
         let node = executable("node.exe").unwrap();
         let helper =

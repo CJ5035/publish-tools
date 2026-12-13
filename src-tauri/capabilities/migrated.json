@@ -13,7 +13,7 @@
   "permissions": [
     "core:default",
     "core:app:default",
-    "updater:default",
+    "updater:allow-check",
     "dialog:default",
     "sql:default",
     "sql:allow-execute",

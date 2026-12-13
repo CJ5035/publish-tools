@@ -431,6 +431,7 @@
 </template>
 
 <script setup lang="ts" name="home">
+import { matchesStop } from "@/utils/workspaceLease";
 import { withPublishWorkspace } from "@/composables/usePublishFlow";
 import {
   reactive,
@@ -463,7 +464,7 @@ import { useSettingsDb } from "@/database/settings/index";
 import { loadPublishSettings } from "@/utils/publishSettings";
 import { safeJsonParse } from "@/utils/safeJsonParse";
 import { pullLatestCode } from "@/utils/sourceControl";
-import { takePendingMcpAction, getLastErrorLog } from "@/utils/mcpPending";
+import { claimMcpAction, returnMcpResult, takePendingMcpAction, getLastErrorLog } from "@/utils/mcpPending";
 import { normalizeWpfClientServer } from "@/utils/wpfClientConfig";
 import {
   buildAppSections,
@@ -1670,7 +1671,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
 
   // 1. 先检查 uiLocked：若页面正在手动操作/加载默认配置，返回 code=2 让队列 30s 后重试
   if (uiLocked.value) {
-    await cmdInvoke("mcp_action_result", {
+    await returnMcpResult({
       requestId,
       success: false,
       message: "当前有任务执行中，请稍后重试",
@@ -1684,7 +1685,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
     ? normalizeMcpAppconfig(payload.appconfig)
     : (showEmptyAppConfig.value ? null : state.publishData.appconfigData);
   if (!targetAppconfig?.id) {
-    await cmdInvoke("mcp_action_result", {
+    await returnMcpResult({
       requestId,
       success: false,
       message: "未获取到要发布的应用配置",
@@ -1701,7 +1702,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
   let heldKey: { projectId: number | null; environment: number } | null = null;
   if (needsPublishLock) {
     if (!schedulerStore.tryLock(targetProjectId, targetEnv)) {
-      await cmdInvoke("mcp_action_result", {
+      await returnMcpResult({
         requestId,
         success: false,
         message: "当前项目该环境已有任务执行中",
@@ -1724,11 +1725,11 @@ const onMcpAction = async (payload?: Record<string, any>) => {
       void cmdInvoke("mcp_action_progress", { requestId });
     }, 30000);
 
-    unlistenStop = await listen("mcp-action-stop", () => {
-      if (manualCtx.value) {
-        manualCtx.value.signal.stopped = true;
-        manualCtx.value.signal.resumeResolve?.();
-      }
+    const signal = createPublishSignal();
+    unlistenStop = await listen<{ job_id?: number; request_id?: string }>("mcp-action-stop", ({ payload: target }) => {
+      if (!matchesStop(target, payload.job_id, requestId)) return;
+      signal.stopped = true;
+      signal.resumeResolve?.();
     });
 
     await loadPublishSettings();
@@ -1758,7 +1759,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
       appconfig: cloneAppconfig(targetAppconfig),
       assemblyOutPath: "",
       logger: logStore,
-      signal: createPublishSignal(),
+      signal,
       status: createStatusCtl(freshPendingMap, freshPublishedAt),
       generatePublishLog: createGeneratePublishLogState(),
       confirmBeforeUpload: undefined,
@@ -1833,7 +1834,7 @@ const onMcpAction = async (payload?: Record<string, any>) => {
     mcpRunning.value = false;
   }
 
-  await cmdInvoke("mcp_action_result", { requestId, success, message, code: code ?? null });
+  await returnMcpResult({ requestId, success, message, code: code ?? null });
 };
 
 const consumePendingMcpAction = async () => {
@@ -1845,7 +1846,7 @@ const consumePendingMcpAction = async () => {
     }
   }
   const pending = takePendingMcpAction((p) => p.action !== "restoreBackup");
-  if (pending) {
+  if (pending && await claimMcpAction(pending)) {
     await onMcpAction(pending);
   }
 };
@@ -1859,13 +1860,13 @@ onBeforeMount(async () => {
 onMounted(() => {
   reloadSettings();
   mittBus.on("settingsChanged", reloadSettings);
-  mittBus.on("mcp-action", onMcpAction);
+  mittBus.on("mcp-action", consumePendingMcpAction);
   void consumePendingMcpAction();
 });
 
 onUnmounted(() => {
   mittBus.off("settingsChanged", reloadSettings);
-  mittBus.off("mcp-action", onMcpAction);
+  mittBus.off("mcp-action", consumePendingMcpAction);
   clearRangeSaved();
 });
 

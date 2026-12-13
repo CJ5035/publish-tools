@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 // 全局定时发布调度器：脱离页面存活，30s 扫描到期任务并以独立 ctx 执行引擎（方案 §4.3 3b）
 import { computed, reactive, ref, shallowReactive } from "vue";
 import { defineStore } from "pinia";
@@ -21,7 +22,8 @@ export const usePublishSchedulerStore = defineStore("publishScheduler", () => {
   const appconfigDb = useAppconfigDb();
 
   const timer = ref<ReturnType<typeof setInterval> | null>(null);
-  const ticking = ref(false);
+  let generation = 0;
+  let scanning: number | undefined;
   /** key → scheduleId：同项目+同环境互斥登记表 */
   const runningKeys = reactive(new Map<string, number>());
   /** 执行中任务（角标与任务页实时状态）。
@@ -44,52 +46,71 @@ export const usePublishSchedulerStore = defineStore("publishScheduler", () => {
     runningKeys.delete(buildScheduleMutexKey(projectId, environment));
   };
 
-  const start = () => {
-    if (timer.value) return;
-    // 应用重启清扫：崩溃/强退后遗留的 executing 行永远不会被推进，首次 tick 前一次性标记失败（fire-and-forget）
-    void publishScheduleDb.getExecutingSchedules().then((r) => {
-      if (r.code !== 0) return;
-      r.data.forEach((sch) => void publishScheduleDb.updateScheduleStatus(sch.id, "failed", "应用重启导致任务中断"));
-    });
+  let ready: Promise<void> | undefined;
+  const initialize = () => ready ??= invoke<void>("scheduler_ready", { sessionId: String(performance.timeOrigin) }).catch(error => {
+    ready = undefined;
+    console.error("调度器初始化失败", error);
+  });
+  const pause = () => {
+    if (timer.value !== null) clearInterval(timer.value);
+    timer.value = null;
+    generation++;
+  };
+  const resume = () => {
+    if (timer.value !== null) return;
     timer.value = setInterval(() => void tick(), 30000);
     void tick();
   };
 
   const tick = async () => {
-    if (ticking.value) return;
-    ticking.value = true;
+    if (timer.value === null || scanning === generation) return;
+    const epoch = scanning = generation;
     try {
+      await initialize();
+      if (!ready || epoch !== generation) return;
       const r = await publishScheduleDb.getPendingSchedules();
-      if (r.code !== 0 || !r.data.length) return;
-      // 并行触发：不同项目任务互不阻塞（§4.4 的核心目标）；
-      // 同项目+同环境冲突由 runningKeys 互斥兜底。切勿改回 for-await 串行——
-      // 长任务会阻塞后续 tick，“互不干扰”目标落空。
-      const due = (r.data as RowPublishScheduleType[]).filter(
-        (sch) => new Date(sch.scheduledTime).getTime() <= Date.now()
-      );
-      due.forEach((sch) => void execute(sch));
+      if (epoch !== generation || r.code !== 0) return;
+      for (const sch of r.data) {
+        if (new Date(sch.scheduledTime).getTime() > Date.now()) continue;
+        if (epoch !== generation) return;
+        void claim(sch).catch(error => console.error("定时任务认领异常", sch.id, error));
+      }
     } catch (e) {
-      console.error("调度器扫描出错:", e);
+      console.error("调度器扫描出错", e);
     } finally {
-      ticking.value = false;
+      if (scanning === epoch) scanning = undefined;
     }
   };
 
-  const execute = async (sch: RowPublishScheduleType) => {
+  // 终态仅由后端事务提交，确认丢失时补交同一份结果。
+  const finish = async (scheduleId: number, status: "completed" | "failed", resultLog: string) => {
+    for (;;) {
+      try {
+        await invoke("confirm_schedule", { scheduleId, status, resultLog });
+        return;
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+      }
+    }
+  };
+
+  const claim = async (sch: RowPublishScheduleType) => {
+    const result = await invoke<string>("claim_schedule", {
+      scheduleId: sch.id, expectedScheduledTime: sch.scheduledTime,
+    });
+    if (result !== "claimed") return;
     const key = buildScheduleMutexKey(sch.projectId, sch.environment);
     if (runningKeys.has(key)) {
       // 同项目+同环境互斥：显式记录冲突，不静默丢弃
-      await publishScheduleDb.updateScheduleStatus(sch.id, "failed", `与正在执行的发布任务冲突（同项目+同环境），本次未执行`);
+      await finish(sch.id, "failed", `与正在执行的发布任务冲突（同项目+同环境），本次未执行`);
       return;
     }
     runningKeys.set(key, sch.id);
-    // 尽早落库 executing：关闭跨 tick 重复拾取窗口（后续配置解析等 await 期间行状态已可见）
-    await publishScheduleDb.updateScheduleStatus(sch.id, "executing");
-
     // 独立 ctx：配置快照 + 独立日志缓冲 + 固定默认发布日志设置（行为差异 D1）
     const logger = createLogStoreForScheduler();
     runningTasks.set(sch.id, { label: `${sch.projectName}/${sch.publishType}`, logs: logger });
     let success = false;
+    let detail = "";
     try {
       await loadPublishSettings();
       const appconfigResult = await appconfigDb.getPublishAppconfigs(sch.projectId, sch.environment);
@@ -119,19 +140,19 @@ export const usePublishSchedulerStore = defineStore("publishScheduler", () => {
       if (success) {
         logger.print(`${sch.publishType}成功（定时任务）.`);
         try { sendNotification({ title: "定时发布完成", body: `${sch.publishType} - ${sch.projectName} 发布成功！` }); } catch { /* 通知失败不影响结果 */ }
-        await publishScheduleDb.updateScheduleStatus(sch.id, "completed", collectRunLogText(logger.logs.value));
-      } else {
-        await publishScheduleDb.updateScheduleStatus(sch.id, "failed", collectRunLogText(logger.logs.value) || `${sch.publishType}失败`);
       }
     } catch (error) {
-      const errorMsg = String(error);
-      logger.print(`定时发布执行异常：${errorMsg}`, "log-error");
-      await publishScheduleDb.updateScheduleStatus(sch.id, "failed", `${errorMsg}\n${collectRunLogText(logger.logs.value)}`.trim());
+      detail = String(error);
+      logger.print(`定时发布执行异常：${detail}`, "log-error");
+    }
+    try {
+      const log = collectRunLogText(logger.logs.value);
+      await finish(sch.id, success ? "completed" : "failed", log || detail || `${sch.publishType}失败`);
     } finally {
       runningTasks.delete(sch.id);
       runningKeys.delete(key);
     }
   };
 
-  return { start, runningCount, getTaskLogs, runningTasks, tryLock, release };
+  return { initialize, start: resume, pause, resume, runningCount, getTaskLogs, runningTasks, tryLock, release };
 });

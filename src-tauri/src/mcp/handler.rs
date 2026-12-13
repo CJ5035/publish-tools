@@ -156,7 +156,7 @@ impl McpHandler {
     /// 删除文件或目录
     #[tool(description = "删除指定的文件或目录路径列表（目录会递归删除）")]
     async fn file_delete(&self, Parameters(params): Parameters<FileDeleteParam>) -> Result<CallToolResult, ErrorData> {
-        let result = workspace_commands::delete_paths(self.app_handle.clone(), None, params.paths.clone()).await;
+        let result = workspace_commands::delete_paths(self.app_handle.clone(), None, params.paths.clone(), None).await;
         let result_str = match &result {
             Ok(_) => "ok",
             Err(_) => "error",
@@ -197,9 +197,9 @@ impl McpHandler {
     /// 在远程服务器上执行 shell 命令
     #[tool(description = "通过 SSH 在远程服务器上执行 shell 命令，返回命令输出")]
     async fn remote_exec(&self, Parameters(params): Parameters<RemoteExecParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::execute_remote_command(
-            &params.username, &params.password, &params.server,
-            &params.command, params.retry_count, params.retry_interval_secs,
+        let result = workspace_commands::execute_remote_command(
+            self.app_handle.clone(), None, params.username, params.password, params.server.clone(),
+            params.command.clone(), params.retry_count, params.retry_interval_secs,
         ).await;
         let result_str = match &result {
             Ok(_) => "ok",
@@ -334,8 +334,8 @@ impl McpHandler {
     /// 执行本地 shell 命令
     #[tool(description = "在本地执行 shell 命令并等待完成，返回命令输出")]
     async fn local_exec(&self, Parameters(params): Parameters<LocalExecParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::execute_local_command(
-            &params.command, params.args.clone(), params.retry_count, params.retry_interval_secs,
+        let result = workspace_commands::execute_local_command(
+            self.app_handle.clone(), None, params.command.clone(), params.args.clone(), params.retry_count, params.retry_interval_secs,
         ).await;
         let result_str = match &result {
             Ok(_) => "ok",
@@ -352,7 +352,7 @@ impl McpHandler {
     /// 后台执行本地命令
     #[tool(description = "在本地后台执行 shell 命令，不等待命令完成（适用于启动长期运行的程序）")]
     async fn local_exec_spawn(&self, Parameters(params): Parameters<LocalExecSpawnParam>) -> Result<CallToolResult, ErrorData> {
-        let result = file_module::exec_local_command_spawn(&params.command, params.args.clone()).await;
+        let result = workspace_commands::exec_local_command_spawn(self.app_handle.clone(), None, params.command.clone(), params.args.clone()).await;
         let result_str = match &result {
             Ok(_) => "ok",
             Err(_) => "error",
@@ -408,6 +408,7 @@ impl McpHandler {
     /// 至少传一个；只传一个时仅更新对应值，另一个保持不变。返回更新后的完整应用配置。
     #[tool(description = "修改应用配置的 TFS 变更集开始值/结束值（start_value/end_value 至少传一个）")]
     async fn appconfig_update_changeset(&self, Parameters(params): Parameters<AppConfigUpdateChangesetParam>) -> Result<CallToolResult, ErrorData> {
+        let _permit = crate::shutdown::admit().map_err(|e| ErrorData::internal_error(e, None))?;
         if params.start_value.is_none() && params.end_value.is_none() {
             return Err(ErrorData::invalid_params(
                 "start_value 和 end_value 至少传一个",
@@ -481,6 +482,7 @@ impl McpHandler {
     /// 创建备份记录
     #[tool(description = "创建备份记录（写入本地 SQLite t_backup 表）")]
     async fn backup_create(&self, Parameters(params): Parameters<BackupCreateParam>) -> Result<CallToolResult, ErrorData> {
+        let _permit = crate::shutdown::admit().map_err(|e| ErrorData::internal_error(e, None))?;
         let conn = crate::mcp::db::open_db(&self.app_handle).map_err(|e| ErrorData::internal_error(e, None))?;
         let new_id = crate::mcp::db::create_backup(
             &conn,
@@ -523,6 +525,7 @@ impl McpHandler {
     async fn mcp_config(&self, Parameters(params): Parameters<McpConfigParam>) -> Result<CallToolResult, ErrorData> {
         // 如果有参数，先写入 config.json
         if params.mcp_enabled.is_some() || params.mcp_port.is_some() {
+            let _permit = crate::shutdown::admit().map_err(|e| ErrorData::internal_error(e,None))?;
             crate::config::update_mcp_config(&self.app_handle, params.mcp_enabled, params.mcp_port)
                 .map_err(|e| ErrorData::internal_error(e, None))?;
         }
@@ -573,6 +576,7 @@ impl McpHandler {
     /// 创建定时发布任务
     #[tool(description = "创建定时发布任务（写入本地 SQLite t_publish_schedule 表）")]
     async fn schedule_create(&self, Parameters(params): Parameters<ScheduleCreateParam>) -> Result<CallToolResult, ErrorData> {
+        let _permit = crate::shutdown::admit().map_err(|e| ErrorData::internal_error(e, None))?;
         // 参数校验
         if params.project_id <= 0 {
             return Err(ErrorData::invalid_params("project_id 必须大于 0", None));
@@ -616,6 +620,7 @@ impl McpHandler {
     /// 取消定时发布任务
     #[tool(description = "取消定时发布任务（仅允许取消 pending 状态的任务）")]
     async fn schedule_cancel(&self, Parameters(params): Parameters<ScheduleIdParam>) -> Result<CallToolResult, ErrorData> {
+        let _permit = crate::shutdown::finishing().map_err(|e| ErrorData::internal_error(e, None))?;
         let conn = crate::mcp::db::open_db(&self.app_handle).map_err(|e| ErrorData::internal_error(e, None))?;
 
         // 状态校验：仅 pending 可取消
@@ -649,6 +654,7 @@ impl McpHandler {
     /// 修改定时发布任务的计划执行时间
     #[tool(description = "修改定时发布任务的计划执行时间（仅允许修改 pending 状态的任务）")]
     async fn schedule_update_time(&self, Parameters(params): Parameters<ScheduleUpdateTimeParam>) -> Result<CallToolResult, ErrorData> {
+        let _permit = crate::shutdown::admit().map_err(|e| ErrorData::internal_error(e, None))?;
         let conn = crate::mcp::db::open_db(&self.app_handle).map_err(|e| ErrorData::internal_error(e, None))?;
 
         // 状态校验：仅 pending 可修改
@@ -676,6 +682,7 @@ impl McpHandler {
     /// 删除定时发布任务
     #[tool(description = "删除定时发布任务")]
     async fn schedule_delete(&self, Parameters(params): Parameters<ScheduleIdParam>) -> Result<CallToolResult, ErrorData> {
+        let _permit = crate::shutdown::admit().map_err(|e| ErrorData::internal_error(e, None))?;
         let conn = crate::mcp::db::open_db(&self.app_handle).map_err(|e| ErrorData::internal_error(e, None))?;
         crate::mcp::db::delete_schedule(&conn, params.id)
             .map_err(|e| ErrorData::internal_error(e, None))?;

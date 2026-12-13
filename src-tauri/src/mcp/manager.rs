@@ -9,7 +9,12 @@ use tauri::Emitter;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-static CHANGES: Mutex<Option<mpsc::UnboundedSender<config::AppConfig>>> = Mutex::new(None);
+enum Change {
+    Config(config::AppConfig),
+    Stop(tokio::sync::oneshot::Sender<()>),
+}
+static CHANGES: Mutex<Option<mpsc::UnboundedSender<Change>>> = Mutex::new(None);
+static TASK: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
 static STATUS: Mutex<Option<EndpointSettings>> = Mutex::new(None);
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -214,7 +219,7 @@ async fn reconcile(
 async fn manager_loop(
     app: tauri::AppHandle,
     mut config: config::AppConfig,
-    mut rx: mpsc::UnboundedReceiver<config::AppConfig>,
+    mut rx: mpsc::UnboundedReceiver<Change>,
 ) {
     let mut running: Option<Listener> = None;
     reconcile(&app, &mut running, &config).await;
@@ -239,7 +244,17 @@ async fn manager_loop(
         let Some(next) = next else {
             break;
         };
-        config = next;
+        config = match next {
+            Change::Config(cfg) => cfg,
+            Change::Stop(reply) => {
+                rx.close();
+                if let Some(listener) = running.take() {
+                    listener.stop().await;
+                }
+                let _ = reply.send(());
+                return;
+            }
+        };
         reconcile(&app, &mut running, &config).await;
     }
     if let Some(listener) = running {
@@ -248,20 +263,46 @@ async fn manager_loop(
 }
 
 pub fn init(app: &tauri::AppHandle) {
+    let mut task = TASK.lock().unwrap_or_else(|e| e.into_inner());
+    if task.is_some() {
+        return;
+    }
     let cfg = config::load(app);
     let (sender, receiver) = mpsc::unbounded_channel();
     if let Ok(mut changes) = CHANGES.lock() {
         *changes = Some(sender);
     }
     config::set_mcp_status(EndpointSettings::waiting(&cfg).publish.status);
-    tauri::async_runtime::spawn(manager_loop(app.clone(), cfg, receiver));
+    *task = Some(tauri::async_runtime::spawn(manager_loop(
+        app.clone(),
+        cfg,
+        receiver,
+    )));
+}
+
+pub async fn stop() -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sent = CHANGES
+        .lock()
+        .map_err(|_| "ManagerUnavailable")?
+        .take()
+        .is_some_and(|s| s.send(Change::Stop(tx)).is_ok());
+    let handle = TASK.lock().map_err(|_| "ManagerUnavailable")?.take();
+    if let Some(handle) = handle {
+        let acknowledged = sent && rx.await.is_ok();
+        handle.await.map_err(|_| "ManagerFailed")?;
+        if !acknowledged {
+            return Err("ManagerUnconfirmed".into());
+        }
+    }
+    Ok(())
 }
 
 // 保留每次落盘的快照，以便快速关开时仍会撤销旧会话。
 pub fn apply(config: config::AppConfig) {
     if let Ok(changes) = CHANGES.lock() {
         if let Some(sender) = changes.as_ref() {
-            let _ = sender.send(config);
+            let _ = sender.send(Change::Config(config));
         }
     }
 }

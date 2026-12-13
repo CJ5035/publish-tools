@@ -369,12 +369,12 @@ pub fn get_schedule_status(conn: &Connection, id: i64) -> Result<String, String>
 pub fn cancel_schedule(conn: &Connection, id: i64) -> Result<(), String> {
     let affected = conn
         .execute(
-            "UPDATE t_publish_schedule SET status = 'cancelled', execute_time = datetime('now', 'localtime') WHERE id = ?1",
+            "UPDATE t_publish_schedule SET status = 'cancelled', execute_time = datetime('now', 'localtime'), result_log = '用户取消' WHERE id = ?1 AND status = 'pending'",
             params![id],
         )
         .map_err(|e| format!("取消定时任务失败: {e}"))?;
     if affected == 0 {
-        Err(format!("定时任务 id={} 不存在", id))
+        Err(format!("定时任务 id={} 不存在或状态已改变", id))
     } else {
         Ok(())
     }
@@ -384,12 +384,12 @@ pub fn cancel_schedule(conn: &Connection, id: i64) -> Result<(), String> {
 pub fn update_schedule_time(conn: &Connection, id: i64, scheduled_time: &str) -> Result<(), String> {
     let affected = conn
         .execute(
-            "UPDATE t_publish_schedule SET scheduled_time = ?1 WHERE id = ?2",
+            "UPDATE t_publish_schedule SET scheduled_time = ?1 WHERE id = ?2 AND status = 'pending'",
             params![scheduled_time, id],
         )
         .map_err(|e| format!("更新定时任务时间失败: {e}"))?;
     if affected == 0 {
-        Err(format!("定时任务 id={} 不存在", id))
+        Err(format!("定时任务 id={} 不存在或状态已改变", id))
     } else {
         Ok(())
     }
@@ -398,10 +398,12 @@ pub fn update_schedule_time(conn: &Connection, id: i64, scheduled_time: &str) ->
 /// 删除定时任务
 pub fn delete_schedule(conn: &Connection, id: i64) -> Result<(), String> {
     let affected = conn
-        .execute("DELETE FROM t_publish_schedule WHERE id = ?1", params![id])
+        .execute("DELETE FROM t_publish_schedule WHERE id = ?1 AND status <> 'executing'
+            AND NOT EXISTS (SELECT 1 FROM t_workspace_lease WHERE owner_kind = 'schedule'
+              AND owner_ref = CAST(t_publish_schedule.id AS TEXT) AND owner_state <> 'ReleasedConfirmed')", params![id])
         .map_err(|e| format!("删除定时任务失败: {e}"))?;
     if affected == 0 {
-        Err(format!("定时任务 id={} 不存在", id))
+        Err(format!("定时任务 id={} 不存在或状态已改变", id))
     } else {
         Ok(())
     }
@@ -554,26 +556,27 @@ pub fn update_job_status(
              SET status = ?1, message = ?2, \
                  started_at = COALESCE(started_at, datetime('now', 'localtime')), \
                  ended_at = NULL \
-             WHERE id = ?3",
+             WHERE id = ?3 AND status = 'queued'",
             params![status, message, id],
         ),
         "queued" => conn.execute(
             "UPDATE t_publish_job \
              SET status = ?1, message = ?2, started_at = NULL, ended_at = NULL \
-             WHERE id = ?3",
+             WHERE id = ?3 AND status = 'running'",
             params![status, message, id],
         ),
-        _ => conn.execute(
+        "success" | "failed" | "canceled" => conn.execute(
             "UPDATE t_publish_job \
              SET status = ?1, message = ?2, ended_at = datetime('now', 'localtime') \
-             WHERE id = ?3",
+             WHERE id = ?3 AND status = 'running'",
             params![status, message, id],
         ),
+        _ => return Err("无效任务状态".into()),
     }
     .map_err(|e| format!("更新发布任务状态失败: {e}"))?;
 
-    if affected == 0 {
-        Err(format!("发布任务 id={} 不存在", id))
+    if affected == 0 && (status == "running" || !query_job_by_id(conn, id)?.is_some_and(|row| row["status"] == status)) {
+        Err(format!("发布任务 id={} 不存在或状态已改变", id))
     } else {
         Ok(())
     }
@@ -648,13 +651,13 @@ pub fn count_queued_ahead(conn: &Connection, job_id: i64) -> Result<i64, String>
     .map_err(|e| format!("统计前方排队任务失败: {e}"))
 }
 
-/// 取消发布队列任务（仅允许取消 queued / running 任务）
+/// 取消发布队列任务（仅允许取消 queued 任务）
 pub fn cancel_job(conn: &Connection, id: i64, message: &str) -> Result<bool, String> {
     let affected = conn
         .execute(
             "UPDATE t_publish_job \
              SET status = 'canceled', message = ?1, ended_at = datetime('now', 'localtime') \
-             WHERE id = ?2 AND status IN ('queued', 'running')",
+             WHERE id = ?2 AND status = 'queued'",
             params![message, id],
         )
         .map_err(|e| format!("取消发布任务失败: {e}"))?;

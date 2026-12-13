@@ -603,7 +603,12 @@ pub struct SaveCopyRequest {
     pub mutation_id: String,
     pub destination: String,
 }
-pub(super) fn save_copy(app: &AppHandle, db: &Connection, request: SaveCopyRequest) -> Result<()> {
+pub(super) fn save_copy(
+    app: &AppHandle,
+    db: &Connection,
+    request: SaveCopyRequest,
+    permit: &crate::shutdown::Permit,
+) -> Result<()> {
     let r = load(db, &request.mutation_id)?;
     if r.phase != "Conflict" {
         return Err(conflict());
@@ -616,11 +621,13 @@ pub(super) fn save_copy(app: &AppHandle, db: &Connection, request: SaveCopyReque
     }];
     let manager = app.state::<WorkspaceManager>();
     let id = manager
-        .acquire("direct", "save-original", &scopes)
+        .acquire_recovery(permit, &scopes)
         .map_err(|_| conflict())?;
     let result = (|| {
-        let _step = manager.begin_step(&id, &scopes).map_err(|_| conflict())?;
-        save_original_at(&r, path)
+        let step = manager.begin_step(&id, &scopes).map_err(|_| conflict())?;
+        let result = save_original_at(&r, path);
+        step.returned();
+        result
     })();
     manager
         .finish(
@@ -990,6 +997,53 @@ mod tests {
             "RestoreConflict"
         );
     }
+    #[test]
+    fn phase5_recovery_file_crash_windows() {
+        const ENV: &str = "SMOM_MUTATION_CHILD_DIR";
+        let points = ["prepared", "written", "restored_bytes", "restored_metadata"];
+        if let Some(dir) = std::env::var_os(ENV) {
+            let mut f = Fixture::at(dir.into());
+            let index = std::env::var("SMOM_PHASE5_WINDOW")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let path = f.root.join("config");
+            let point = points[index];
+            INJECT.set(Some(point));
+            let id = f.apply(&path, Some(b"original"), b"patched");
+            restore_file(&mut f.db, &id).unwrap();
+            panic!("missed crash window");
+        }
+        for (i, point) in points.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("smom-phase5-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            let file = dir.join("config");
+            fs::write(&file, b"original").unwrap();
+            let baseline = snapshot_file(&file).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("phase5_recovery_file_crash_windows")
+                .env(ENV, &dir)
+                .env("SMOM_PHASE5_WINDOW", i.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73), "{point}");
+            let mut f = Fixture {
+                db: Connection::open(dir.join("store.sqlite")).unwrap(),
+                root: dir,
+            };
+            // This fixture uses a synthetic non-UUID owner; the run tests cover claim_cleanup.
+            f.db.execute(
+                "UPDATE t_test_env_run SET status='Stopping' WHERE id='test-run'",
+                [],
+            )
+            .unwrap();
+            restore_run(&mut f.db, "test-run").unwrap();
+            run::finish_cleanup(&mut f.db, "test-run").unwrap();
+            assert_eq!(baseline, snapshot_file(&file).unwrap(), "{point}");
+            assert!(run::unfinished(&f.db).unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn phase2_mutation_process_exit() {
         const ENV: &str = "SMOM_MUTATION_CHILD_DIR";

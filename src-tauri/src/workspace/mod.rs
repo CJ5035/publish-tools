@@ -500,6 +500,10 @@ struct Operation {
     kind: String,
     reference: String,
     steps: usize,
+    returned: usize,
+    unconfirmed_step: bool,
+    cleanup_failed: bool,
+    frontend_lost: bool,
     outcome: Option<String>,
 }
 
@@ -543,6 +547,40 @@ impl WorkspaceManager {
         Ok(result)
     }
     pub fn acquire(&self, kind: &str, reference: &str, scopes: &[Scope]) -> Result<String, String> {
+        let dispatch = matches!(kind, "job" | "schedule");
+        let _permit = if dispatch {
+            crate::shutdown::finishing()?
+        } else {
+            crate::shutdown::admit()?
+        };
+        if dispatch
+            && matches!(self.database, Database::Application(_))
+            && !crate::mcp::queue::authorized(kind, reference)
+        {
+            return Err(if crate::shutdown::running() {
+                "WorkspaceOwnerMismatch"
+            } else {
+                "ShuttingDown"
+            }
+            .into());
+        }
+        self.acquire_inner(kind, reference, scopes)
+    }
+
+    pub(crate) fn acquire_recovery(
+        &self,
+        _permit: &crate::shutdown::Permit,
+        scopes: &[Scope],
+    ) -> Result<String, String> {
+        self.acquire_inner("direct", "save-original", scopes)
+    }
+
+    fn acquire_inner(
+        &self,
+        kind: &str,
+        reference: &str,
+        scopes: &[Scope],
+    ) -> Result<String, String> {
         if !publish_kind(kind) {
             return Err("WorkspaceOwnerMismatch".into());
         }
@@ -552,7 +590,16 @@ impl WorkspaceManager {
         } else {
             reference
         };
-        let prepared = prepare(scopes)?;
+        let prepared = if scopes.is_empty() && kind == "direct" {
+            // Remote-only commands need a durable owner without locking unrelated directories.
+            vec![(
+                format!("component:direct|{id}"),
+                "remote".into(),
+                "write".into(),
+            )]
+        } else {
+            prepare(scopes)?
+        };
         let mut operations = self.operations.lock().map_err(|_| "WorkspaceUnavailable")?;
         self.change(|tx| claim(tx, &self.instance, &id, kind, reference, prepared))?;
         operations.insert(
@@ -566,6 +613,7 @@ impl WorkspaceManager {
         Ok(id)
     }
     fn enroll(&self, id: &str, scopes: &[Scope], step: bool) -> Result<(), String> {
+        let _permit = crate::shutdown::finishing()?;
         let prepared = prepare(scopes)?;
         let mut ops = self.operations.lock().map_err(|_| "WorkspaceUnavailable")?;
         let op = ops.get_mut(id).ok_or("WorkspaceOperationClosed")?;
@@ -592,11 +640,13 @@ impl WorkspaceManager {
     pub fn begin_step(&self, id: &str, scopes: &[Scope]) -> Result<StepGuard, String> {
         self.enroll(id, scopes, true)?;
         Ok(StepGuard {
+            confirmed: false,
             manager: self.clone(),
             id: id.to_owned(),
         })
     }
     pub fn finish(&self, id: &str, outcome: &str) -> Result<(), String> {
+        let _permit = crate::shutdown::finishing()?;
         if !matches!(outcome, "completed" | "failed" | "uncertain") {
             return Err("WorkspaceOutcomeInvalid".into());
         }
@@ -625,13 +675,145 @@ impl WorkspaceManager {
         if op.steps != 0 || !matches!(op.outcome.as_deref(), Some("completed" | "failed")) {
             return Ok(());
         }
-        self.change(|tx|{
+        let released=self.change(|tx|{
+            if !Self::terminal(tx,op)? {return Ok(false)}
             let n=tx.execute("DELETE FROM t_workspace_lease WHERE operation_id=? AND app_instance=? AND owner_kind=? AND owner_ref=?",params![id,self.instance,op.kind,op.reference]).map_err(db_error)?;
-            if n==0{return Err("WorkspaceOwnerMismatch".into())} Ok(())
+            if n==0{return Err("WorkspaceOwnerMismatch".into())} Ok(true)
         })?;
-        ops.remove(id);
+        if released {
+            ops.remove(id);
+        }
         Ok(())
     }
+    fn terminal(tx: &Transaction, op: &Operation) -> Result<bool, String> {
+        let sql=match op.kind.as_str(){
+            "job"=>"SELECT EXISTS(SELECT 1 FROM t_publish_job WHERE id=?1 AND status IN ('success','failed','canceled'))",
+            "schedule"=>"SELECT EXISTS(SELECT 1 FROM t_publish_schedule WHERE id=?1 AND status IN ('completed','failed'))",
+            _=>return Ok(true)
+        };
+        tx.query_row(sql, [&op.reference], |r| r.get(0))
+            .map_err(db_error)
+    }
+
+    pub fn settle_owner(&self, kind: &str, reference: &str) {
+        if let Ok(mut ops) = self.operations.lock() {
+            let ids: Vec<_> = ops
+                .iter()
+                .filter(|(_, op)| op.kind == kind && op.reference == reference)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if self.settle(&mut ops, &id).is_err() {
+                    eprintln!("工作区结算待重试 {id}")
+                }
+            }
+        }
+    }
+
+    pub(crate) fn frontend_lost(&self) -> Result<(), String> {
+        let mut ops = self.operations.lock().map_err(|_| "WorkspaceUnavailable")?;
+        for op in ops.values_mut() {
+            if op.kind != "direct" && op.outcome.is_none() {
+                op.frontend_lost = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inspect_shutdown(
+        &self,
+        r: &mut crate::shutdown::ShutdownReport,
+    ) -> Result<(), String> {
+        let mut ops = self.operations.lock().map_err(|_| "WorkspaceUnavailable")?;
+        for id in ops.keys().cloned().collect::<Vec<_>>() {
+            self.settle(&mut ops, &id)?;
+        }
+        for (id, op) in ops.iter() {
+            if op.frontend_lost && op.outcome.is_none() {
+                r.block("FrontendLost", id, "原页面已断开，缺少执行结果");
+            }
+            if op.cleanup_failed {
+                r.block("SelectionCleanupFailed", id, "暂存删除失败，请重新核对");
+            }
+            if op.outcome.as_deref() == Some("uncertain") {
+                r.block("OutcomeUncertain", id, "请重新核对执行结果");
+            }
+            r.operations.push(crate::shutdown::Operation {
+                operation_id: id.clone(),
+                owner_kind: op.kind.clone(),
+                owner_ref: safe_reference(&op.reference),
+                steps: op.steps,
+                state: op.outcome.clone().unwrap_or_else(|| "Active".into()),
+                paths: Vec::new(),
+            });
+        }
+        for h in self
+            .list_holds()?
+            .into_iter()
+            .filter(|h| h.owner_state != "ReleasedConfirmed")
+        {
+            let path = Path::new(&h.display_path)
+                .file_name()
+                .map(|v| format!("…/{}", v.to_string_lossy()))
+                .unwrap_or_else(|| "…".into());
+            if let Some(op) = r
+                .operations
+                .iter_mut()
+                .find(|o| o.operation_id == h.operation_id && o.owner_kind == h.owner_kind)
+            {
+                if !op.paths.contains(&path) {
+                    op.paths.push(path);
+                }
+                continue;
+            }
+            if h.owner_kind == "test"
+                && r.runs
+                    .iter()
+                    .any(|run| run.run_id == h.operation_id && run.run_id == h.owner_ref)
+            {
+                continue;
+            }
+            r.block("LeaseUnconfirmed", &h.operation_id, "请核对工作区占用");
+            r.operations.push(crate::shutdown::Operation {
+                operation_id: h.operation_id,
+                owner_kind: h.owner_kind,
+                owner_ref: safe_reference(&h.owner_ref),
+                steps: 0,
+                state: h.owner_state,
+                paths: vec![path],
+            });
+        }
+        Ok(())
+    }
+
+    fn recheck(&self, id: &str, instance: &str) -> Result<(), String> {
+        let _permit = crate::shutdown::finishing()?;
+        if self.instance != instance {
+            return Err("WorkspaceOwnerMismatch".into());
+        }
+        let mut ops = self.operations.lock().map_err(|_| "WorkspaceUnavailable")?;
+        let op = ops.get_mut(id).ok_or("WorkspaceOperationClosed")?;
+        if op.steps != 0 || crate::mcp::queue::authorized(&op.kind, &op.reference) {
+            return Err("WorkspaceBusy".into());
+        }
+        if op.outcome.as_deref() == Some("uncertain") {
+            if op.unconfirmed_step || op.returned == 0 {
+                return Err("WorkspaceStepUnconfirmed".into());
+            }
+            let ok = crate::mcp::queue::receipt(&op.kind, &op.reference)
+                .ok_or("WorkspaceOutcomeUncertain")?;
+            if !self.change(|tx| Self::terminal(tx, op))? {
+                return Err("WorkspaceTerminalMissing".into());
+            }
+            op.outcome = Some(if ok { "completed" } else { "failed" }.into());
+        }
+        self.settle(&mut ops, id)?;
+        if ops.contains_key(id) {
+            return Err("WorkspaceEvidenceMissing".into());
+        }
+        Ok(())
+    }
+
     pub fn list_holds(&self) -> Result<Vec<Hold>, String> {
         let db = self.database.open()?;
         verify(&db).map_err(db_error)?;
@@ -667,20 +849,36 @@ impl WorkspaceManager {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
     }
 }
+fn safe_reference(value: &str) -> String {
+    if Uuid::parse_str(value).is_ok() || value.parse::<i64>().is_ok() {
+        value.to_owned()
+    } else {
+        String::new()
+    }
+}
 fn publish_kind(kind: &str) -> bool {
     matches!(kind, "publish" | "job" | "schedule" | "deploy" | "direct")
 }
 
 pub struct StepGuard {
+    confirmed: bool,
     manager: WorkspaceManager,
     id: String,
+}
+impl StepGuard {
+    pub(crate) fn returned(mut self) {
+        self.confirmed = true;
+    }
 }
 impl Drop for StepGuard {
     fn drop(&mut self) {
         if let Ok(mut ops) = self.manager.operations.lock() {
             if let Some(op) = ops.get_mut(&self.id) {
                 op.steps -= 1;
-                if std::thread::panicking() {
+                if self.confirmed {
+                    op.returned += 1;
+                } else {
+                    op.unconfirmed_step = true;
                     op.outcome = Some("uncertain".into())
                 }
                 if let Err(e) = self.manager.settle(&mut ops, &self.id) {
@@ -715,6 +913,32 @@ pub struct AcquireRequest {
     scopes: Vec<Scope>,
     parent_id: Option<String>,
 }
+#[tauri::command]
+pub fn workspace_cleanup_failed(
+    state: State<'_, WorkspaceManager>,
+    operation_id: String,
+) -> Result<(), String> {
+    let _permit = crate::shutdown::finishing()?;
+    let mut ops = state
+        .operations
+        .lock()
+        .map_err(|_| "WorkspaceUnavailable")?;
+    let op = ops
+        .get_mut(&operation_id)
+        .ok_or("WorkspaceOperationClosed")?;
+    op.cleanup_failed = true;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn workspace_begin_deploy(
+    state: State<'_, WorkspaceManager>,
+    operation_id: String,
+) -> Result<(), String> {
+    let _permit = crate::shutdown::admit()?;
+    state.attach(&operation_id, &[])
+}
+
 #[tauri::command]
 pub fn workspace_acquire(
     state: State<'_, WorkspaceManager>,
@@ -794,6 +1018,7 @@ pub fn workspace_confirm_finished(
     state: State<'_, WorkspaceManager>,
     request: ConfirmRequest,
 ) -> Result<(), String> {
+    let _permit = crate::shutdown::finishing()?;
     let ops = state
         .operations
         .lock()
@@ -802,6 +1027,20 @@ pub fn workspace_confirm_finished(
         return Err("WorkspaceConfirmationRejected".into());
     }
     state.change(|tx| confirm(tx, &state.instance, &request))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecheckRequest {
+    operation_id: String,
+    app_instance: String,
+}
+#[tauri::command]
+pub fn workspace_recheck(
+    state: State<'_, WorkspaceManager>,
+    request: RecheckRequest,
+) -> Result<(), String> {
+    state.recheck(&request.operation_id, &request.app_instance)
 }
 
 #[cfg(test)]
@@ -967,6 +1206,8 @@ mod tests {
     fn phase2_lease_finish_waits_for_actual_step() {
         let f = Fixture::new();
         let scopes = [f.scope("output", "write")];
+        let db = f.manager.database.open().unwrap();
+        db.execute_batch("CREATE TABLE t_publish_schedule(id INTEGER PRIMARY KEY,status TEXT); INSERT INTO t_publish_schedule VALUES(4,'completed')").unwrap();
         let id = f.manager.acquire("schedule", "4", &scopes).unwrap();
         let guard = f
             .manager
@@ -980,13 +1221,37 @@ mod tests {
         f.manager.finish(&id, "completed").unwrap();
         assert!(f.manager.attach(&id, &scopes).is_err());
         assert!(f.manager.acquire("job", "next", &scopes).is_err());
-        drop(guard);
+        guard.returned();
         f.manager.acquire("job", "next", &scopes).unwrap();
         f.manager.finish(&unrelated, "uncertain").unwrap();
         assert!(f
             .manager
             .acquire("job", "next", &[f.scope("other", "write")])
             .is_err());
+    }
+    #[test]
+    fn phase5_publish_waits_for_both_receipts_and_guard() {
+        let f = Fixture::new();
+        let m = &f.manager;
+        let db = m.database.open().unwrap();
+        db.execute_batch("CREATE TABLE t_publish_job(id INTEGER PRIMARY KEY,status TEXT); INSERT INTO t_publish_job VALUES(1,'running'),(2,'running')").unwrap();
+        let a = m.acquire("job", "1", &[f.scope("a", "write")]).unwrap();
+        let b = m.acquire("job", "2", &[f.scope("b", "write")]).unwrap();
+        let guard = m.begin_step(&b, &[]).unwrap();
+        m.finish(&a, "completed").unwrap();
+        assert_eq!(m.list_holds().unwrap().len(), 2);
+        db.execute_batch("UPDATE t_publish_job SET status='success'")
+            .unwrap();
+        m.settle_owner("job", "1");
+        m.settle_owner("job", "2");
+        m.finish(&b, "completed").unwrap();
+        assert_eq!(m.list_holds().unwrap().len(), 1);
+        guard.returned();
+        assert!(m.list_holds().unwrap().is_empty());
+        let c = m.acquire("direct", "", &[]).unwrap();
+        m.finish(&c, "uncertain").unwrap();
+        assert!(m.recheck(&c, &m.instance).is_err());
+        assert_eq!(m.list_holds().unwrap().len(), 1);
     }
     #[test]
     fn phase2_lease_two_wal_connections_atomic_batch() {
