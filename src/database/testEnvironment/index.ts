@@ -16,6 +16,7 @@ async function requestData<T>(command: string, request?: object): Promise<T> {
 }
 
 export const testEnvironmentDb = {
+	browsers: () => requestData<Array<{ id: string; name: string; type: string; busy: boolean }>>('test_env_list_browsers'),
 	list: (filter: ProfileFilter) => requestData<ProfileItem[]>('test_env_list_profiles', filter),
 	get: (profileId: string) => requestData<ProfileDetail>('test_env_get_profile', { profileId }),
 	scan: (request: ScanRequest) => requestData<ScanResult>('test_env_scan', request),

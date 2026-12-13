@@ -84,6 +84,7 @@ pub struct RunSummary {
     error: Option<TestEnvError>,
     attention: Option<TestEnvError>,
     readiness: Option<String>,
+    clients: Vec<serde_json::Value>,
     resources: Vec<ResourceSummary>,
     cleanup: String,
     updated_utc: String,
@@ -171,6 +172,16 @@ const SUMMARY: &str =
      LEFT JOIN t_test_env_resource p ON s.vs_owner='shared'
        AND p.id=json_extract(s.intent_json,'$.sharedVsResource') AND p.run_id=s.run_id
        AND p.component='WebApiHost' AND p.resource_key='host')
+,(SELECT json_group_array(json_object(
+       'component',CASE b.component WHEN 'PdaBrowser' THEN 'PDA' ELSE 'WebClient' END,
+       'readiness',CASE WHEN r.status='Ready' AND r.cancel_requested=0 AND b.phase='Running' THEN r.readiness END,
+       'sessionRef',CASE WHEN r.status='Ready' AND r.cancel_requested=0 AND r.readiness='LoggedInTestable'
+          AND b.phase='Running' AND json_extract(b.intent_json,'$.sessionName')='smom-'||r.id||CASE b.component WHEN 'PdaBrowser' THEN '-pda' ELSE '-web' END
+          THEN json_extract(b.intent_json,'$.sessionName') END,
+       'userCode',json_extract(b.intent_json,'$.userCode'),'invOrgId',json_extract(b.intent_json,'$.invOrgId'),
+       'probe',json_extract(b.intent_json,'$.probe'),'checkedUtc',json_extract(b.intent_json,'$.checkedUtc')))
+       FROM t_test_env_resource b WHERE b.run_id=r.id AND b.resource_key='browser'
+         AND b.component IN ('WebBrowser','PdaBrowser') AND json_extract(b.intent_json,'$.verified')=1)
     FROM t_test_env_run r";
 
 impl StartRequest {
@@ -221,6 +232,23 @@ pub(super) fn error(code: &str) -> TestEnvError {
         "HostExited" => "本轮宿主已退出或目标发生变化",
         "BuildFailed" => "Visual Studio 构建未成功或构建输出证据不一致",
         "LicenseChanged" => "本轮观察到未授权记录增加",
+        "IdentityUnverified" => "服务端账号或组织证据不足",
+        "IdentityMismatch" => "服务端登录编码与所选账号不一致",
+        "OrganizationMismatch" => "服务端当前库存组织与预期不一致",
+        "BusinessProbeFailed" => "同一会话的只读业务验证未通过",
+        "AuthenticationFailed" => "服务端拒绝了登录请求",
+        "LoginTransportFailed" => "登录请求或浏览器通信失败",
+        "LoginTimeout" => "等待登录响应超时",
+        "SessionExpired" => "已核验的浏览器会话失效",
+        "BackendRequestUnverified" => "未核实本次请求抵达目标后台",
+        "BrowserUnavailable" => "请安装 BrowserAct 并选择空闲的专用私密 Chrome 配置",
+        "MissingExecutable" => "Node 或配套 npm 不可用",
+        "PortOccupied" => "本轮预订的端口已被占用",
+        "MissingCredential" | "CredentialUnavailable" => "请重新保存选中账号的凭据",
+        "InvalidAccount" => "请选择唯一的测试账号",
+        "DatabaseIdentityUnverified" => "测试数据库身份未核实",
+        "UnsupportedScriptEncoding" => "开发脚本须使用可逆的 UTF-8 编码",
+        "PdaScriptAmbiguous" => "无法唯一核实 PDA 入口、登录调用或开发代理",
         _ => "测试运行执行失败",
     };
     TestEnvError::new(code, message)
@@ -269,6 +297,7 @@ fn summary_row(row: &Row<'_>) -> rusqlite::Result<RunSummary> {
         error,
         attention,
         readiness: row.get(9)?,
+        clients: json_column(row, 12)?,
         resources: json_column(row, 11)?,
         cleanup: row.get(6)?,
         updated_utc,
@@ -295,6 +324,13 @@ pub(super) fn status(db: &Connection, run_id: &str) -> Result<RunSummary, TestEn
         .ok_or_else(|| error("RunNotFound"))
 }
 
+pub(super) fn without_sessions(mut summary: RunSummary) -> RunSummary {
+    for client in &mut summary.clients {
+        client["sessionRef"] = serde_json::Value::Null;
+    }
+    summary
+}
+
 pub(super) fn list(
     db: &Connection,
     profile_id: Option<&str>,
@@ -304,7 +340,9 @@ pub(super) fn list(
         "{SUMMARY} WHERE (?1 IS NULL OR profile_id=?1) ORDER BY created_utc DESC,id DESC"
     ))?;
     let rows = stmt.query_map([profile_id], summary_row)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    rows.map(|row| row.map(without_sessions))
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub(super) fn accept(
@@ -326,7 +364,7 @@ pub(super) fn accept(
         }
         let summary = status(&tx, &id)?;
         tx.commit()?;
-        return Ok((summary, false));
+        return Ok((without_sessions(summary), false));
     }
 
     if request.web_client_mode.is_some() && !request.components.contains(&Component::WebClient) {
@@ -403,7 +441,7 @@ pub(super) fn stop(db: &mut Connection, id: &str) -> Result<RunSummary, TestEnvE
     }
     let run = status(&tx, &id)?;
     tx.commit()?;
-    Ok(run)
+    Ok(without_sessions(run))
 }
 
 pub(super) fn enter(
@@ -563,6 +601,21 @@ fn reserve_resources(
     resources: &[ResourceIntent],
 ) -> Result<(), TestEnvError> {
     for resource in resources {
+        if matches!(resource.component.as_str(), "WebBrowser" | "PdaBrowser") {
+            let browser = &resource.endpoint;
+            let taken:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM t_test_env_resource WHERE resource_key='browser' AND phase NOT IN ('Released','Detached') AND json_extract(intent_json,'$.browserId')=?1)",[browser],|r|r.get(0))?;
+            if taken || browser.is_empty() {
+                return Err(error("ResourceBusy"));
+            }
+            let client = if resource.component == "PdaBrowser" {
+                "pda"
+            } else {
+                "web"
+            };
+            let meta = serde_json::json!({"browserId":browser,"sessionName":format!("smom-{id}-{client}")});
+            tx.execute("INSERT INTO t_test_env_resource(id,run_id,component,resource_key,phase,vs_owner,host_owner,intent_json,updated_utc) VALUES(?1,?2,?3,'browser','Intent','none','none',?4,?5)",params![Uuid::new_v4().to_string(),id,resource.component,meta.to_string(),now()])?;
+            continue;
+        }
         let mut ports = resource.ports.clone();
         ports.sort_unstable();
         ports.dedup();
@@ -572,7 +625,15 @@ fn reserve_resources(
         let (phase, host_owner, vs_owner) = if resource.external {
             ("External", "external", "none")
         } else {
-            ("Intent", "planned", "planned")
+            (
+                "Intent",
+                "planned",
+                if resource.component == "PDA" {
+                    "none"
+                } else {
+                    "planned"
+                },
+            )
         };
         for (key, port) in std::iter::once(("host".to_owned(), main_port))
             .chain(children.map(|port| (format!("listen/{port}"), Some(port))))
@@ -810,6 +871,186 @@ mod tests {
         })).unwrap()
     }
 
+    #[test]
+    #[ignore = "Requires an explicitly authorized private BrowserAct fixture"]
+    fn phase4_browser_live_fixture() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let id = accept(&mut db, request(&["WebApiHost"], None))
+            .unwrap()
+            .0
+            .run_id;
+        let tx = db.transaction().unwrap();
+        let browser = super::super::browser::resolve("smom-phase4-fixture").unwrap();
+        let intent = ResourceIntent {
+            component: "PdaBrowser".into(),
+            endpoint: browser.clone(),
+            solution_path: None,
+            project_path: None,
+            ports: vec![],
+            external: false,
+        };
+        reserve_resources(&tx, &id, &[intent]).unwrap();
+        tx.execute_batch("UPDATE t_test_env_run SET status='Verifying'")
+            .unwrap();
+        tx.commit().unwrap();
+        let account = super::super::config_profile::Login {
+            alias: "A".into(),
+            browser,
+            username: "001".into(),
+            expected_org: "9999".into(),
+            credential_ref: String::new(),
+        };
+        let token = CancellationToken::new();
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = &format!("http://{}/", server.local_addr().unwrap());
+        server.set_nonblocking(true).unwrap();
+        let shutdown = token.clone();
+        let worker = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while !shutdown.is_cancelled() {
+                let Ok((mut socket, _)) = server.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                };
+                std::thread::spawn(move || {
+                    socket
+                        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                        .unwrap();
+                    let mut bytes = [0u8; 8192];
+                    let mut n = 0;
+                    while let Ok(m) = socket.read(&mut bytes[n..]) {
+                        if m == 0 {
+                            return;
+                        }
+                        n += m;
+                        let request = String::from_utf8_lossy(&bytes[..n]);
+                        if !request.contains("\r\n\r\n")
+                            || request.starts_with("POST") && !request.ends_with('}')
+                        {
+                            continue;
+                        }
+                        let (mime, body) = if request.starts_with("GET /Account/Login ") {
+                            ("text/html",r#"<html><form id="login-form">
+<input id="UserName" type="text"><input id="Password" type="password">
+<button id="btn-login" type="button" onclick="onLogin()">login</button></form>
+<script>
+function Ajax(url,o){const x=new XMLHttpRequest();x.open('POST',url);x.onload=()=>o.onSuccess(x);x.send(JSON.stringify(o.data))}
+function onLogin(){
+ Ajax('/api/AccountApi/Login',{method:'post',data:{UserName:document.querySelector('#UserName').value,Password:document.querySelector('#Password').value},
+ onSuccess:r=>{if(JSON.parse(r.responseText).Success)location.replace('/home')},onError:()=>{}})
+}</script></html>"#.into())
+                        } else if request.starts_with("POST /api/AccountApi/Login ") {
+                            let valid = request.contains("synthetic-web-marker-81")
+                                && request.contains("001");
+                            ("application/json",serde_json::json!({"Success":valid,"Result":{"Code":"001","CurInvOrg":9999}}).to_string())
+                        } else if request.starts_with("GET /home ") {
+                            ("text/html",r#"<html><script>
+fetch('/api/DataPortal/Query',{method:'POST',body:JSON.stringify({type:'SIE.Web.Rbac.Menus.DataQueryer.MenuDataQueryer',filter:JSON.stringify({Method:'GetNavMenus',Parameters:[]})})}).then(r=>r.json())
+</script></html>"#.into())
+                        } else if request.starts_with("POST /api/DataPortal/Query ") {
+                            (
+                                "application/json",
+                                serde_json::json!({"Success":true,"Result":[{"Name":"Menu"}]})
+                                    .to_string(),
+                            )
+                        } else if request.starts_with("POST") {
+                            let result = if request.contains("AuthenticationController") {
+                                serde_json::json!({"UserCode":"001","EmployeeId":17})
+                            } else {
+                                serde_json::json!([])
+                            };
+                            ("application/json",serde_json::json!({"Success":true,"Context":{"InvOrgId":9999,"Ticket":"smom4-no-store-fixture-7216"},"Result":result,"extra":"x".repeat(30000)}).to_string())
+                        } else {
+                            ("text/html",r#"<html><div id="app"></div><script>
+ document.getElementById('app').__vue__={$store:{getters:{getTicket:'fixture',getUserCode:'001',getOrgId:9999,getEmployeeId:17}},$axiosApi:{getEmpResourceInf:v=>post('MesReportController','GetEmpResourceInf',v,{InvOrgId:9999,Ticket:'smom4-no-store-fixture-7216'})}}
+ function post(ApiType,Method,Value,Context={}){return fetch('/api/dataportal/invoke',{method:'POST',body:JSON.stringify({ApiType,Method,Parameters:[{Value}],Context})}).then(r=>r.json())}
+ post('AuthenticationController','Login','001').then(()=>{window.onhashchange=()=>post('MesReportController','GetEmpResourceInf',17,{InvOrgId:9999,Ticket:'smom4-no-store-fixture-7216'})})
+ </script></html>"#.into())
+                        };
+                        let _=write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {mime}; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+                        return;
+                    }
+                });
+            }
+        });
+
+        let login =
+            super::super::browser::login(&mut db, &id, &account, base, "/#/home/homepage", &token);
+        let observation = super::super::browser::observe(&db, &id, base, &token);
+        let recheck=observation.as_ref().ok().map(|_|{
+            db.execute("UPDATE t_test_env_resource SET intent_json=json_set(intent_json,'$.probeId','evicted')",[]).unwrap();
+            super::super::browser::observe(&db,&id,base,&token)
+        });
+        let close = super::super::browser::stop(&db, &id);
+        let web_id = uuid::Uuid::new_v4().to_string();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO t_test_env_run(id,request_id,request_hash,profile_id,revision,snapshot_json,status,stage,cleanup,created_utc,updated_utc)
+          SELECT ?1,?1,request_hash,profile_id,revision,snapshot_json,status,stage,cleanup,created_utc,updated_utc FROM t_test_env_run WHERE id=?2",params![web_id,id]).unwrap();
+        let web = ResourceIntent {
+            component: "WebBrowser".into(),
+            endpoint: account.browser.clone(),
+            solution_path: None,
+            project_path: None,
+            ports: vec![],
+            external: false,
+        };
+        reserve_resources(&tx, &web_id, &[web]).unwrap();
+        tx.commit().unwrap();
+        let web_login =
+            super::super::browser::web_login(&mut db, &web_id, &account, base, &token, || {
+                Ok(b"synthetic-web-marker-81".to_vec())
+            });
+        let web_observation = web_login
+            .as_ref()
+            .ok()
+            .map(|_| super::super::browser::observe_web(&db, &web_id, base, &token));
+        let web_close = super::super::browser::stop(&db, &web_id);
+        token.cancel();
+        worker.join().unwrap();
+        web_login.unwrap();
+        web_observation.unwrap().unwrap();
+        web_close.unwrap();
+        assert!(!pending_resources(&db, &web_id).unwrap());
+        login.unwrap();
+        observation.unwrap();
+        recheck.unwrap().unwrap();
+        close.unwrap();
+        assert!(!pending_resources(&db, &id).unwrap())
+    }
+    #[test]
+    fn phase4_browser_phase4_cleanup_revoke() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let id = accept(&mut db, request(&["WebApiHost"], None))
+            .unwrap()
+            .0
+            .run_id;
+        let tx = db.transaction().unwrap();
+        let intent = ResourceIntent {
+            component: "PdaBrowser".into(),
+            endpoint: "private".into(),
+            solution_path: None,
+            project_path: None,
+            ports: vec![],
+            external: false,
+        };
+        reserve_resources(&tx, &id, std::slice::from_ref(&intent)).unwrap();
+        assert_eq!(
+            reserve_resources(&tx, &id, &[intent]).unwrap_err().code,
+            "ResourceBusy"
+        );
+        tx.execute_batch("UPDATE t_test_env_resource SET phase='Running',intent_json=json_set(intent_json,'$.verified',1,'$.secret','forbidden');UPDATE t_test_env_run SET status='Ready',readiness='LoggedInTestable'").unwrap();
+        tx.commit().unwrap();
+        let summary = status(&db, &id).unwrap();
+        assert_eq!(summary.clients[0]["sessionRef"], format!("smom-{id}-pda"));
+        assert!(!serde_json::to_string(&summary)
+            .unwrap()
+            .contains("forbidden"));
+        assert!(list(&db, None).unwrap()[0].clients[0]["sessionRef"].is_null());
+        assert!(stop(&mut db, &id).unwrap().clients[0]["sessionRef"].is_null());
+        assert!(status(&db, &id).unwrap().clients[0]["sessionRef"].is_null());
+    }
     #[test]
     fn phase3_shared_visual_studio_summary_keeps_the_primary_binding_exclusive() {
         let mut db = Connection::open_in_memory().unwrap();

@@ -24,7 +24,7 @@ export type RunCheck = RunMessage & {
 	component: Component | null; status: 'Verified' | 'Unverified' | 'Failed';
 	checkedUtc: string; source: string; field?: string;
 };
-export type CheckRequest = Pick<StartRequest, 'profileId' | 'webClientMode'> & { components?: Component[] };
+export type CheckRequest = Pick<StartRequest, 'profileId' | 'webClientMode' | 'webAccountAlias' | 'pdaAccountAlias'> & { components?: Component[] };
 export type CheckSummary = {
 	profileId: string; revision: number; components: Component[]; checks: RunCheck[]; canStart: boolean;
 };
@@ -42,7 +42,8 @@ export type RunSummary = {
 	checks: RunCheck[];
 	error: RunMessage | null;
 	attention: RunMessage | null;
-	readiness: 'HostAvailable' | 'LoginPageAvailable' | null;
+	readiness: 'HostAvailable' | 'LoginPageAvailable' | 'LoggedInTestable' | null;
+	clients?: Array<{ component: Component; readiness: string | null; sessionRef: string | null; userCode: string; invOrgId: string; probe: string; checkedUtc: string }>;
 	resources: RunResource[];
 	cleanup: string;
 	updatedUtc: string;

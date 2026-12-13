@@ -1,3 +1,4 @@
+mod browser;
 mod config_profile;
 mod connector;
 mod credentials;
@@ -5,6 +6,7 @@ mod csharp;
 mod helper;
 pub(crate) mod mcp_handler;
 mod mutation;
+mod pda;
 mod preflight;
 mod run;
 mod scan;
@@ -74,6 +76,7 @@ pub struct TestEnvironmentManager {
     config_write: Mutex<()>,
     workers: Mutex<HashMap<String, CancellationToken>>,
     held_files: csharp::HeldFiles,
+    jobs: pda::Jobs,
 }
 
 impl TestEnvironmentManager {
@@ -83,14 +86,15 @@ impl TestEnvironmentManager {
         request: preflight::CheckRequest,
     ) -> Result<preflight::CheckSummary, TestEnvError> {
         let db = self.open(app)?;
-        let profile_id = config_profile::identifier(&request.profile_id)?;
-        let snapshot = config_profile::check_snapshot(
-            &db,
-            &profile_id,
-            request.components.as_deref(),
-            request.web_client_mode,
-        )?;
-        preflight::inspect(app, &db, &profile_id, &snapshot, None).map(|(summary, _)| summary)
+        let mut request = request;
+        request.profile_id = config_profile::identifier(&request.profile_id)?;
+        match config_profile::check_snapshot(&db, &request)? {
+            config_profile::CheckedSnapshot::Failed(summary) => Ok(summary),
+            config_profile::CheckedSnapshot::Ready(snapshot) => {
+                preflight::inspect(app, &db, &request.profile_id, &snapshot, None)
+                    .map(|(summary, _)| summary)
+            }
+        }
     }
     pub fn new(app: &AppHandle) -> Self {
         credentials::initialize_namespace(&app.config().identifier);
@@ -105,6 +109,7 @@ impl TestEnvironmentManager {
             initialization,
             config_write: Mutex::new(()),
             workers: Mutex::new(HashMap::new()),
+            jobs: Default::default(),
             held_files: Mutex::new(HashMap::new()),
         }
     }
@@ -181,8 +186,13 @@ impl TestEnvironmentManager {
     ) -> Result<(), TestEnvError> {
         let mut db = self.open(app)?;
         let workspace = app.state::<crate::workspace::WorkspaceManager>();
-        let mut driver =
-            csharp::CsharpDriver::new(app, &workspace.instance, &token, &self.held_files);
+        let mut driver = csharp::CsharpDriver::new(
+            app,
+            &workspace.instance,
+            &token,
+            &self.held_files,
+            &self.jobs,
+        );
         if run::execute(&mut db, &workspace.instance, id, &token, Some(&mut driver))? {
             self.complete_cleanup(app, &mut db, id, None)?;
         }
@@ -209,13 +219,27 @@ impl TestEnvironmentManager {
         id: &str,
         confirmation: Option<&csharp::RecoveryRequest>,
     ) -> Result<(), TestEnvError> {
-        if let Err(error) = csharp::stop_resources(app, db, id, confirmation) {
-            self.settle_cleanup(app, db, id)?;
-            return if confirmation.is_some() && error.code == "RecoveryEvidenceChanged" {
-                Err(error)
-            } else {
-                Ok(())
-            };
+        let confirmation = if csharp::client_confirmation(db, id, confirmation)? {
+            None
+        } else {
+            confirmation
+        };
+        let browser_result = browser::stop(db, id);
+        let pda_result = pda::stop(db, id, &self.jobs);
+        let host_result = csharp::stop_resources(app, db, id, confirmation);
+        let stale = host_result
+            .as_ref()
+            .err()
+            .filter(|e| e.code == "RecoveryEvidenceChanged")
+            .cloned();
+        for e in [browser_result, pda_result, host_result]
+            .into_iter()
+            .filter_map(Result::err)
+        {
+            run::append(db, id, "Cleanup", &e.code, "资源退出状态待核实")?;
+        }
+        if let Some(e) = stale {
+            return Err(e);
         }
         if run::pending_resources(db, id)? {
             return self.settle_cleanup(app, db, id);

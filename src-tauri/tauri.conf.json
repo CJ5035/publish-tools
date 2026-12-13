@@ -22,6 +22,9 @@
     },
     "createUpdaterArtifacts": true,
     "resources": {
+      "../node_modules/@babel/parser/lib/index.js": "test_environment/babel-parser.cjs",
+      "../node_modules/@babel/parser/LICENSE": "test_environment/babel-parser.LICENSE",
+      "resources/test_environment/pda.cjs": "test_environment/pda.cjs",
       "resources/test_environment/bridge.ps1": "test_environment/bridge.ps1",
       "resources/test_environment/startup_probe.cs": "test_environment/startup_probe.cs"
     }

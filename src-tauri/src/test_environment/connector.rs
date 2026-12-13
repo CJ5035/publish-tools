@@ -154,6 +154,10 @@ impl Session {
         let request = CallToolRequestParams::new(name).with_arguments(arguments);
         let reply =
             match tokio::time::timeout(REQUEST_TIMEOUT, self.client.call_tool(request)).await {
+                Ok(Err(
+                    rmcp::service::ServiceError::TransportClosed
+                    | rmcp::service::ServiceError::TransportSend(_),
+                )) => return Ok(None),
                 Ok(reply) => reply.map_err(|_| unavailable())?,
                 Err(_) => return Ok(None),
             };
@@ -183,15 +187,7 @@ impl Session {
         Ok(block.as_text().ok_or_else(unavailable)?.text.clone())
     }
 
-    pub async fn call(
-        &self,
-        name: &'static str,
-        arguments: JsonObject,
-    ) -> Result<serde_json::Value, TestEnvError> {
-        let reply = self
-            .call_result(name, arguments)
-            .await?
-            .ok_or_else(unavailable)?;
+    fn payload(reply: CallToolResult) -> Result<serde_json::Value, TestEnvError> {
         if let Some(value) = reply.structured_content {
             return Ok(value);
         }
@@ -202,13 +198,13 @@ impl Session {
         serde_json::from_str(&text.text).map_err(|_| unavailable())
     }
 
-    pub async fn query(
+    async fn query_once(
         &self,
         project: &str,
         environment: &str,
         database_type: &str,
         count: bool,
-    ) -> Result<DatabaseReading, TestEnvError> {
+    ) -> Result<Option<DatabaseReading>, TestEnvError> {
         let tool = self.tool("query_sql")?;
         let fields = tool
             .input_schema
@@ -230,7 +226,49 @@ impl Session {
                 args.insert(field.into(), database_type.into());
             }
         }
-        DatabaseReading::parse(self.call("query_sql", args).await?, count)
+        self.call_result("query_sql", args)
+            .await?
+            .map(|reply| DatabaseReading::parse(Self::payload(reply)?, count))
+            .transpose()
+    }
+
+    // Only the fixed identity/count reads may be replayed. A protocol or business
+    // error propagates directly. A missing transport reply gets one fresh session.
+    pub async fn query(
+        &mut self,
+        snapshot: &super::run::SnapshotConnector,
+        project: &str,
+        environment: &str,
+        database_type: &str,
+        count: bool,
+        expected: Option<&DatabaseIdentity>,
+    ) -> Result<DatabaseReading, TestEnvError> {
+        if let Some(reading) = self
+            .query_once(project, environment, database_type, count)
+            .await?
+        {
+            return Ok(reading);
+        }
+        let next = Self::open(snapshot).await?;
+        let identity = next
+            .query_once(project, environment, database_type, false)
+            .await?
+            .ok_or_else(unavailable)?;
+        if expected.is_some_and(|old| *old != identity.identity) {
+            return Err(super::run::error("DatabaseIdentityUnverified"));
+        }
+        *self = next;
+        if !count {
+            return Ok(identity);
+        }
+        let reading = self
+            .query_once(project, environment, database_type, true)
+            .await?
+            .ok_or_else(unavailable)?;
+        if reading.identity != identity.identity {
+            return Err(super::run::error("DatabaseIdentityUnverified"));
+        }
+        Ok(reading)
     }
 }
 
@@ -367,6 +405,108 @@ mod phase3_tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn phase4_connector_http_and_rpc_failures_are_not_readings() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let router=Router::new()
+            .route("/denied",post(||async{StatusCode::UNAUTHORIZED}))
+            .route("/mcp",post(move|Json(body):Json<serde_json::Value>|{
+                let counter=counter.clone();
+                async move{
+                let id=&body["id"];
+                let result=match body["method"].as_str(){
+                    Some("initialize")=>json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
+                    Some("tools/list")=>json!({"tools":(["tfs_status","tfs_checkout","query_sql"].map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"environment":{"type":"string"},"sql":{"type":"string"}}}})))}),
+                    Some("tools/call")=>{
+                        let n=counter.fetch_add(1,Ordering::SeqCst);
+                        if n==0{return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":503,"message":"fixture"}})).into_response()}
+                        if matches!(n,1|2|4|7){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
+                        if n>=5{
+                            let mut cols=IDENTITY_COLUMNS.to_vec();
+                            let mut row=vec![json!("testhost"),json!(if n==8{"changed"}else{"fixture"}),json!("127.0.0.1"),json!(1433)];
+                            if body["params"]["arguments"]["sql"].as_str().unwrap().contains("unlicensed_count"){cols.push("unlicensed_count");row.push(json!(0))}
+                            return Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[],"structuredContent":{"columns":cols,"rows":[row],"truncated":false,"rowCount":1}}})).into_response()
+                        }
+                        json!({"content":[{"type":"text","text":"verified"}]})
+                    }
+                    _=>return StatusCode::ACCEPTED.into_response()
+                };
+                Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+            }}));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut snap = super::super::run::SnapshotConnector {
+            item: ConnectorItem {
+                id: Uuid::new_v4().to_string(),
+                version: 1,
+                kind: "database-mcp".into(),
+                transport: "http".into(),
+                endpoint: format!("{endpoint}/denied"),
+                has_credential: false,
+            },
+            credential_ref: None,
+        };
+        assert!(Session::open(&snap).await.is_err());
+        snap.item.endpoint = format!("{endpoint}/mcp");
+        let mut session = Session::open(&snap).await.unwrap();
+        assert!(session
+            .call_result("query_sql", JsonObject::new())
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(session
+            .call_tfs_text(&snap, "tfs_checkout", JsonObject::new())
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let mut reader = Session::open(&snap).await.unwrap();
+        assert_eq!(
+            reader
+                .call_tfs_text(&snap, "tfs_status", JsonObject::new())
+                .await
+                .unwrap(),
+            "verified"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let expected = DatabaseIdentity {
+            instance: "testhost".into(),
+            database: "fixture".into(),
+            address: Some("127.0.0.1".parse().unwrap()),
+            port: Some(1433),
+        };
+        let result = reader
+            .query(&snap, "fixture", "测试", "SqlServer", true, Some(&expected))
+            .await
+            .unwrap();
+        assert_eq!(result.count, Some(0));
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        let result = reader
+            .query(&snap, "fixture", "测试", "SqlServer", true, Some(&expected))
+            .await;
+        assert_eq!(result.err().unwrap().code, "DatabaseIdentityUnverified");
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        server.abort();
+    }
+
+    #[test]
+    fn phase4_connector_rejects_error_payloads() {
+        for result in [
+            serde_json::json!({"error":{"code":503,"message":"Unavailable"}}),
+            serde_json::json!({"status":401}),
+            serde_json::json!({"columns":[],"rows":[],"rowCount":0,"truncated":true}),
+        ] {
+            assert!(DatabaseReading::parse(result, true).is_err());
+        }
+    }
     #[test]
     fn phase3_tfs_history_accepts_a_string_with_a_nullable_path_schema() {
         let schema = json!({

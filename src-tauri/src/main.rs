@@ -143,6 +143,7 @@ fn main() {
             mcp_action_result,
             mcp_action_progress,
             mcp_frontend_ready,
+            SmomPublish::test_environment::commands::test_env_list_browsers,
             SmomPublish::test_environment::commands::test_env_list_profiles,
             SmomPublish::test_environment::commands::test_env_start,
             SmomPublish::test_environment::commands::test_env_status,

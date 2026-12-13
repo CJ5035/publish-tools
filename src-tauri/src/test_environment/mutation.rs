@@ -720,6 +720,28 @@ mod tests {
         }
     }
     #[test]
+    fn phase4_pda_files_restart_after_second_file_conflict() {
+        let mut f = Fixture::new();
+        let first = f.root.join("webpack.dev.conf.js");
+        let second = f.root.join("devLogin.js");
+        fs::write(&first, b"original").unwrap();
+        fs::write(&second, b"modified").unwrap();
+        let before = snapshot_file(&first).unwrap();
+        f.apply(&first, Some(b"original"), b"temporary");
+        assert!(apply_file(
+            &mut f.db,
+            "test-run",
+            &second,
+            Some(&hash(b"original")),
+            b"synthetic"
+        )
+        .is_err());
+        f.reopen();
+        restore_run(&mut f.db, "test-run").unwrap();
+        assert_eq!(before, snapshot_file(&first).unwrap());
+        assert_eq!(fs::read(second).unwrap(), b"modified");
+    }
+    #[test]
     fn phase2_mutation_classification() {
         use RestoreAction::*;
         assert_eq!(classify(None, None, "n"), AlreadyOriginal);

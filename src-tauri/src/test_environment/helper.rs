@@ -213,3 +213,70 @@ mod platform {
         Err(unavailable())
     }
 }
+
+// Client tools may process credentials. Only bounded JSON crosses the pipe.
+pub(super) fn client_json(
+    mut command: std::process::Command,
+    input: Vec<u8>,
+    deadline: std::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+    failure: &str,
+) -> Result<serde_json::Value, TestEnvError> {
+    use std::os::windows::process::CommandExt;
+    use std::{
+        io::{Read, Write},
+        process::Stdio,
+        sync::mpsc,
+        thread,
+    };
+    let fail = || super::run::error(failure);
+    if cancel.is_cancelled() {
+        return Err(super::run::error("Cancelled"));
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(super::run::error("LoginTimeout"));
+    }
+    let mut child = command
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| fail())?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    thread::spawn(move || {
+        let mut bytes = vec![];
+        let _ = tx.send(stdout.take(4194305).read_to_end(&mut bytes).map(|_| bytes));
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Err(fail()),
+            Ok(None) if !cancel.is_cancelled() && std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(super::run::error(if cancel.is_cancelled() {
+                    "Cancelled"
+                } else {
+                    "LoginTimeout"
+                }));
+            }
+        }
+    }
+    let bytes = rx
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .map_err(|_| fail())?
+        .map_err(|_| fail())?;
+    if bytes.len() > 4194304 || cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+        return Err(fail());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| fail())
+}

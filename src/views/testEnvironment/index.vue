@@ -64,6 +64,7 @@
 						<el-option v-for="alias in runPdaAliases" :key="alias" :label="alias" :value="alias" />
 					</el-select>
 				</el-form-item>
+				<el-alert v-if="runForm.components.includes('PDA')" type="warning" :closable="false" :title="label('pdaWarning')" />
 				<el-button type="primary" :loading="runBusy" :disabled="!runForm.components.length" @click="submitRun(false)">{{ label('startRun') }}</el-button>
 				<el-button :loading="runBusy" :disabled="!runForm.components.length" @click="checkRun">{{ label('checkEnvironment') }}</el-button>
 				<template v-if="runCheck">
@@ -109,10 +110,18 @@
 				<el-alert v-if="selectedRun.error" :title="`${selectedRun.error.code} · ${selectedRun.error.message}`" type="warning" :closable="false" />
 				<el-alert v-if="selectedRun.attention && selectedRun.attention.code !== selectedRun.error?.code"
 					:title="`${selectedRun.attention.code} · ${selectedRun.attention.message}`" type="warning" :closable="false" />
+				<p v-if="selectedRun.readiness === 'LoggedInTestable' && selectedRun.components.includes('WebClient') && !selectedRun.clients?.some(c => c.component === 'WebClient')">
+					WebClient · {{ label('LoginPageAvailable') }}
+				</p>
+				<p v-for="client in selectedRun.clients" :key="client.component">
+					<strong>{{ client.component }} · {{ client.userCode }} · {{ label('organization') }} {{ client.invOrgId }}</strong>
+					{{ client.probe }} · {{ new Date(client.checkedUtc).toLocaleString() }}
+					<code v-if="client.sessionRef">{{ client.sessionRef }}</code>
+				</p>
 				<ul v-if="selectedRun.resources.length" class="recovery-list">
 					<li v-for="resource in selectedRun.resources" :key="resource.resourceId">
 						<strong>{{ resource.component }} · {{ resource.phase }}</strong>
-						<span>{{ resource.projectPath || resource.endpoint }} · {{ resource.localPort ?? resource.endpoint }}</span>
+						<span>{{ resource.projectPath || resource.component }} · {{ resource.endpoint || resource.localPort }}</span>
 						<span>VS {{ resource.vsOwner }} {{ resource.vsPid }} {{ resource.vsCreated }} · Host {{ resource.hostOwner }} {{ resource.hostPid }} {{ resource.hostCreated }}</span>
 					</li>
 				</ul>
@@ -241,7 +250,12 @@
 						<el-form-item :label="label('mode')"><el-select v-model="editor.config.web.mode">
 							<el-option value="Local" label="Local" /><el-option value="Remote" label="Remote" />
 						</el-select></el-form-item>
-						<el-form-item :label="label('webBrowser')"><el-input v-model="editor.config.web.browser" /></el-form-item>
+						<el-form-item data-check-field="web.browser" :label="label('webBrowser')">
+							<el-select v-model="editor.config.web.browser" filterable clearable @visible-change="loadBrowsers">
+								<el-option v-for="b in browsers" :key="b.id" :label="b.name + ' · ' + b.id" :value="b.id" :disabled="b.busy" />
+							</el-select>
+							<small>{{ label('privateBrowser') }}</small>
+						</el-form-item>
 						<el-form-item data-check-field="web.autoLogin" :label="label('autoLogin')"><el-switch v-model="editor.config.web.autoLogin" /></el-form-item>
 					</div>
 					<div data-check-field="web.projectFile">
@@ -253,7 +267,7 @@
 						<BackendFields v-model="editor.config.web.backend" />
 					</div>
 					<div v-if="editor.config.web.autoLogin" class="editor-grid">
-						<el-form-item :label="label('alias')"><el-input v-model="editor.config.web.account.alias" /></el-form-item>
+						<el-form-item :label="label('alias')"><el-input data-check-field="web.account" v-model="editor.config.web.account.alias" /></el-form-item>
 						<el-form-item :label="label('username')"><el-input v-model="editor.config.web.account.username" /></el-form-item>
 						<el-form-item :label="label('organization')"><el-input v-model="editor.config.web.account.expectedOrg" /></el-form-item>
 						<el-form-item :label="label('password')"><el-input v-model="webPassword" type="password" autocomplete="new-password"
@@ -262,7 +276,7 @@
 				</template>
 				<template v-if="editor.config.components.includes('PDA')">
 					<el-divider content-position="left">PDA</el-divider>
-					<el-form-item :label="label('pdaRoot')"><el-input v-model="editor.config.pda.root" @change="resetPda">
+					<el-form-item :label="label('pdaRoot')"><el-input data-check-field="pda.root" v-model="editor.config.pda.root" @change="resetPda">
 						<template #append><el-button @click="chooseDirectory('pda')">{{ label('chooseDirectory') }}</el-button></template>
 					</el-input></el-form-item>
 					<el-button :disabled="!editor.config.pda.root" :loading="scanningPda" @click="scanPda">{{ label('scan') }}</el-button>
@@ -273,11 +287,17 @@
 						</el-select></el-form-item>
 						<el-form-item :label="label('loginFile')"><el-input v-model="editor.config.pda.loginFile" /></el-form-item>
 						<el-form-item :label="label('homeRoute')"><el-input v-model="editor.config.pda.homeRoute" /></el-form-item>
-						<el-form-item :label="label('pdaBrowser')"><el-input v-model="editor.config.pda.browser" /></el-form-item>
+						<el-form-item data-check-field="pda.browser" :label="label('pdaBrowser')">
+							<el-select v-model="editor.config.pda.browser" filterable clearable @visible-change="loadBrowsers">
+								<el-option v-for="b in browsers" :key="b.id" :label="b.name + ' · ' + b.id" :value="b.id" :disabled="b.busy" />
+							</el-select>
+							<small>{{ label('privateBrowser') }}</small>
+						</el-form-item>
 					</div>
 					<el-alert v-for="item in pdaScan?.diagnostics" :key="item" :title="item" type="info" :closable="false" />
-					<BackendFields v-model="editor.config.pda.backend" />
-					<div v-for="(account, index) in editor.config.pda.accounts" :key="index" class="editor-grid account-fields">
+					<div data-check-field="pda.backend"><BackendFields v-model="editor.config.pda.backend" /></div>
+					<el-alert type="warning" :closable="false" :title="label('pdaWarning')" />
+					<div data-check-field="pda.accounts" v-for="(account, index) in editor.config.pda.accounts" :key="index" class="editor-grid account-fields">
 						<el-form-item :label="label('alias')"><el-input v-model="account.alias" /></el-form-item>
 						<el-form-item :label="label('username')"><el-input v-model="account.username" /></el-form-item>
 						<el-form-item :label="label('organization')"><el-input v-model="account.expectedOrg" /></el-form-item>
@@ -285,7 +305,7 @@
 							:placeholder="label(account.credentialRef ? 'configured' : 'notConfigured')" /></el-form-item>
 						<el-button @click="removeAccount(index)">{{ label('removeAccount') }}</el-button>
 					</div>
-					<el-button @click="editor.config.pda.accounts.push(emptyAccount())">{{ label('addAccount') }}</el-button>
+					<el-button data-check-field="pda.accounts" @click="editor.config.pda.accounts.push(emptyAccount())">{{ label('addAccount') }}</el-button>
 				</template>
 				<el-divider content-position="left">{{ label('connections') }}</el-divider>
 				<el-form-item data-check-field="database" :label="label('databaseMapping')"><el-switch :model-value="!!editor.config.database" @update:model-value="toggleDatabase" /></el-form-item>
@@ -375,6 +395,13 @@ const runsOpen = ref(false);
 const runBusy = ref(false);
 const runError = ref('');
 const runProfileFilter = ref<string>();
+const browsers = ref<Awaited<ReturnType<typeof testEnvironmentDb.browsers>>>([]);
+async function loadBrowsers(open: boolean) {
+	if (!open) return;
+	try { browsers.value = await testEnvironmentDb.browsers(); }
+	catch (error) { browsers.value = []; ElMessage.error(runErrorText(error)); }
+}
+let detailGeneration = 0;
 const runForm = ref<Omit<StartRequest, 'requestId'>>();
 const runCheck = ref<CheckSummary>();
 const runPdaAliases = ref<string[]>([]);
@@ -421,9 +448,20 @@ function running(run: RunSummary) {
 
 const runErrorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-watch(() => [runForm.value?.profileId, runForm.value?.components.join(), runForm.value?.webClientMode], () => {
+watch(() => [runForm.value?.profileId, runForm.value?.components.join(), runForm.value?.webClientMode, runForm.value?.webAccountAlias, runForm.value?.pdaAccountAlias], () => {
 	runCheck.value = undefined;
 });
+
+function runSelection(form: Omit<StartRequest, 'requestId'>) {
+	const web = form.components.includes('WebClient');
+	return {
+		profileId: form.profileId,
+		components: components.filter((component) => form.components.includes(component)),
+		webClientMode: web ? form.webClientMode || undefined : undefined,
+		webAccountAlias: web ? form.webAccountAlias?.trim() || undefined : undefined,
+		pdaAccountAlias: form.components.includes('PDA') ? form.pdaAccountAlias?.trim() || undefined : undefined,
+	};
+}
 
 async function checkRun() {
 	const form = runForm.value;
@@ -431,10 +469,9 @@ async function checkRun() {
 	runBusy.value = true;
 	runError.value = '';
 	try {
-		runCheck.value = await testEnvironmentDb.check({
-			profileId: form.profileId, components: [...form.components],
-			webClientMode: form.components.includes('WebClient') ? form.webClientMode || undefined : undefined,
-		});
+		const selection = runSelection(form);
+		const checked = await testEnvironmentDb.check(selection);
+		if (runForm.value && JSON.stringify(selection) === JSON.stringify(runSelection(runForm.value))) runCheck.value = checked;
 	} catch (error) { runError.value = runErrorText(error); }
 	finally { runBusy.value = false; }
 }
@@ -474,17 +511,18 @@ async function updateRuns() {
 async function loadRunDetails() {
 	const id = selectedRun.value?.runId;
 	if (!id || loadingRunDetails) return;
+	const generation = detailGeneration;
 	loadingRunDetails = true;
 	try {
 		const [state, page] = await Promise.all([testEnvironmentDb.status(id), testEnvironmentDb.logs(id, nextCursor)]);
-		if (id !== selectedRun.value?.runId) return;
+		if (generation !== detailGeneration || id !== selectedRun.value?.runId) return;
 		selectedRun.value = state;
 		runLogs.value.push(...page.items);
 		nextCursor = page.nextCursor;
 		hasMoreLogs.value = page.items.length === 100;
 		const [recovery, resourceRecovery] = state.status === 'NeedsAttention'
 			? await Promise.all([testEnvironmentDb.recovery(id), testEnvironmentDb.resourceRecovery(id)]) : [[], []];
-		if (id === selectedRun.value?.runId) {
+		if (generation === detailGeneration && id === selectedRun.value?.runId) {
 			recoveries.value = recovery;
 			resourceRecoveries.value = resourceRecovery;
 		}
@@ -493,6 +531,7 @@ async function loadRunDetails() {
 }
 
 async function selectRun(run?: RunSummary) {
+	detailGeneration++;
 	if (run?.runId !== selectedRun.value?.runId) {
 		runLogs.value = [];
 		recoveries.value = [];
@@ -521,6 +560,7 @@ async function prepareStart(profileId: string) {
 		runPdaAliases.value = config.pda?.accounts.map((account) => account.alias.trim()).filter(Boolean) ?? [];
 		runForm.value = {
 			profileId, components: [...config.components], webClientMode: config.web?.mode,
+			webAccountAlias: config.web?.autoLogin ? config.web.account?.alias : undefined,
 			pdaAccountAlias: runPdaAliases.value.length === 1 ? runPdaAliases.value[0] : undefined,
 		};
 	} catch (error) { ElMessage.error(runErrorText(error)); }
@@ -531,10 +571,7 @@ async function submitRun(retry: boolean) {
 	const form = runForm.value;
 	if (!retry && !form) return;
 	const request = retry ? pendingStart.value : {
-		profileId: form!.profileId, requestId: crypto.randomUUID(),
-		components: components.filter((component) => form!.components.includes(component)),
-		webClientMode: form!.components.includes('WebClient') ? form!.webClientMode || undefined : undefined,
-		pdaAccountAlias: form!.components.includes('PDA') ? form!.pdaAccountAlias?.trim() || undefined : undefined,
+		...runSelection(form!), requestId: crypto.randomUUID(),
 	};
 	if (!request) return;
 	pendingStart.value = request;
@@ -648,7 +685,7 @@ function toEditorConfig(config: ProfileConfig): EditorConfig {
 			account: config.web?.account ?? emptyAccount(),
 		},
 		api: config.api ?? emptyHost(),
-		pda: config.pda ?? { root: '', script: 'dev', loginFile: 'src/assets/js/devLogin.js', homeRoute: '', accounts: [] },
+		pda: config.pda ?? { root: '', script: 'dev', loginFile: 'src/assets/js/devLogin.js', homeRoute: '/#/home/homepage', accounts: [] },
 	};
 }
 

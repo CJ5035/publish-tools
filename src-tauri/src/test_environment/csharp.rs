@@ -1,3 +1,4 @@
+use super::{browser, pda};
 use super::{
     config_profile::Component,
     helper, mutation,
@@ -300,6 +301,7 @@ pub(super) struct CsharpDriver<'a> {
     instance: &'a str,
     cancel: &'a CancellationToken,
     held_files: &'a HeldFiles,
+    jobs: &'a pda::Jobs,
     plan: Option<Plan>,
     snapshot: Option<Snapshot>,
     frozen: BTreeMap<PathBuf, (String, String)>,
@@ -311,12 +313,14 @@ impl<'a> CsharpDriver<'a> {
         instance: &'a str,
         cancel: &'a CancellationToken,
         held_files: &'a HeldFiles,
+        jobs: &'a pda::Jobs,
     ) -> Self {
         Self {
             app,
             instance,
             cancel,
             held_files,
+            jobs,
             plan: None,
             snapshot: None,
             frozen: BTreeMap::new(),
@@ -386,7 +390,9 @@ impl ComponentDriver for CsharpDriver<'_> {
         if plan_signature(&previous)? != plan_signature(&next)? {
             return Err(run::error("WorkspaceScopeUnverified"));
         }
-        let outcome = self.start_hosts(db, id, &next);
+        self.start_hosts(db, id, &next)?;
+        next.verify_external(self.app)?;
+        let outcome = pda::launch(db, id, &next, self.jobs, self.held_files, self.cancel);
         self.plan = Some(next);
         outcome
     }
@@ -397,10 +403,42 @@ impl ComponentDriver for CsharpDriver<'_> {
             run::record_check(db, id, check_error(&error))?;
             return Err(error);
         }
+        let plan = self.plan.as_ref().ok_or_else(unknown)?;
+        if let Some(account) = &plan.web_login {
+            let base = web_base(plan)?;
+            let result = browser::web_login(db, id, account, base, self.cancel, || {
+                plan.verify_external(self.app)?;
+                super::credentials::read(&account.credential_ref)?
+                    .ok_or_else(|| run::error("MissingCredential"))
+            });
+            if let Err(e) = result {
+                let mut check = check_error(&e);
+                check.component = Some(Component::WebClient);
+                check.source = "BrowserAct".into();
+                run::record_check(db, id, check)?;
+                return Err(e);
+            }
+        }
+        if let Some(p) = &plan.pda {
+            let base = pda::endpoint(db, id, self.jobs)?;
+            plan.verify_external(self.app)?;
+            let account = plan.pda_login.as_ref().ok_or_else(unknown)?;
+            if let Err(e) = browser::login(db, id, account, &base, &p.route, self.cancel) {
+                let mut check = check_error(&e);
+                check.component = Some(Component::PDA);
+                check.source = "BrowserAct".into();
+                run::record_check(db, id, check)?;
+                return Err(e);
+            }
+        }
         self.observe_window(db, id)
     }
 
     fn readiness(&self) -> Option<&'static str> {
+        let plan = self.plan.as_ref()?;
+        if plan.pda_login.is_some() || plan.web_login.is_some() {
+            return Some("LoggedInTestable");
+        }
         let web = self
             .plan
             .as_ref()?
@@ -417,13 +455,16 @@ impl ComponentDriver for CsharpDriver<'_> {
     fn observe(&mut self, db: &mut Connection, id: &str, token: &CancellationToken) -> Result<()> {
         let mut ready = true;
         while wait(token, Duration::from_secs(15)) {
-            let check = self.check_hosts(db, id).and_then(|_| {
-                if ready {
-                    self.sample(db, id)
-                } else {
-                    self.observe_window(db, id)
-                }
-            });
+            let check = self
+                .check_hosts(db, id)
+                .and_then(|_| self.check_clients(db, id))
+                .and_then(|_| {
+                    if ready {
+                        self.sample(db, id)
+                    } else {
+                        self.observe_window(db, id)
+                    }
+                });
             match check {
                 Ok(()) if !ready => {
                     ready = run::ready(db, id, self.readiness())?;
@@ -435,7 +476,13 @@ impl ComponentDriver for CsharpDriver<'_> {
                 Err(e)
                     if matches!(
                         e.code.as_str(),
-                        "HostExited" | "LicenseChanged" | "DatabaseIdentityUnverified"
+                        "HostExited"
+                            | "LicenseChanged"
+                            | "DatabaseIdentityUnverified"
+                            | "IdentityMismatch"
+                            | "OrganizationMismatch"
+                            | "SessionExpired"
+                            | "IdentityUnverified"
                     ) =>
                 {
                     run::record_check(db, id, check_error(&e))?;
@@ -619,7 +666,7 @@ impl CsharpDriver<'_> {
             self.app,
             "buildProject",
             &json!({
-                "msbuild":plan.msbuild, "projectPath":host.project, "solutionPath":host.solution,
+                "msbuild":plan.msbuild.as_ref().ok_or_else(unknown)?, "projectPath":host.project, "solutionPath":host.solution,
                 "configuration":host.mapping.project_config, "platform":host.mapping.project_platform
             }),
             BUILD,
@@ -1162,6 +1209,16 @@ impl CsharpDriver<'_> {
         }
     }
 
+    fn check_clients(&self, db: &Connection, id: &str) -> Result<()> {
+        let plan = self.plan.as_ref().ok_or_else(unknown)?;
+        if plan.web_login.is_some() {
+            browser::observe_web(db, id, web_base(plan)?, self.cancel)?;
+        }
+        if plan.pda.is_some() {
+            browser::observe(db, id, &pda::endpoint(db, id, self.jobs)?, self.cancel)?;
+        }
+        Ok(())
+    }
     fn check_hosts(&self, db: &Connection, id: &str) -> Result<()> {
         let plan = self.plan.as_ref().ok_or_else(unknown)?;
         plan.verify_external(self.app)?;
@@ -1239,7 +1296,8 @@ impl CsharpDriver<'_> {
                 "授权结果未覆盖本轮观察窗口",
             ));
         }
-        self.check_hosts(db, id)
+        self.check_hosts(db, id)?;
+        self.check_clients(db, id)
     }
 }
 
@@ -1292,6 +1350,15 @@ fn path_matches(left: &Path, right: &Path) -> bool {
         .is_some_and(|(left, right)| left == right)
 }
 
+fn web_base(plan: &Plan) -> Result<&str> {
+    plan.hosts
+        .iter()
+        .find(|h| h.component == Component::WebClient)
+        .and_then(|h| h.endpoints.first())
+        .map(|url| url.as_str())
+        .ok_or_else(unknown)
+}
+
 fn plan_signature(plan: &Plan) -> Result<Value> {
     let hosts = plan.hosts.iter().map(|host| json!({
         "project":host.project, "working":host.working, "settings":host.settings,
@@ -1303,7 +1370,7 @@ fn plan_signature(plan: &Plan) -> Result<Value> {
     })).collect::<Vec<_>>();
     Ok(
         json!({"resources":plan.resources,"buildScopes":plan.build_scopes,"runtimeScopes":plan.runtime_scopes,
-        "hosts":hosts,"msbuild":plan.msbuild,
+        "hosts":hosts,"msbuild":plan.msbuild,"clients":plan.client_signature(),
         "externalDebugger":plan.external.as_ref().and_then(preflight::ExternalApi::debug_target),
         "tfs":plan.tfs.as_ref().map(|tfs| (&tfs.root,&tfs.connector.item.id,tfs.connector.item.version))}),
     )
@@ -2150,7 +2217,7 @@ fn recovery_activity(
 fn pending_ids(db: &Connection, id: &str) -> Result<Vec<String>> {
     let mut stmt = db.prepare(
         "SELECT id FROM t_test_env_resource
-        WHERE run_id=?1 AND resource_key='host' AND phase NOT IN ('Released','Detached')
+        WHERE run_id=?1 AND component IN ('WebClient','WebApiHost','WebClientBackend') AND resource_key='host' AND phase NOT IN ('Released','Detached')
         ORDER BY CASE component WHEN 'WebClient' THEN 0 WHEN 'WebApiHost' THEN 1 ELSE 2 END",
     )?;
     let ids = stmt
@@ -2178,7 +2245,83 @@ pub(super) fn recovery_details(
             details.push(recovery_evidence(&resource, state.as_ref(), &facts)?);
         }
     }
+    let mut query=db.prepare("SELECT id FROM t_test_env_resource WHERE run_id=?1 AND phase NOT IN ('Released','Detached') AND (resource_key='browser' OR (component='PDA' AND resource_key='host'))")?;
+    for rid in query.query_map([&id], |row| row.get::<_, String>(0))? {
+        let resource = load_resource(db, &rid?)?;
+        details.push(client_evidence(&resource)?)
+    }
     Ok(details)
+}
+
+fn client_evidence(resource: &Resource) -> Result<ResourceRecoveryDetail> {
+    let gone = match resource.component.as_str() {
+        "PDA" => pda::gone(&resource.intent, resource.host),
+        "PdaBrowser" | "WebBrowser" => browser::gone(&resource.intent),
+        _ => return Err(stale_evidence()),
+    }
+    .ok();
+    let dispatch = resource.intent["dispatchId"]
+        .as_str()
+        .unwrap_or(&resource.id);
+    let tag = json!([
+        resource.run,
+        resource.id,
+        resource.component,
+        dispatch,
+        resource.phase,
+        resource.intent,
+        resource.host,
+        gone
+    ]);
+    Ok(ResourceRecoveryDetail {
+        resource_id: resource.id.clone(),
+        dispatch_id: dispatch.into(),
+        evidence_tag: mutation::hash(&serde_json::to_vec(&tag).map_err(|_| unknown())?),
+        component: resource.component.clone(),
+        phase: resource.phase.clone(),
+        pending_action: Some("recheckStopped".into()),
+        current_fields: None,
+        expected_fields: None,
+        original_fields: None,
+        debug_targets: vec![],
+        actions: if gone == Some(true) {
+            vec![Decision::RecheckStopped]
+        } else {
+            vec![]
+        },
+    })
+}
+
+// Confirmations can only recheck the recorded identity. Cleanup still proves absence again.
+pub(super) fn client_confirmation(
+    db: &Connection,
+    id: &str,
+    request: Option<&RecoveryRequest>,
+) -> Result<bool> {
+    let Some(c) = request.and_then(|r| r.confirmation.as_ref()) else {
+        return Ok(false);
+    };
+    let resource = load_resource(db, &c.resource_id).map_err(|_| stale_evidence())?;
+    if resource.run != id || matches!(resource.phase.as_str(), "Released" | "Detached") {
+        return Err(stale_evidence());
+    }
+    if !matches!(
+        resource.component.as_str(),
+        "PDA" | "PdaBrowser" | "WebBrowser"
+    ) {
+        return Ok(false);
+    }
+    let evidence = client_evidence(&resource)?;
+    if c.dispatch_id != evidence.dispatch_id
+        || c.evidence_tag != evidence.evidence_tag
+        || !evidence.actions.contains(&c.decision)
+    {
+        return Err(stale_evidence());
+    }
+    if resource.phase=="Opening" && db.execute("UPDATE t_test_env_resource SET phase='ReviewedAbsent',updated_utc=?2 WHERE id=?1 AND phase='Opening'",params![resource.id,run::now()])?!=1{
+        return Err(stale_evidence())
+    }
+    Ok(true)
 }
 
 fn recovery_evidence(
@@ -2257,7 +2400,12 @@ pub(super) fn stop_resources(
     let confirmation = request.and_then(|request| request.confirmation.as_ref());
     if let Some(confirmation) = confirmation {
         let resource = load_resource(db, &confirmation.resource_id)?;
-        if resource.run != id || matches!(resource.phase.as_str(), "Released" | "Detached") {
+        if !matches!(
+            resource.component.as_str(),
+            "WebClient" | "WebApiHost" | "WebClientBackend"
+        ) || resource.run != id
+            || matches!(resource.phase.as_str(), "Released" | "Detached")
+        {
             return Err(stale_evidence());
         }
         let state = if resource.vs.is_some() {
@@ -2350,6 +2498,19 @@ fn matching_solution(resource: &Resource, state: &VsState) -> bool {
             .as_ref()
             .zip(state.project_path.as_ref())
             .is_some_and(|(p, s)| path_matches(p, s))
+}
+
+fn needs_field_restore(state: &VsState, fields: &SavedFields) -> Result<bool> {
+    if !state.idle() {
+        return Err(unknown());
+    }
+    if state.fields == fields.original {
+        return Ok(false);
+    }
+    if state.fields == fields.written {
+        return Ok(true);
+    }
+    Err(unknown())
 }
 
 fn stop_resource(app: &AppHandle, db: &mut Connection, resource: &Resource) -> Result<()> {
@@ -2505,21 +2666,38 @@ fn stop_resource(app: &AppHandle, db: &mut Connection, resource: &Resource) -> R
         return Err(unknown());
     }
     if let Some(fields) = &resource.fields {
-        if state.fields != fields.original {
-            if state.fields != fields.written {
-                return Err(unknown());
+        if needs_field_restore(&state, fields)? {
+            for attempt in 0..2 {
+                let details = json!({"fields":fields.written,"original":fields.original});
+                let dispatch =
+                    begin_dispatch(db, resource, "restoreFields", details.clone(), false)?;
+                let mut request = details;
+                request["dispatchId"] = dispatch.clone().into();
+                let (observed, failed) =
+                    match vs_call(app, resource, "restoreFields", request, QUERY) {
+                        Ok(reply) => (reply.state.ok_or_else(unknown)?, false),
+                        Err(e) if e.code == "HelperExecutionFailed" => {
+                            // Only an exited helper qualifies. Never replay an ambiguous timeout.
+                            std::thread::sleep(Duration::from_millis(500));
+                            let fresh = vs_call(app, resource, "inspectDebug", json!({}), QUERY)?
+                                .state
+                                .ok_or_else(unknown)?;
+                            (fresh, true)
+                        }
+                        Err(e) => return Err(e),
+                    };
+                if !matching_solution(resource, &observed) {
+                    return Err(unknown());
+                }
+                let retry = needs_field_restore(&observed, fields)?;
+                if retry && (!failed || attempt != 0) {
+                    return Err(unknown());
+                }
+                complete_dispatch(db, &resource.id, &dispatch)?;
+                if !retry {
+                    break;
+                }
             }
-            let details = json!({"fields":fields.written,"original":fields.original});
-            let dispatch = begin_dispatch(db, resource, "restoreFields", details.clone(), false)?;
-            let mut details = details;
-            details["dispatchId"] = dispatch.clone().into();
-            let restored = vs_call(app, resource, "restoreFields", details, QUERY)?
-                .state
-                .ok_or_else(unknown)?;
-            if restored.fields != fields.original || !restored.idle() {
-                return Err(unknown());
-            }
-            complete_dispatch(db, &resource.id, &dispatch)?;
         }
     }
     if resource.vs_owner == "created" {
@@ -2548,7 +2726,7 @@ fn release(db: &mut Connection, resource: &Resource, end: &str) -> Result<()> {
     tx.execute(
         "UPDATE t_test_env_resource SET phase=?3,updated_utc=?4,
             intent_json=json_remove(intent_json,'$.dispatch')
-        WHERE run_id=?1 AND component=?2 AND phase NOT IN ('Released','Detached')",
+        WHERE run_id=?1 AND component=?2 AND resource_key!='browser' AND phase NOT IN ('Released','Detached')",
         params![resource.run, resource.component, end, run::now()],
     )?;
     run::append(&tx, &resource.run, "Cleanup", end, "已核对本轮宿主资源")?;
@@ -2559,7 +2737,7 @@ fn release(db: &mut Connection, resource: &Resource, end: &str) -> Result<()> {
 pub(super) fn retire_probes(app: &AppHandle, db: &Connection, id: &str) -> Result<()> {
     let mut query = db.prepare(
         "SELECT id FROM t_test_env_resource
-        WHERE run_id=?1 AND resource_key='host' AND phase='Released'
+        WHERE run_id=?1 AND component IN ('WebClient','WebApiHost') AND resource_key='host' AND phase='Released'
         AND EXISTS (SELECT 1 FROM t_test_env_run WHERE id=?1 AND cleanup='Complete')",
     )?;
     let ids = query
@@ -2737,6 +2915,32 @@ mod tests {
             recovery_evidence(&resource, Some(&state), &RecoveryActivity::default()).unwrap();
         assert_eq!(shown.dispatch_id, current.dispatch_id);
         assert_ne!(shown.evidence_tag, current.evidence_tag);
+    }
+
+    #[test]
+    fn phase4_cleanup_restore_only_known_fields() {
+        let mut state:VsState=serde_json::from_value(json!({
+            "vsPid":7,"vsCreated":"1000","solutionPath":"test.sln","projectPath":null,
+            "uniqueName":null,"debugMode":1,"dirtyDocuments":[],"debugProfile":null,"buildState":1,"buildErrors":0,
+            "projectConfiguration":null,"projectPlatform":null,"debugTargetCount":0,"targets":[],
+            "configuration":"Debug","platform":"Any CPU","startupProjects":["api"],"suppressUi":true
+        })).unwrap();
+        let original = state.fields.clone();
+        state.fields.startup_projects = vec!["web".into()];
+        let fields = SavedFields {
+            original,
+            written: state.fields.clone(),
+        };
+        assert!(needs_field_restore(&state, &fields).unwrap());
+        state.dirty_documents.push("unsaved".into());
+        assert!(needs_field_restore(&state, &fields).is_err());
+        state.dirty_documents.clear();
+        state.fields.configuration = Some("Release".into());
+        assert!(needs_field_restore(&state, &fields).is_err());
+        state.fields = fields.original.clone();
+        assert!(!needs_field_restore(&state, &fields).unwrap());
+        state.debug_mode = 3;
+        assert!(needs_field_restore(&state, &fields).is_err());
     }
 
     #[test]

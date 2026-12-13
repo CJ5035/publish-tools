@@ -129,7 +129,7 @@ pub async fn test_env_retry_recovery(
             if matches!(run.status.as_str(), "NeedsAttention" | "Stopping") {
                 manager.complete_cleanup(&app, &mut db, &run.run_id, Some(&request))?;
             }
-            run::status(&db, &run.run_id)
+            run::status(&db, &run.run_id).map(run::without_sessions)
         })
     })
     .await
@@ -164,7 +164,7 @@ pub async fn test_env_keep_current(
         manager.with_recovery(&id, || {
             mutation::keep(&mut db, request)?;
             manager.settle_cleanup(&app, &mut db, &id)?;
-            run::status(&db, &id)
+            run::status(&db, &id).map(run::without_sessions)
         })
     })
     .await
@@ -358,4 +358,9 @@ pub async fn test_env_get_client_config(app: AppHandle) -> Result<Value, TestEnv
         }))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn test_env_list_browsers() -> Result<Vec<super::browser::Browser>, TestEnvError> {
+    background(super::browser::list).await
 }
