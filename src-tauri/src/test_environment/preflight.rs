@@ -906,16 +906,15 @@ fn tf_file_state(output: &str, file: &Path, server: &str) -> Result<FileState> {
                 }
                 mapped = true;
             }
-            "更改" | "Change" => {
-                if change.replace(value).is_some() {
-                    return Err(tfs_unverified());
-                }
+            "更改" | "Change" if change.replace(value).is_some() => {
+                return Err(tfs_unverified());
             }
+            "更改" | "Change" => {}
             _ => {}
         }
     }
     if !mapped
-        || !local.is_some_and(|p| tfs_module::path_cmp_key(p) == tfs_module::path_cmp_key(&path))
+        || local.is_none_or(|p| tfs_module::path_cmp_key(p) != tfs_module::path_cmp_key(&path))
     {
         return Err(tfs_unverified());
     }

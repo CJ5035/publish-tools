@@ -1193,6 +1193,7 @@ pub(super) fn check_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_snapshot(
     db: &Connection,
     ProfileDetail { item, mut config }: ProfileDetail,

@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.1.1-2
+
+### 功能
+
+- 新增测试环境 MCP `inspect_profile` 只读工具，可返回配置组件、Web/PDA 模式、数据库目标和账号安全摘要，不暴露用户名、密码、组织或凭据引用。
+- 新增 `smom-test-environment` Skill，统一 AI Agent 的配置选择、账号选择、预检、启动、状态监控和清理流程。
+- 支持测试环境项目账号共用、多账号独立选择、DatabaseMcp 项目下拉、SQL Server/Oracle 预检，以及 TFS MCP 依赖移除。
+
+### 修复
+
+- 修复 BrowserAct 登录按钮点击与首页账号核验，增加手动登录后的继续验证和重新登录。
+- 修复 Web 和 PDA 使用项目账号时的后台来源、登录目标和会话核验。
+- 修复解决方案打开超时、空白 Visual Studio 和工作区占用的人工处理。
+
 ## v1.1.2
 
 ### 功能
