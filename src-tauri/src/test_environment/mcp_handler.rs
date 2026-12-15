@@ -38,6 +38,12 @@ struct OpenConfiguration {
     profile_id: Option<String>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InspectProfile {
+    profile_id: String,
+}
+
 fn tool_error(error: TestEnvError) -> ErrorData {
     let data = Some(json!({ "code": error.code }));
     match error.code.as_str() {
@@ -154,6 +160,23 @@ impl TestEnvHandler {
         let text = serde_json::to_string(&profiles)
             .map_err(|_| tool_error(TestEnvError::unavailable()))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    #[tool(
+        description = "只读检查指定测试配置的组件、Web/PDA 模式、数据库目标及可用账号别名，不返回密码、用户名、组织或凭据引用"
+    )]
+    async fn inspect_profile(
+        &self,
+        Parameters(request): Parameters<InspectProfile>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let app = self.app.clone();
+        structured(
+            background(move || {
+                app.state::<TestEnvironmentManager>()
+                    .inspect_profile(&app, &request.profile_id)
+            })
+            .await,
+        )
     }
 
     #[tool(description = "打开测试配置页面，也可定位到指定的测试配置")]
@@ -810,7 +833,7 @@ mod tests {
 #[test]
 fn project_draft_tool_contract() {
     let tools = TestEnvHandler::tool_router().list_all();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     let tool = tools
         .iter()
         .find(|tool| tool.name == "prepare_project_configuration")
@@ -831,6 +854,7 @@ fn test_environment_tool_contract() {
             "check_environment",
             "get_logs",
             "get_status",
+            "inspect_profile",
             "list_profiles",
             "open_configuration",
             "prepare_project_configuration",

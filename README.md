@@ -45,7 +45,7 @@
    - 桌面端启动 WebClient 或 PDA 时自动登录，双端可分别选择账号。预检只检查自动登录服务是否可用。启动时临时关闭所选 VS 启动项的自动开页，由测试 MCP 为 Web 和 PDA 分别打开可见的独立私密浏览器。缺少时创建专用配置，不使用个人浏览器或旧手选配置。请在新打开的测试窗口操作。Web 在交付前及运行期间核对首页右上角 LoginUser 的账号编码，必须与本轮选择及登录响应一致。无法读取时不交付，编码不符则停止测试。停止时关闭本轮会话，保留空闲的专用配置供下次复用。切换模式或后台后检查绑定，缺失时在本机重新录入。Web Remote 自动登录仅支持本轮 API 或通过配置、监听和调试归属核验的已有本机 API。共享测试 API 不支持 Web Remote 自动登录。运行期间请勿编辑或提交临时改写的配置。
 4. 跨机时在已保存配置选择导出模板，核对预览中的名称、路径及别名，选择不存在的新文件。目标机先选择项目，导入后核对差异并确认填入，重新选根目录，扫描后核对每个匹配项，未唯一匹配时手选。重新绑定工作目录、探针、后台、数据库、用户名和密码，再保存并预检。模板不含凭据，发布配置导出文件可能含敏感信息，请分开保管。
 5. 在设置中开启测试端点，复制客户端配置，使用实际端口及独立 Bearer 令牌连接 `/test-mcp`（默认 `http://127.0.0.1:17541/test-mcp`）。无需开启发布端点。不要记录口令、令牌或会话引用原值。
-6. 用 `list_profiles` 查配置，按需用 `open_configuration` 定位。用 `check_environment` 提交 `profileId`、`components` 和所需账号别名。多个可用账号时按客户端指定 `webAccountAlias`、`pdaAccountAlias`。本轮还可指定 `webClientMode`、`webAutoLogin`、`webBackendSource`、`pdaBackendSource`。只传参与组件的字段，Web Local 省略 Web 后台。使用项目账号时默认自动登录，旧 MCP 请求仍可显式指定 webAutoLogin 为 false。
+6. 用 `list_profiles` 查配置，用 `inspect_profile` 查看配置组件、数据库目标和可用账号别名。该只读工具不返回密码、用户名、组织或凭据引用。按需用 `open_configuration` 定位。用 `check_environment` 提交 `profileId`、`components` 和所需账号别名。多个可用账号时按客户端指定 `webAccountAlias`、`pdaAccountAlias`。本轮还可指定 `webClientMode`、`webAutoLogin`、`webBackendSource`、`pdaBackendSource`。只传参与组件的字段，Web Local 省略 Web 后台。使用项目账号时默认自动登录，旧 MCP 请求仍可显式指定 webAutoLogin 为 false。
    - 仅当 `canStart=true` 时，以相同参数加新 UUID `requestId` 和预检返回的 `revision`（写入 `expectedRevision`）调用 `start_environment`。这两个字段不传给预检。修订冲突后重新预检。未知结果保留原请求，遇到 `RequestConflict` 先核对历史。
    - T3 的预检示例为 `{"profileId":"<配置ID>","components":["WebApiHost","WebClient","PDA"],"webClientMode":"Remote","webAutoLogin":true,"webBackendSource":"runApi","pdaBackendSource":"runApi","pdaAccountAlias":"A"}`。T4 移除 WebApiHost，并把两个来源都改为 `existingApi`。
    - `Accepted` 仅表示受理。回执丢失时用原标识和原参数重发。已有 `runId` 时，断线重连后直接用 `get_status` 续查，用 `get_logs` 按 `nextCursor` 续读。
@@ -58,7 +58,7 @@
 
 **AI 辅助填写（可选）**
 
-连接测试端的客户端可在原七个工具之外调用第八个工具 `prepare_project_configuration`。桌面端无需模型密钥。未连接 AI 或使用旧版七工具端时，仍可本机扫描、手填和启动。
+连接测试端的客户端除配置、预检、启动、状态、日志和停止工具外，还可调用 `inspect_profile` 获取安全账号摘要，以及 `prepare_project_configuration` 将工程候选交给本机复核。桌面端无需模型密钥。未连接 AI 或使用旧版客户端时，仍可本机扫描、手填和启动。
 
 1. 选择项目，首次选 AI 辅助填写，已有设置进入项目设置。选择需要的组件及其本机目录，确认可分享的目录后复制识别指令，交给已连接的客户端。等待期间可取消或改用本机扫描。也可直接在对话中指明项目和授权目录。
 2. 客户端传新 UUID `requestId`，用 `projectId` 或唯一 `projectName` 定位，首次提供 `roots`。已有设置同时提供 `profileId` 和 `expectedRevision`。从页面发起时原样带回 `correlationId`。只在 `suggestions` 中传工程候选，不传账号、口令、连接器或命令。

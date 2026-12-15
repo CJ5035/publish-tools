@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use tokio_util::sync::CancellationToken;
 
-pub use config_profile::{ProfileDetail, ProfileFilter, ProfileItem};
+pub use config_profile::{ProfileDetail, ProfileFilter, ProfileInspection, ProfileItem};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TestEnvError {
@@ -185,6 +185,14 @@ impl TestEnvironmentManager {
         let mut profile = config_profile::get(&self.open(app)?, id)?;
         profile.reflect_credential_availability(&credentials::active_business_targets());
         Ok(profile)
+    }
+
+    pub fn inspect_profile(
+        &self,
+        app: &AppHandle,
+        id: &str,
+    ) -> Result<ProfileInspection, TestEnvError> {
+        Ok(self.get_profile(app, id)?.inspect())
     }
 
     fn start(

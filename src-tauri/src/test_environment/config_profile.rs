@@ -267,6 +267,38 @@ pub struct ProfileDetail {
     config: ProfileConfig,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInspection {
+    #[serde(flatten)]
+    item: ProfileItem,
+    components: Vec<Component>,
+    web_mode: Option<WebMode>,
+    web_backend_source: Option<BackendSource>,
+    web_auto_login: Option<bool>,
+    pda_backend_source: Option<BackendSource>,
+    database: Option<DatabaseInspection>,
+    accounts: Vec<AccountInspection>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseInspection {
+    connector_id: String,
+    project: String,
+    environment: DatabaseEnvironment,
+    database_type: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountInspection {
+    alias: String,
+    identity_ready: bool,
+    credential_available: bool,
+    targets: Vec<LoginTarget>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TemplateAccount {
@@ -997,6 +1029,48 @@ impl ProfileDetail {
             }
         }
         self.item.missing_fields = self.config.missing_fields();
+    }
+
+    pub(super) fn inspect(self) -> ProfileInspection {
+        let ProfileDetail { item, config } = self;
+        let accounts = config
+            .accounts
+            .iter()
+            .flatten()
+            .map(|account| AccountInspection {
+                alias: account.alias.trim().to_owned(),
+                identity_ready: account.identity_ready(),
+                credential_available: account.credential_ref.as_deref().is_some_and(filled),
+                targets: config
+                    .project_login_targets(true)
+                    .into_iter()
+                    .filter(|target| account.grants(&config, target.component()).contains(target))
+                    .collect(),
+            })
+            .collect();
+        ProfileInspection {
+            item,
+            components: config.components,
+            web_mode: config.web.as_ref().map(|web| web.mode),
+            web_backend_source: config
+                .web
+                .as_ref()
+                .and_then(|web| web.backend.as_ref())
+                .map(|backend| backend.source),
+            web_auto_login: config.web.as_ref().map(|web| web.auto_login),
+            pda_backend_source: config
+                .pda
+                .as_ref()
+                .and_then(|pda| pda.backend.as_ref())
+                .map(|backend| backend.source),
+            database: config.database.map(|database| DatabaseInspection {
+                connector_id: database.connector_id,
+                project: database.project,
+                environment: database.environment,
+                database_type: database.database_type,
+            }),
+            accounts,
+        }
     }
 }
 
@@ -2576,6 +2650,101 @@ mod tests {
         input["pdaAccountAlias"] = json!("B");
         assert_eq!(resolve(&input).err().unwrap().code, "InvalidAccount");
         assert_eq!(get(&db, &id).unwrap().item.revision, 1);
+    }
+
+    #[test]
+    fn inspect_profile_returns_safe_account_targets() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::workspace::initialize(&mut db).unwrap();
+        super::super::store::migrate(&mut db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE t_project(id INTEGER,name TEXT);
+             INSERT INTO t_project VALUES(7,'Demo');",
+        )
+        .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let config = json!({
+            "components":["WebClient","WebApiHost","PDA"],
+            "api":{"projectFile":"Api.csproj","launchProfile":"Api"},
+            "web":{"projectFile":"Web.csproj","launchProfile":"Web","mode":"Local","autoLogin":true},
+            "pda":{"root":"Demo","script":"dev","loginFile":"login","homeRoute":"/","backend":{"source":"runApi"}},
+            "database":{"connectorId":"database","project":"Demo","environment":"测试","databaseType":"Oracle"},
+            "accounts":[
+                {"alias":"Web only","username":"private-web","expectedOrg":"private-org",
+                 "credentialRef":"secret-web","allowedTargets":["webLocal"]},
+                {"alias":"All clients","username":"private-all","expectedOrg":"private-org",
+                 "credentialRef":"secret-all","allowedTargets":["webLocal","pdaRun"]},
+                {"alias":"No password","username":"private-empty","expectedOrg":"private-org",
+                 "allowedTargets":["webLocal"]}
+            ]
+        });
+        db.execute(
+            "INSERT INTO t_test_env_profile VALUES(?1,7,2,'Demo',3,?2,0)",
+            params![id, config.to_string()],
+        )
+        .unwrap();
+        let inspection = get(&db, &id).unwrap().inspect();
+        let value = serde_json::to_value(inspection).unwrap();
+        assert_eq!(value["profileId"], id);
+        assert_eq!(value["webMode"], "Local");
+        assert_eq!(value["webAutoLogin"], true);
+        assert_eq!(value["pdaBackendSource"], "runApi");
+        assert_eq!(value["database"]["databaseType"], "Oracle");
+        assert_eq!(value["accounts"].as_array().unwrap().len(), 3);
+        assert_eq!(value["accounts"][0]["alias"], "Web only");
+        assert_eq!(value["accounts"][0]["targets"], json!(["webLocal"]));
+        assert_eq!(
+            value["accounts"][1]["targets"],
+            json!(["webLocal", "pdaRun"])
+        );
+        assert_eq!(value["accounts"][2]["credentialAvailable"], false);
+        let serialized = value.to_string();
+        for secret in [
+            "private-web",
+            "private-all",
+            "private-empty",
+            "private-org",
+            "secret-web",
+            "secret-all",
+            "credentialRef",
+            "username",
+            "expectedOrg",
+        ] {
+            assert!(!serialized.contains(secret), "leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn inspect_profile_preserves_saved_aliases_for_single_client_legacy_config() {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::super::store::migrate(&mut db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE t_project(id INTEGER,name TEXT);
+             INSERT INTO t_project VALUES(7,'Demo');",
+        )
+        .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let config = json!({
+            "components":["PDA"],
+            "pda":{
+                "root":"Demo","script":"dev","loginFile":"login","homeRoute":"/",
+                "backend":{"source":"existingApi","url":"http://10.2.200.50:8030/"},
+                "accounts":[{"alias":"PDA saved","username":"private","expectedOrg":"private",
+                             "credentialRef":"secret","allowedTargets":["pdaShared"]}]
+            }
+        });
+        db.execute(
+            "INSERT INTO t_test_env_profile VALUES(?1,7,2,'Demo',1,?2,0)",
+            params![id, config.to_string()],
+        )
+        .unwrap();
+        let mut detail = get(&db, &id).unwrap();
+        detail.reflect_credential_availability(&HashSet::from(["secret".to_owned()]));
+        let value = serde_json::to_value(detail.inspect()).unwrap();
+        assert_eq!(value["accounts"][0]["alias"], "PDA saved");
+        assert_eq!(value["accounts"][0]["targets"], json!(["pdaShared"]));
+        assert!(!value.to_string().contains("private"));
+        assert!(!value.to_string().contains("secret"));
     }
 
     #[test]
