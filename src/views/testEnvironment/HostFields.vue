@@ -1,10 +1,12 @@
 <template>
 	<el-form-item :label="label('projectFile')">
-		<el-select :model-value="modelValue.projectFile" filterable clearable @update:model-value="selectHost">
+		<el-select :model-value="modelValue.projectFile" filterable allow-create clearable @update:model-value="selectHost">
 			<el-option v-if="modelValue.projectFile && !host" :value="modelValue.projectFile" :label="modelValue.projectFile" />
 			<el-option v-for="item in hosts" :key="item.projectFile" :value="item.projectFile" :label="item.projectFile" />
 		</el-select>
 	</el-form-item>
+	<details :open="!!(modelValue.expectedEnvironment || modelValue.workingDirectory || modelValue.probe)">
+		<summary>{{ label('advancedHost') }}</summary>
 	<el-form-item :label="label('expectedEnvironment')">
 		<el-input :model-value="modelValue.expectedEnvironment" placeholder="Development"
 			@update:model-value="update({ expectedEnvironment: $event.trim() || undefined })" />
@@ -29,8 +31,9 @@
 			<el-input :model-value="modelValue.probe.marker" @update:model-value="updateProbe({ marker: $event || undefined })" />
 		</el-form-item>
 	</template>
+	</details>
 	<el-form-item :label="label('launchProfile')">
-		<el-select :model-value="modelValue.launchProfile" filterable clearable @update:model-value="selectLaunch">
+		<el-select :model-value="modelValue.launchProfile" filterable allow-create clearable @update:model-value="selectLaunch">
 			<el-option v-if="modelValue.launchProfile && !launch" :value="modelValue.launchProfile" :label="modelValue.launchProfile" />
 			<el-option v-for="item in host?.launch" :key="item.name" :value="item.name" :label="item.name" />
 		</el-select>
@@ -61,13 +64,12 @@ const launchFields = [
 const host = computed(() => props.hosts.find((item) => item.projectFile === props.modelValue.projectFile));
 const launch = computed(() => host.value?.launch.find((item) => item.name === props.modelValue.launchProfile));
 const mappings = computed(() => host.value?.platformMappings
-	.filter((item) => item.solutionConfig === props.buildConfig && (!props.platform || item.solutionPlatform === props.platform))
+	.filter((item) => item.solutionConfig.toLowerCase() === props.buildConfig.toLowerCase() && (!props.platform || item.solutionPlatform.toLowerCase() === props.platform.toLowerCase()))
 	.map((item) => `${item.solutionConfig}|${item.solutionPlatform} → ${item.projectPlatform}`).join(' · '));
 
 function selectHost(value?: string) {
 	const projectFile = value || '';
-	const launches = props.hosts.find((item) => item.projectFile === projectFile)?.launch;
-	emit('update:modelValue', { projectFile, launchProfile: launches?.length === 1 ? launches[0].name : '' });
+	update({ projectFile, launchProfile: '' });
 }
 
 function selectLaunch(value?: string) {

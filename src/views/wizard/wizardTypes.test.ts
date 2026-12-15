@@ -211,6 +211,10 @@ const existItems = (): ConfigItemsType => ({
 });
 
 describe('mergeConfigItems', () => {
+  it('更新发布配置保留向导最新选择的解决方案路径', () => {
+    const merged = mergeConfigItems({ ...existItems(), slnPath: 'D:/old.sln' }, { ...wizItems(), slnPath: 'D:/new.sln' });
+    expect(JSON.parse(JSON.stringify(merged)).slnPath).toBe('D:/new.sln');
+  });
   it('existing 为空：原样返回向导 items', () => {
     const w = wizItems();
     expect(mergeConfigItems(null, w)).toBe(w);

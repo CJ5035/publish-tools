@@ -67,9 +67,29 @@ struct Account {
     expected_org: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowed_targets: Option<Vec<LoginTarget>>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum LoginTarget {
+    WebLocal,
+    WebRun,
+    WebExisting,
+    PdaRun,
+    PdaExisting,
+    PdaShared,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExistingLocalApi {
+    url: String,
+    evidence_source: EvidenceSource,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum BackendSource {
     RunApi,
@@ -108,7 +128,6 @@ pub(super) struct Web {
     pub auto_login: bool,
     account: Option<Account>,
     pub backend: Option<Backend>,
-    browser: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -119,8 +138,8 @@ pub(super) struct Pda {
     pub login_file: String,
     pub home_route: String,
     pub backend: Option<Backend>,
+    #[serde(default)]
     accounts: Vec<Account>,
-    browser: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -145,6 +164,8 @@ pub(super) struct Database {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct DatabaseAlias {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_type: Option<String>,
     pub alias: String,
     pub project: String,
     pub connector_id: Option<String>,
@@ -153,13 +174,16 @@ pub(super) struct DatabaseAlias {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ProfileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accounts: Option<Vec<Account>>,
     components: Vec<Component>,
     pub csharp: Option<Csharp>,
     pub web: Option<Web>,
     pub api: Option<HostChoice>,
     pub pda: Option<Pda>,
     pub database: Option<Database>,
-    pub tfs_connector_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    existing_local_api: Option<ExistingLocalApi>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -183,8 +207,22 @@ struct ProfileDraft {
 #[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum Scope {
+    Project,
     Web,
     Pda,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Consolidate {
+    records: Vec<RecordVersion>,
+    archive_ids: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordVersion {
+    profile_id: String,
+    revision: i64,
 }
 
 #[derive(Deserialize)]
@@ -195,7 +233,10 @@ struct SecretChange {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct SaveRequest {
+    rebind_from_project_id: Option<i64>,
+    consolidate: Option<Consolidate>,
     draft: ProfileDraft,
     secrets: Vec<SecretChange>,
 }
@@ -425,10 +466,17 @@ impl ProfileDetail {
                     .as_ref()
                     .filter(|_| v.mode == WebMode::Remote)
                     .map(|b| b.source),
-                account: v
-                    .account
-                    .as_ref()
-                    .filter(|_| v.auto_login)
+                account: c
+                    .accounts
+                    .as_deref()
+                    .unwrap_or(v.account.as_slice())
+                    .iter()
+                    .find(|a| {
+                        v.auto_login
+                            && a.allowed_targets.as_ref().is_none_or(|ts| {
+                                ts.iter().any(|t| t.component() == Component::WebClient)
+                            })
+                    })
                     .map(TemplateAccount::project),
             }),
             pda: match c
@@ -441,7 +489,18 @@ impl ProfileDetail {
                     login_file: v.login_file.clone(),
                     home_route: v.home_route.clone(),
                     backend_source: v.backend.as_ref().ok_or_else(invalid_input)?.source,
-                    accounts: v.accounts.iter().map(TemplateAccount::project).collect(),
+                    accounts: c
+                        .accounts
+                        .as_deref()
+                        .unwrap_or(&v.accounts)
+                        .iter()
+                        .filter(|a| {
+                            a.allowed_targets
+                                .as_ref()
+                                .is_none_or(|ts| ts.iter().any(|t| t.component() == Component::PDA))
+                        })
+                        .map(TemplateAccount::project)
+                        .collect(),
                 }),
                 None => None,
             },
@@ -536,16 +595,154 @@ fn validate_project(db: &Connection, project_id: i64) -> Result<(), TestEnvError
 }
 
 impl ProfileConfig {
+    // Legacy aliases were unique only within each client. Keep distinct bindings
+    // separate, even when both clients happened to use the same visible name.
+    fn project_accounts(&self) -> Vec<Account> {
+        if let Some(accounts) = &self.accounts {
+            return accounts.clone();
+        }
+        let mut result: Vec<Account> = Vec::new();
+        let reserved: HashSet<_> = self
+            .pda
+            .iter()
+            .flat_map(|p| &p.accounts)
+            .map(|a| a.alias.trim())
+            .collect();
+        let web = self
+            .web
+            .iter()
+            .filter_map(|w| w.account.as_ref())
+            .map(|a| (Component::WebClient, a));
+        let pda = self
+            .pda
+            .iter()
+            .flat_map(|p| &p.accounts)
+            .map(|a| (Component::PDA, a));
+        for (component, original) in web.chain(pda) {
+            let mut account = original.clone();
+            let grants = if account.credential_ref.is_some() {
+                account.grants(self, component)
+            } else {
+                Vec::new()
+            };
+            account.allowed_targets = Some(grants);
+            let alias = original.alias.trim();
+            account.alias = alias.to_owned();
+            let mut suffix = 1;
+            while result.iter().any(|a| a.alias == account.alias)
+                || (suffix > 1 && reserved.contains(account.alias.as_str()))
+            {
+                account.alias = format!("{alias} (PDA {suffix})");
+                suffix += 1;
+            }
+            result.push(account);
+        }
+        result
+    }
+
+    fn use_project_accounts(&mut self) {
+        self.accounts = Some(self.project_accounts());
+        if let Some(web) = &mut self.web {
+            web.account = None;
+        }
+        if let Some(pda) = &mut self.pda {
+            pda.accounts.clear();
+        }
+    }
+
+    fn effective_backend(
+        &self,
+        component: Component,
+        source: Option<BackendSource>,
+    ) -> Result<Backend, TestEnvError> {
+        let saved = match component {
+            Component::WebClient => self.web.as_ref().and_then(|w| w.backend.as_ref()),
+            Component::PDA => self.pda.as_ref().and_then(|p| p.backend.as_ref()),
+            Component::WebApiHost => return Err(invalid_input()),
+        };
+        let endpoint = |raw: &str| {
+            super::preflight::execute_endpoint(raw)
+                .map_err(|_| TestEnvError::new("InvalidEndpoint", "请核对 API 地址"))
+        };
+        let missing = || TestEnvError::new("MissingDependency", "请补充后台目标");
+        let selected = source
+            .or_else(|| saved.map(|b| b.source))
+            .ok_or_else(missing)?;
+        if selected == BackendSource::RunApi {
+            return Ok(Backend {
+                source: selected,
+                url: None,
+                identity_evidence: None,
+                evidence_source: None,
+            });
+        }
+        if let Some(original) = saved.filter(|b| b.source == BackendSource::ExistingApi) {
+            if let Some(raw) = original.url.as_deref().filter(|s| !s.trim().is_empty()) {
+                let endpoint = endpoint(raw)?;
+                if source.is_none() || super::preflight::local(&endpoint) {
+                    let mut result = original.clone();
+                    result.url = Some(endpoint.to_string());
+                    result.identity_evidence = None;
+                    return Ok(result);
+                }
+            }
+        }
+        let local = self.existing_local_api.as_ref().ok_or_else(missing)?;
+        let url = endpoint(&local.url)?;
+        if !super::preflight::local(&url)
+            || !matches!(&local.evidence_source, EvidenceSource::LocalConfig { path } if local_path(path))
+        {
+            return Err(missing());
+        }
+        Ok(Backend {
+            source: selected,
+            url: Some(url.to_string()),
+            evidence_source: Some(local.evidence_source.clone()),
+            identity_evidence: None,
+        })
+    }
+
     fn sanitize(&mut self) -> Result<(), TestEnvError> {
+        if let Some(api) = &mut self.existing_local_api {
+            let url = super::preflight::execute_endpoint(&api.url)
+                .map_err(|_| TestEnvError::new("InvalidEndpoint", "请核对 API 地址"))?;
+            if !super::preflight::local(&url)
+                || !matches!(&api.evidence_source,EvidenceSource::LocalConfig{path} if local_path(path))
+            {
+                return Err(invalid_input());
+            }
+            api.url = url.to_string();
+        }
+        if let Some(accounts) = &mut self.accounts {
+            if self.web.as_ref().is_some_and(|w| w.account.is_some())
+                || self.pda.as_ref().is_some_and(|p| !p.accounts.is_empty())
+            {
+                return Err(invalid_input());
+            }
+            let mut aliases = HashSet::new();
+            for account in accounts {
+                account.credential_ref = None;
+                account.alias = if account.alias.trim().is_empty() {
+                    account.username.trim().to_owned()
+                } else {
+                    account.alias.trim().to_owned()
+                };
+                if !filled(&account.alias)
+                    || account.alias.chars().any(char::is_control)
+                    || !aliases.insert(account.alias.clone())
+                {
+                    return Err(TestEnvError::new(
+                        "InvalidInput",
+                        "项目账号别名不能为空或重复",
+                    ));
+                }
+            }
+        }
         if self.components.iter().collect::<HashSet<_>>().len() != self.components.len() {
             return Err(invalid_input());
         }
         if let Some(web) = &mut self.web {
-            if web.mode == WebMode::Remote {
-                sanitize_backend(&mut web.backend)?;
-            } else {
-                web.backend = None;
-            }
+            sanitize_backend(&mut web.backend)?;
             if let Some(account) = &mut web.account {
                 account.credential_ref = None;
             }
@@ -561,12 +758,7 @@ impl ProfileConfig {
                 }
             }
         }
-        for id in self
-            .database
-            .iter_mut()
-            .map(|db| &mut db.connector_id)
-            .chain(self.tfs_connector_id.iter_mut())
-        {
+        for id in self.database.iter_mut().map(|db| &mut db.connector_id) {
             if !id.trim().is_empty() {
                 *id = identifier(id)?;
             }
@@ -621,15 +813,15 @@ impl ProfileConfig {
                 require(filled(&web.host.project_file), "web.projectFile");
                 require(filled(&web.host.launch_profile), "web.launchProfile");
                 if web.mode == WebMode::Remote {
-                    require(
-                        backend_ready(&web.backend, selected(Component::WebApiHost)),
-                        "web.backend",
-                    );
+                    require(self.backend_ready(Component::WebClient), "web.backend");
                 }
                 if web.auto_login {
-                    require(web.browser.as_deref().is_some_and(filled), "web.browser");
                     require(
-                        web.account.as_ref().is_some_and(account_ready),
+                        self.accounts
+                            .as_deref()
+                            .unwrap_or(web.account.as_slice())
+                            .iter()
+                            .any(|a| a.ready(self, Component::WebClient)),
                         "web.account",
                     );
                 }
@@ -642,21 +834,32 @@ impl ProfileConfig {
                 require(filled(&pda.script), "pda.script");
                 require(filled(&pda.login_file), "pda.loginFile");
                 require(filled(&pda.home_route), "pda.homeRoute");
-                require(pda.browser.as_deref().is_some_and(filled), "pda.browser");
+                require(self.backend_ready(Component::PDA), "pda.backend");
                 require(
-                    backend_ready(&pda.backend, selected(Component::WebApiHost)),
-                    "pda.backend",
+                    self.accounts
+                        .as_deref()
+                        .unwrap_or(&pda.accounts)
+                        .iter()
+                        .any(|a| a.ready(self, Component::PDA)),
+                    "pda.accounts",
                 );
-                require(!pda.accounts.is_empty(), "pda.accounts");
-                for (index, account) in pda.accounts.iter().enumerate() {
-                    require(account_ready(account), &format!("pda.accounts.{index}"));
-                }
             }
         }
-        if let Some(db) = &self.database {
-            require(filled(&db.connector_id), "database.connectorId");
-            require(filled(&db.project), "database.project");
-            require(filled(&db.database_type), "database.databaseType");
+        let shared_only = selected(Component::PDA)
+            && !selected(Component::WebClient)
+            && !selected(Component::WebApiHost)
+            && self.default_target(Component::PDA) == Some(LoginTarget::PdaShared);
+        if !self.components.is_empty() && !shared_only {
+            require(self.database.is_some(), "database");
+            if let Some(db) = &self.database {
+                require(
+                    db.environment == DatabaseEnvironment::Test,
+                    "database.environment",
+                );
+                require(filled(&db.connector_id), "database.connectorId");
+                require(filled(&db.project), "database.project");
+                require(filled(&db.database_type), "database.databaseType");
+            }
         }
         missing
     }
@@ -673,24 +876,21 @@ pub(super) struct Login {
 
 impl ProfileConfig {
     pub fn login(&self, component: Component) -> Result<Option<Login>, TestEnvError> {
-        let (account, browser) = match component {
+        let account = match component {
             Component::WebClient => {
                 let Some(web) = self.web.as_ref().filter(|web| web.auto_login) else {
                     return Ok(None);
                 };
-                (web.account.as_ref(), web.browser.as_deref())
+                web.account.as_ref()
             }
             Component::PDA => {
                 let Some(pda) = self.pda.as_ref() else {
                     return Ok(None);
                 };
-                (
-                    match pda.accounts.as_slice() {
-                        [single] => Some(single),
-                        _ => None,
-                    },
-                    pda.browser.as_deref(),
-                )
+                match pda.accounts.as_slice() {
+                    [single] => Some(single),
+                    _ => None,
+                }
             }
             _ => return Ok(None),
         };
@@ -710,33 +910,44 @@ impl ProfileConfig {
                 .ok_or_else(|| {
                     TestEnvError::new("CredentialUnavailable", "请重新保存此账号的密码")
                 })?,
-            browser: browser.unwrap_or_default().trim().to_owned(),
+            browser: String::new(),
         }))
     }
+}
+
+fn local_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+        && !path.chars().any(char::is_control)
 }
 
 fn filled(value: &str) -> bool {
     !value.trim().is_empty()
 }
 
-fn account_ready(account: &Account) -> bool {
-    filled(&account.alias)
-        && filled(&account.username)
-        && filled(&account.expected_org)
-        && account.credential_ref.is_some()
+impl Account {
+    fn ready(&self, cfg: &ProfileConfig, component: Component) -> bool {
+        self.identity_ready()
+            && self.credential_ref.as_deref().is_some_and(filled)
+            && cfg
+                .default_target(component)
+                .is_some_and(|target| self.grants(cfg, component).contains(&target))
+    }
 }
 
-fn backend_ready(backend: &Option<Backend>, runs_api: bool) -> bool {
-    backend
-        .as_ref()
-        .is_some_and(|backend| match backend.source {
-            BackendSource::RunApi => runs_api,
-            BackendSource::ExistingApi => backend.url.as_deref().is_some_and(filled),
-        })
+impl ProfileConfig {
+    fn backend_ready(&self, component: Component) -> bool {
+        self.default_target(component)
+            .is_some_and(|t| self.valid_target(t))
+    }
 }
 
 fn sanitize_backend(backend: &mut Option<Backend>) -> Result<(), TestEnvError> {
     if let Some(backend) = backend {
+        backend.identity_evidence = None;
         backend.url = backend
             .url
             .as_deref()
@@ -775,13 +986,8 @@ fn decode_profile(row: (ProfileItem, String)) -> Result<ProfileDetail, TestEnvEr
 
 impl ProfileDetail {
     pub(super) fn reflect_credential_availability(&mut self, targets: &HashSet<String>) {
-        let web_account = self
-            .config
-            .web
-            .iter_mut()
-            .filter_map(|web| web.account.as_mut());
-        let pda_accounts = self.config.pda.iter_mut().flat_map(|pda| &mut pda.accounts);
-        for account in web_account.chain(pda_accounts) {
+        self.config.use_project_accounts();
+        for account in self.config.accounts.iter_mut().flatten() {
             if account
                 .credential_ref
                 .as_ref()
@@ -835,13 +1041,23 @@ pub(super) fn snapshot(
     db: &Connection,
     request: &super::run::StartRequest,
 ) -> Result<super::run::Snapshot, TestEnvError> {
+    let detail = get(db, &request.profile_id)?;
+    if request
+        .expected_revision
+        .is_some_and(|v| v != detail.item.revision)
+    {
+        return Err(conflict());
+    }
     resolve_snapshot(
         db,
-        get(db, &request.profile_id)?,
+        detail,
         &request.components,
         request.web_client_mode,
         request.web_account_alias.as_deref(),
         request.pda_account_alias.as_deref(),
+        request.web_auto_login,
+        request.web_backend_source,
+        request.pda_backend_source,
         &mut "",
     )
 }
@@ -869,6 +1085,9 @@ pub(super) fn check_snapshot(
         request.web_client_mode,
         request.web_account_alias.as_deref(),
         request.pda_account_alias.as_deref(),
+        request.web_auto_login,
+        request.web_backend_source,
+        request.pda_backend_source,
         &mut field,
     ) {
         Ok(snapshot) => Ok(CheckedSnapshot::Ready(snapshot)),
@@ -880,6 +1099,8 @@ pub(super) fn check_snapshot(
                         | "MissingDependency"
                         | "CredentialUnavailable"
                         | "InvalidEndpoint"
+                        | "ProductionApi"
+                        | "UnknownApiEnvironment"
                         | "InvalidConnector"
                         | "ConnectorUnavailable"
                 ) =>
@@ -905,6 +1126,9 @@ fn resolve_snapshot(
     mode: Option<WebMode>,
     web_alias: Option<&str>,
     pda_alias: Option<&str>,
+    web_auto_login: Option<bool>,
+    web_backend_source: Option<BackendSource>,
+    pda_backend_source: Option<BackendSource>,
     field: &mut &'static str,
 ) -> Result<super::run::Snapshot, TestEnvError> {
     if components.is_empty()
@@ -925,14 +1149,196 @@ fn resolve_snapshot(
         |row| row.get(0),
     )?;
     let has = |component| components.contains(&component);
+
+    if components
+        .iter()
+        .any(|part| !config.components.contains(part))
+        || (!has(Component::WebClient)
+            && (web_auto_login.is_some() || web_backend_source.is_some()))
+        || (!has(Component::PDA) && pda_backend_source.is_some())
+    {
+        return Err(invalid_input());
+    }
+    // Accept both the legacy PDA name and the disambiguated alias shown by get_profile.
+    if config.accounts.is_none() && has(Component::PDA) && pda_alias.is_some() {
+        let names = config.project_accounts();
+        if let Some(pda) = &mut config.pda {
+            let offset = names.len() - pda.accounts.len();
+            for (a, projected) in pda.accounts.iter_mut().zip(&names[offset..]) {
+                if pda_alias == Some(projected.alias.as_str()) {
+                    a.alias.clone_from(&projected.alias);
+                }
+            }
+        }
+    }
+    let pool = config.accounts.take();
+    if has(Component::PDA) {
+        *field = "pda.accounts";
+        let pda = config
+            .pda
+            .as_mut()
+            .ok_or_else(|| TestEnvError::new("InvalidAccount", "请先保存 PDA 配置和账号"))?;
+        if pool.is_none() {
+            if let Some(alias) = pda_alias {
+                pda.accounts.retain(|a| a.alias.trim() == alias);
+            }
+            if pda.accounts.len() != 1 {
+                return Err(TestEnvError::new("InvalidAccount", "请选择唯一的 PDA 账号"));
+            }
+        }
+    } else {
+        config.pda = None;
+    }
     if !has(Component::WebClient) {
         config.web = None;
     }
-    if !has(Component::PDA) {
-        config.pda = None;
+    // Freeze legacy grants before this run changes mode or backend.
+    let web_grants = config
+        .web
+        .as_ref()
+        .and_then(|w| w.account.as_ref())
+        .map(|a| a.grants(&config, Component::WebClient));
+    let pda_grants = config
+        .pda
+        .as_ref()
+        .and_then(|p| p.accounts.first())
+        .map(|a| a.grants(&config, Component::PDA));
+    let use_web = components.contains(&Component::WebClient);
+    let remote =
+        use_web && mode.or_else(|| config.web.as_ref().map(|w| w.mode)) == Some(WebMode::Remote);
+    *field = "web.backend";
+    if !remote && web_backend_source.is_some() {
+        return Err(invalid_input());
     }
+    let web_target = remote
+        .then(|| config.effective_backend(Component::WebClient, web_backend_source))
+        .transpose()?;
+    *field = "pda.backend";
+    let pda_target = components
+        .contains(&Component::PDA)
+        .then(|| config.effective_backend(Component::PDA, pda_backend_source))
+        .transpose()?;
+
+    for (name, backend) in [("web.backend", &web_target), ("pda.backend", &pda_target)] {
+        *field = name;
+        if backend
+            .as_ref()
+            .is_some_and(|b| b.source == BackendSource::RunApi)
+            && !has(Component::WebApiHost)
+        {
+            return Err(TestEnvError::new(
+                "MissingDependency",
+                "使用本轮 API 时必须同时选择 WebApiHost",
+            ));
+        }
+    }
+    for (name, backend) in [("web.backend", &web_target), ("pda.backend", &pda_target)] {
+        *field = name;
+        if let Some(raw) = backend.as_ref().and_then(|backend| backend.url.as_deref()) {
+            let endpoint = super::preflight::execute_endpoint(raw)?;
+            super::preflight::shared_test_api(&endpoint)?;
+        }
+    }
+    if let Some(web) = &mut config.web {
+        web.mode = mode.unwrap_or(web.mode);
+        // Project accounts imply login. Historical explicit MCP overrides remain replayable.
+        web.auto_login = web_auto_login.unwrap_or(pool.is_some() || web.auto_login);
+        web.backend = web_target;
+        if !web.auto_login {
+            web.account = None;
+        } else if pool.is_none()
+            && web_alias
+                .is_some_and(|alias| web.account.as_ref().is_none_or(|a| a.alias.trim() != alias))
+        {
+            *field = "web.account";
+            return Err(TestEnvError::new(
+                "InvalidAccount",
+                "配置中没有此 Web 账户别名",
+            ));
+        }
+    }
+    if let Some(pda) = &mut config.pda {
+        pda.backend = pda_target;
+    }
+    if let Some(accounts) = pool {
+        // Project accounts never enter the run snapshot as a list.
+        let select = |component, alias: Option<&str>| -> Result<Account, TestEnvError> {
+            let mut usable = accounts.iter().filter(|a| {
+                a.ready(&config, component) && alias.is_none_or(|name| name == a.alias)
+            });
+            usable
+                .next()
+                .filter(|_| usable.next().is_none())
+                .cloned()
+                .ok_or_else(|| {
+                    TestEnvError::new(
+                        "InvalidAccount",
+                        "请选择可用的项目账号。若账号不可用，请在项目设置中重新输入密码并保存",
+                    )
+                })
+        };
+        *field = "web.account";
+        let web = config
+            .web
+            .as_ref()
+            .is_some_and(|w| w.auto_login)
+            .then(|| select(Component::WebClient, web_alias))
+            .transpose()?;
+        *field = "pda.accounts";
+        let pda = has(Component::PDA)
+            .then(|| select(Component::PDA, pda_alias))
+            .transpose()?;
+        if let Some(w) = &mut config.web {
+            w.account = web;
+        }
+        if let Some(p) = &mut config.pda {
+            p.accounts = pda.into_iter().collect();
+        }
+    } else {
+        if let Some(a) = config.web.as_mut().and_then(|w| w.account.as_mut()) {
+            a.allowed_targets = web_grants;
+        }
+        if let Some(a) = config.pda.as_mut().and_then(|p| p.accounts.first_mut()) {
+            a.allowed_targets = pda_grants;
+        }
+    }
+    config.existing_local_api = None;
     if !has(Component::WebApiHost) {
         config.api = None;
+    }
+    config.components = components.to_vec();
+    for (component, name, account) in [
+        (
+            Component::WebClient,
+            "web.account",
+            config.web.as_ref().and_then(|w| w.account.as_ref()),
+        ),
+        (
+            Component::PDA,
+            "pda.accounts",
+            config.pda.as_ref().and_then(|p| p.accounts.first()),
+        ),
+    ] {
+        let grants = account
+            .and_then(|a| a.allowed_targets.as_deref())
+            .unwrap_or_default();
+        *field = name;
+        if config.login(component)?.is_some()
+            && !config
+                .default_target(component)
+                .is_some_and(|t| grants.contains(&t))
+        {
+            return Err(TestEnvError::new(
+                "InvalidAccount",
+                "该账号不适用于当前测试环境，请重新输入密码并保存",
+            ));
+        }
+    }
+    if let Some(a) = config.web.as_mut().and_then(|w| w.account.as_mut()) {
+        a.allowed_targets = None;
+    }
+    if let Some(p) = &mut config.pda {
+        p.accounts[0].allowed_targets = None;
     }
     if !has(Component::WebClient) && !has(Component::WebApiHost) {
         config.csharp = None;
@@ -948,84 +1354,6 @@ fn resolve_snapshot(
                 config.database = None;
             }
         }
-        if config.pda.as_ref().is_some_and(|p| {
-            std::path::Path::new(&p.root)
-                .ancestors()
-                .any(|dir| dir.join(".svn").is_dir())
-        }) {
-            config.tfs_connector_id = None;
-        }
-    }
-    config.components = components.to_vec();
-
-    if let Some(web) = &mut config.web {
-        *field = "web.account";
-        if !web.auto_login {
-            web.account = None;
-        } else if mode.is_some_and(|mode| mode != web.mode) {
-            return Err(TestEnvError::new(
-                "InvalidAccount",
-                "切换 Web 后台后请重新确认账号并保存密码",
-            ));
-        } else if web_alias.is_some_and(|alias| {
-            web.account
-                .as_ref()
-                .is_none_or(|account| account.alias.trim() != alias)
-        }) {
-            return Err(TestEnvError::new(
-                "InvalidAccount",
-                "配置中没有此 Web 账户别名",
-            ));
-        }
-        web.mode = mode.unwrap_or(web.mode);
-        if web.mode == WebMode::Local {
-            web.backend = None;
-        }
-        config.login(Component::WebClient)?;
-    }
-    if has(Component::PDA) {
-        *field = "pda.accounts";
-        if let Some(pda) = &mut config.pda {
-            if let Some(alias) = pda_alias {
-                pda.accounts.retain(|a| a.alias.trim() == alias);
-            }
-            config.login(Component::PDA)?;
-        } else {
-            return Err(TestEnvError::new(
-                "InvalidAccount",
-                "请先保存 PDA 配置和账号",
-            ));
-        }
-    }
-
-    for (name, backend) in config
-        .web
-        .iter_mut()
-        .filter(|w| w.mode == WebMode::Remote)
-        .map(|w| ("web.backend", w.backend.as_mut()))
-        .chain(
-            config
-                .pda
-                .iter_mut()
-                .map(|p| ("pda.backend", p.backend.as_mut())),
-        )
-    {
-        *field = name;
-        let backend =
-            backend.ok_or_else(|| TestEnvError::new("MissingDependency", "请指定后台服务"))?;
-        if backend.source == BackendSource::RunApi && !has(Component::WebApiHost) {
-            return Err(TestEnvError::new(
-                "MissingDependency",
-                "使用本轮 API 时必须同时选择 WebApiHost",
-            ));
-        }
-        backend.identity_evidence = None;
-        if backend.source == BackendSource::RunApi {
-            backend.url = None;
-            backend.evidence_source = None;
-        } else if let Some(url) = &mut backend.url {
-            *url = public_endpoint(url)?;
-        }
     }
     *field = "database";
     let mut credential_refs: Vec<_> = config
@@ -1035,30 +1363,20 @@ fn resolve_snapshot(
         .chain(config.pda.iter().flat_map(|pda| &pda.accounts))
         .filter_map(|account| account.credential_ref.clone())
         .collect();
+    credential_refs.dedup();
     let mut connectors = Vec::new();
-    for id in config
-        .database
-        .iter()
-        .map(|db| &db.connector_id)
-        .chain(
-            config
-                .database
-                .iter()
-                .flat_map(|db| &db.alias_targets)
-                .filter_map(|alias| alias.connector_id.as_ref()),
-        )
-        .chain(config.tfs_connector_id.iter())
-    {
+    for id in config.database.iter().map(|db| &db.connector_id).chain(
+        config
+            .database
+            .iter()
+            .flat_map(|db| &db.alias_targets)
+            .filter_map(|alias| alias.connector_id.as_ref()),
+    ) {
         if !id.is_empty()
             && !connectors
                 .iter()
                 .any(|entry: &super::run::SnapshotConnector| &entry.item.id == id)
         {
-            *field = if config.tfs_connector_id.as_ref() == Some(id) {
-                "tfsConnectorId"
-            } else {
-                "database"
-            };
             let (connector, credential) = super::connector::get(db, id)?;
             credential_refs.extend(credential.iter().cloned());
             connectors.push(super::run::SnapshotConnector {
@@ -1087,41 +1405,20 @@ pub(super) fn save(
     created: &mut Vec<String>,
     request: SaveRequest,
 ) -> Result<ProfileDetail, TestEnvError> {
-    let SaveRequest { mut draft, secrets } = request;
+    let SaveRequest {
+        mut draft,
+        secrets,
+        rebind_from_project_id,
+        consolidate,
+    } = request;
     let name = draft.name.trim();
     if name.is_empty() {
         return Err(invalid_input());
     }
     validate_environment(draft.environment)?;
-    draft.config.sanitize()?;
+
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     validate_project(&tx, draft.project_id)?;
-    validate_connector(
-        &tx,
-        draft
-            .config
-            .database
-            .as_ref()
-            .map(|database| database.connector_id.as_str()),
-        "database-mcp",
-    )?;
-    validate_connector(&tx, draft.config.tfs_connector_id.as_deref(), "tfs-mcp")?;
-    if let Some(database) = &draft.config.database {
-        let mut aliases = HashSet::new();
-        if database.alias_targets.len() > 32 {
-            return Err(invalid_input());
-        }
-        for target in &database.alias_targets {
-            if !filled(&target.alias)
-                || !filled(&target.project)
-                || target.alias.chars().any(char::is_control)
-                || !aliases.insert(target.alias.trim().to_ascii_lowercase())
-            {
-                return Err(invalid_input());
-            }
-            validate_connector(&tx, target.connector_id.as_deref(), "database-mcp")?;
-        }
-    }
     let (id, previous) = match draft.profile_id.as_deref() {
         Some(id) => {
             let id = identifier(id)?;
@@ -1140,6 +1437,138 @@ pub(super) fn save(
         None if draft.expected_revision.is_none() => (Uuid::new_v4().to_string(), None),
         None => return Err(invalid_input()),
     };
+
+    let occupied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM t_test_env_profile WHERE project_id=?1 AND archived=0)",
+        [draft.project_id],
+        |r| r.get(0),
+    )?;
+    if previous.is_none() && occupied {
+        return Err(conflict());
+    }
+    let inactive = |profile: &str| -> Result<(), TestEnvError> {
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM t_test_env_run
+              WHERE profile_id=?1 AND cleanup <> 'Complete')",
+            [profile],
+            |r| r.get(0),
+        )?;
+        if busy {
+            return Err(conflict());
+        }
+        Ok(())
+    };
+    if let Some(source) = rebind_from_project_id {
+        let prior = previous.as_ref().ok_or_else(invalid_input)?;
+        if source != prior.item.project_id || consolidate.is_some() || !secrets.is_empty() {
+            return Err(invalid_input());
+        }
+        if occupied
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM t_project WHERE id=?1)",
+                [source],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(conflict());
+        }
+        inactive(&id)?;
+        draft.environment = prior.item.environment;
+        draft.config = prior.config.clone();
+        draft.config.accounts = Some(vec![]);
+        draft.config.database = None;
+        draft.config.existing_local_api = None;
+        if let Some(web) = &mut draft.config.web {
+            web.account = None;
+            web.backend = None;
+        }
+        if let Some(pda) = &mut draft.config.pda {
+            pda.accounts.clear();
+            pda.backend = None;
+        }
+    } else if previous
+        .as_ref()
+        .is_some_and(|p| p.item.project_id != draft.project_id)
+    {
+        return Err(conflict());
+    }
+    if let Some(batch) = consolidate {
+        let prior = previous.as_ref().ok_or_else(invalid_input)?;
+        if draft.environment != prior.item.environment || batch.archive_ids.is_empty() {
+            return Err(conflict());
+        }
+        inactive(&id)?;
+        let mut statement = tx.prepare(
+            "SELECT id,revision,environment FROM t_test_env_profile
+             WHERE project_id=?1 AND archived=0",
+        )?;
+        let mut known = statement
+            .query_map([draft.project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, i64>(1)?, r.get::<_, u8>(2)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        let mut seen = HashSet::new();
+        if known.len() != batch.records.len()
+            || batch.records.iter().any(|record| {
+                !seen.insert(&record.profile_id)
+                    || known.get(&record.profile_id).map(|entry| entry.0) != Some(record.revision)
+            })
+        {
+            return Err(conflict());
+        }
+        known.remove(&id);
+        for id in batch.archive_ids {
+            let (revision, env) = known.remove(&id).ok_or_else(conflict)?;
+            if env != draft.environment {
+                return Err(conflict());
+            }
+            inactive(&id)?;
+            let changed = tx.execute(
+                "UPDATE t_test_env_profile SET archived=1, revision=revision+1
+                 WHERE id=?1 AND project_id=?2 AND environment=?3 AND revision=?4 AND archived=0",
+                params![id, draft.project_id, draft.environment, revision],
+            )?;
+            if changed != 1 {
+                return Err(conflict());
+            }
+        }
+    }
+    if previous
+        .as_ref()
+        .is_some_and(|p| p.config.accounts.is_some())
+        && draft.config.accounts.is_none()
+    {
+        return Err(conflict());
+    }
+    draft.config.sanitize()?;
+    validate_connector(
+        &tx,
+        draft
+            .config
+            .database
+            .as_ref()
+            .map(|database| database.connector_id.as_str()),
+        "database-mcp",
+    )?;
+    if let Some(database) = &draft.config.database {
+        let mut aliases = HashSet::new();
+        if database.alias_targets.len() > 32 {
+            return Err(invalid_input());
+        }
+        for target in &database.alias_targets {
+            if !filled(&target.alias)
+                || !filled(&target.project)
+                || target.alias.chars().any(char::is_control)
+                || !aliases.insert(target.alias.trim().to_ascii_lowercase())
+            {
+                return Err(invalid_input());
+            }
+            validate_connector(&tx, target.connector_id.as_deref(), "database-mcp")?;
+        }
+    }
     let old_config = previous
         .as_ref()
         .filter(|old| {
@@ -1229,54 +1658,96 @@ fn bind_credentials(
             return Err(invalid_input());
         }
     }
-    let same_csharp = old.is_some_and(|old| old.csharp == config.csharp);
-    let same_api = same_csharp
-        && old.is_some_and(|old| {
-            old.api == config.api
-                && old.components.contains(&Component::WebApiHost)
-                    == config.components.contains(&Component::WebApiHost)
+
+    let current = config.clone();
+    let previous_pool = old.map(ProfileConfig::project_accounts).unwrap_or_default();
+    let web = config
+        .web
+        .iter_mut()
+        .filter_map(|w| w.account.as_mut())
+        .map(|a| (Scope::Web, a));
+    let pda = config
+        .pda
+        .iter_mut()
+        .flat_map(|p| &mut p.accounts)
+        .map(|a| (Scope::Pda, a));
+    let project = config
+        .accounts
+        .iter_mut()
+        .flatten()
+        .map(|a| (Scope::Project, a));
+    for (scope, account) in project.chain(web).chain(pda) {
+        let component = match scope {
+            Scope::Web => Some(Component::WebClient),
+            Scope::Pda => Some(Component::PDA),
+            Scope::Project => None,
+        };
+        let previous = old.and_then(|cfg| match scope {
+            Scope::Web => cfg.web.as_ref()?.account.as_ref(),
+            Scope::Pda => cfg
+                .pda
+                .as_ref()?
+                .accounts
+                .iter()
+                .find(|a| a.alias == account.alias),
+            Scope::Project => previous_pool.iter().find(|a| a.alias == account.alias),
         });
-    if config.components.contains(&Component::WebClient) {
-        if let Some(web) = &mut config.web {
-            let previous = old
-                .filter(|old| old.components.contains(&Component::WebClient))
-                .and_then(|old| old.web.as_ref())
-                .filter(|old| {
-                    old.mode == web.mode
-                        && same_csharp
-                        && old.host == web.host
-                        && same_backend(&web.backend, &old.backend, same_api)
-                });
-            if let Some(account) = &mut web.account {
-                let password = changes.remove(&(Scope::Web, account.alias.clone()));
-                bind_account(
-                    id,
-                    account,
-                    previous.and_then(|old| old.account.as_ref()),
-                    password,
-                    created,
-                )?;
-            }
+        let password = changes.remove(&(scope, account.alias.clone()));
+        let original = previous
+            .zip(old)
+            .filter(|(a, _)| a.credential_ref.is_some())
+            .map(|(a, cfg)| {
+                component.map_or_else(
+                    || a.allowed_targets.clone().unwrap_or_default(),
+                    |c| a.grants(cfg, c),
+                )
+            })
+            .unwrap_or_default();
+        let mut requested = account.allowed_targets.take();
+        if scope == Scope::Project && password.is_some() && requested.is_none() {
+            let keep_shared = original.contains(&LoginTarget::PdaShared)
+                && previous.is_some_and(|a| {
+                    a.username == account.username && a.expected_org == account.expected_org
+                })
+                && old.is_some_and(|o| current.same_target(o, LoginTarget::PdaShared));
+            requested = Some(current.project_login_targets(keep_shared));
         }
-    }
-    if config.components.contains(&Component::PDA) {
-        if let Some(pda) = &mut config.pda {
-            let previous = old
-                .filter(|old| old.components.contains(&Component::PDA))
-                .and_then(|old| old.pda.as_ref())
-                .filter(|old| {
-                    old.root == pda.root
-                        && old.script == pda.script
-                        && old.login_file == pda.login_file
-                        && same_backend(&pda.backend, &old.backend, same_api)
-                });
-            for account in &mut pda.accounts {
-                let old = previous
-                    .and_then(|pda| pda.accounts.iter().find(|old| old.alias == account.alias));
-                let password = changes.remove(&(Scope::Pda, account.alias.clone()));
-                bind_account(id, account, old, password, created)?;
-            }
+        let mut targets = requested.clone().unwrap_or_else(|| original.clone());
+        if targets.iter().collect::<HashSet<_>>().len() != targets.len()
+            || targets.iter().any(|t| {
+                component.is_some_and(|c| t.component() != c)
+                    || ((!original.contains(t))
+                        && (password.is_none() || *t == LoginTarget::PdaShared))
+            })
+        {
+            return Err(invalid_input());
         }
+        if password.is_some() {
+            if requested.is_none()
+                || targets.is_empty()
+                || !account.identity_ready()
+                || targets.iter().any(|t| {
+                    !current.valid_target(*t)
+                        || (*t == LoginTarget::PdaShared
+                            && !old.is_some_and(|o| current.same_target(o, *t)))
+                })
+            {
+                return Err(invalid_input());
+            }
+        } else {
+            targets.retain(|t| {
+                previous.is_some_and(|a| {
+                    a.alias == account.alias
+                        && a.username == account.username
+                        && a.expected_org == account.expected_org
+                }) && old.is_some_and(|o| current.same_target(o, *t))
+            });
+        }
+        account.credential_ref = None;
+        if !targets.is_empty() {
+            bind_account(id, account, previous, password, created)?;
+        }
+        account.allowed_targets = Some(targets);
     }
     if changes.is_empty() {
         Ok(())
@@ -1293,21 +1764,129 @@ fn bind_account(
     created: &mut Vec<String>,
 ) -> Result<(), TestEnvError> {
     if let Some(password) = password {
-        if !filled(&account.alias) || !filled(&account.username) {
-            return Err(invalid_input());
-        }
         let target = credentials::target(&format!("{id}/{}", Uuid::new_v4()));
         credentials::write(&target, password.as_bytes())?;
         account.credential_ref = Some(target.clone());
         created.push(target);
-    } else if let Some(old) = old.filter(|old| {
-        old.alias == account.alias
-            && old.username == account.username
-            && old.expected_org == account.expected_org
-    }) {
-        account.credential_ref.clone_from(&old.credential_ref);
+    } else {
+        account.credential_ref = old.and_then(|a| a.credential_ref.clone());
     }
     Ok(())
+}
+
+impl LoginTarget {
+    fn component(self) -> Component {
+        match self {
+            Self::WebLocal | Self::WebRun | Self::WebExisting => Component::WebClient,
+            _ => Component::PDA,
+        }
+    }
+}
+
+impl Account {
+    fn identity_ready(&self) -> bool {
+        filled(&self.alias) && filled(&self.username) && filled(&self.expected_org)
+    }
+    fn grants(&self, cfg: &ProfileConfig, component: Component) -> Vec<LoginTarget> {
+        self.allowed_targets
+            .clone()
+            .unwrap_or_else(|| cfg.default_target(component).into_iter().collect())
+    }
+}
+
+impl ProfileConfig {
+    fn default_target(&self, component: Component) -> Option<LoginTarget> {
+        use LoginTarget::*;
+        let web = component == Component::WebClient;
+        if web && self.web.as_ref()?.mode == WebMode::Local {
+            return Some(WebLocal);
+        }
+        let backend = self.effective_backend(component, None).ok()?;
+        if backend.source == BackendSource::RunApi {
+            return Some(if web { WebRun } else { PdaRun });
+        }
+        let url = Url::parse(backend.url.as_deref()?).ok()?;
+        if super::preflight::local(&url) {
+            Some(if web { WebExisting } else { PdaExisting })
+        } else if !web && super::preflight::shared_test_api(&url).ok()? {
+            Some(PdaShared)
+        } else {
+            None
+        }
+    }
+
+    fn target_backend(&self, t: LoginTarget) -> Option<Backend> {
+        use LoginTarget::*;
+        let source = match t {
+            WebLocal => return None,
+            WebRun | PdaRun => Some(BackendSource::RunApi),
+            WebExisting | PdaExisting => Some(BackendSource::ExistingApi),
+            PdaShared => None,
+        };
+        self.effective_backend(t.component(), source).ok()
+    }
+
+    fn project_login_targets(&self, keep_shared: bool) -> Vec<LoginTarget> {
+        use LoginTarget::*;
+        let mut targets: Vec<_> = [WebLocal, WebRun, WebExisting, PdaRun, PdaExisting]
+            .into_iter()
+            .filter(|target| self.valid_target(*target))
+            .collect();
+        if keep_shared && self.valid_target(PdaShared) {
+            targets.push(PdaShared);
+        }
+        targets
+    }
+
+    fn valid_target(&self, t: LoginTarget) -> bool {
+        use LoginTarget::*;
+        if !self.components.contains(&t.component())
+            || (t.component() == Component::WebClient && self.web.is_none())
+            || (t.component() == Component::PDA && self.pda.is_none())
+        {
+            return false;
+        }
+        match t {
+            WebLocal => true,
+            WebRun | PdaRun => {
+                self.components.contains(&Component::WebApiHost) && self.api.is_some()
+            }
+            WebExisting | PdaExisting => {
+                matches!(self.target_backend(t).and_then(|b|b.evidence_source),Some(EvidenceSource::LocalConfig{path}) if local_path(&path))
+            }
+            PdaShared => self.default_target(Component::PDA) == Some(PdaShared),
+        }
+    }
+
+    fn same_target(&self, old: &Self, t: LoginTarget) -> bool {
+        let same_csharp = self.csharp == old.csharp;
+        let same_client = match t.component() {
+            Component::WebClient => {
+                same_csharp
+                    && self
+                        .web
+                        .as_ref()
+                        .zip(old.web.as_ref())
+                        .is_some_and(|(a, b)| a.host == b.host)
+            }
+            Component::PDA => self
+                .pda
+                .as_ref()
+                .zip(old.pda.as_ref())
+                .is_some_and(|(a, b)| {
+                    a.root == b.root && a.script == b.script && a.login_file == b.login_file
+                }),
+            _ => false,
+        };
+        same_client
+            && self.valid_target(t)
+            && old.valid_target(t)
+            && same_backend(
+                &self.target_backend(t),
+                &old.target_backend(t),
+                same_csharp && self.api == old.api,
+            )
+    }
 }
 
 pub(super) fn collect_unused_credentials(db: &Connection) {
@@ -1331,6 +1910,13 @@ pub(super) fn committed_references(db: &Connection) -> Result<HashSet<String>, T
     for raw in profiles.query_map([], |row| row.get::<_, String>(0))? {
         let config: ProfileConfig =
             serde_json::from_str(&raw?).map_err(|_| TestEnvError::unavailable())?;
+        references.extend(
+            config
+                .accounts
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.credential_ref),
+        );
         references.extend(
             config
                 .web
@@ -1469,11 +2055,14 @@ mod tests {
             "csharp":{"root":"src","solution":"App.sln","buildConfig":"Debug"},
             "web":{"mode":"Local","autoLogin":false,"projectFile":"WebClient.csproj","launchProfile":"http"}});
         let config: ProfileConfig = serde_json::from_value(value.clone()).unwrap();
-        assert!(config.missing_fields().is_empty());
+        assert_eq!(config.missing_fields(), ["database"]);
         value["web"]["mode"] = json!("Remote");
         value["web"]["projectFile"] = json!("");
         let config: ProfileConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(config.missing_fields(), ["web.projectFile", "web.backend"]);
+        assert_eq!(
+            config.missing_fields(),
+            ["web.projectFile", "web.backend", "database"]
+        );
     }
 
     #[test]
@@ -1502,6 +2091,14 @@ mod tests {
             .missing_fields
             .iter()
             .any(|path| path.contains("account")));
+        let duplicate = save(&mut db, &mut created, from_json(draft.clone()));
+        assert_eq!(duplicate.err().unwrap().code, "RevisionConflict");
+        let mut moved = draft.clone();
+        moved["draft"]["profileId"] = json!(profile.item.profile_id);
+        moved["draft"]["expectedRevision"] = json!(1);
+        moved["draft"]["projectId"] = json!(8);
+        moved["rebindFromProjectId"] = json!(7);
+        assert!(save(&mut db, &mut created, from_json(moved)).is_err());
         db.execute("DELETE FROM t_project WHERE id=7", []).unwrap();
         draft["draft"]["profileId"] = json!(profile.item.profile_id);
         draft["draft"]["expectedRevision"] = json!(1);
@@ -1513,6 +2110,8 @@ mod tests {
             "MissingProject"
         );
         draft["draft"]["projectId"] = json!(8);
+        assert!(save(&mut db, &mut created, from_json(draft.clone())).is_err());
+        draft["rebindFromProjectId"] = json!(7);
         let modified = save(&mut db, &mut created, from_json(draft.clone())).unwrap();
         assert_eq!(modified.item.revision, 2);
         assert_eq!(
@@ -1543,6 +2142,16 @@ mod tests {
 
     #[test]
     fn phase1_profiles_drops_untrusted_references_and_urls() {
+        let mut cfg: ProfileConfig = serde_json::from_value(json!({
+            "components":["WebClient"],
+            "web":{"projectFile":"WebClient.csproj","launchProfile":"WebClient",
+                   "mode":"Local","autoLogin":false,"backend":{"source":"runApi"}},
+            "existingLocalApi":{"url":"https://example.invalid/",
+                "evidenceSource":{"kind":"localConfig","path":"config.json"}}
+        }))
+        .unwrap();
+        assert!(cfg.sanitize().is_err());
+
         let mut config: ProfileConfig = serde_json::from_value(json!({"components":["PDA"],
             "pda":{"root":"pda","script":"dev","loginFile":"login.js","homeRoute":"/home",
                 "backend":{"source":"existingApi","url":"https://example.invalid/mcp"},
@@ -1656,6 +2265,9 @@ mod tests {
                 mode,
                 Some("a"),
                 Some("x"),
+                None,
+                None,
+                None,
                 &mut "",
             )
         };
@@ -1695,5 +2307,352 @@ mod tests {
                 && web.config["web"]["account"].is_null()
                 && web.config["web"]["backend"].is_null()
         );
+    }
+    #[test]
+    fn phase1_profiles_permissions_are_scoped_to_original_identity_and_target() {
+        let original:ProfileConfig=serde_json::from_value(json!({
+          "components":["WebClient","WebApiHost"],
+          "api":{"projectFile":"Api.csproj","launchProfile":"Api"},
+          "existingLocalApi":{"url":"http://localhost:5050/", "evidenceSource":{"kind":"localConfig","path":"C:/Demo/a.json"}},
+          "web":{"projectFile":"Web.csproj","launchProfile":"Web","mode":"Local","autoLogin":false,
+          "backend":{"source":"runApi"},"account":{"alias":"A","username":"a","expectedOrg":"1","credentialRef":"saved","allowedTargets":["webLocal","webRun","webExisting"]}}
+        })).unwrap();
+        let bind = |cfg: &mut ProfileConfig, old: &ProfileConfig| {
+            cfg.sanitize().unwrap();
+            bind_credentials("id", cfg, Some(old), vec![], &mut vec![])
+        };
+        let mut changed = original.clone();
+        changed.existing_local_api.as_mut().unwrap().evidence_source =
+            EvidenceSource::LocalConfig {
+                path: "C:/Demo/b.json".into(),
+            };
+        bind(&mut changed, &original).unwrap();
+        let account = changed.web.as_ref().unwrap().account.as_ref().unwrap();
+        assert_eq!(account.credential_ref.as_deref(), Some("saved"));
+        assert_eq!(
+            serde_json::to_value(&account.allowed_targets).unwrap(),
+            json!(["webLocal", "webRun"])
+        );
+        let mut expanded = original.clone();
+        assert!(bind(&mut expanded, &changed).is_err());
+        for identity in [true, false] {
+            let mut cfg = original.clone();
+            let a = cfg.web.as_mut().unwrap().account.as_mut().unwrap();
+            if identity {
+                a.username = "other".into();
+            } else {
+                a.allowed_targets = Some(vec![]);
+            }
+            bind(&mut cfg, &original).unwrap();
+            let a = cfg.web.unwrap().account.unwrap();
+            assert!(a.credential_ref.is_none() && a.allowed_targets.unwrap().is_empty());
+        }
+        let mut legacy = original.clone();
+        legacy
+            .web
+            .as_mut()
+            .unwrap()
+            .account
+            .as_mut()
+            .unwrap()
+            .allowed_targets = None;
+        let mut remote = legacy.clone();
+        remote.web.as_mut().unwrap().mode = WebMode::Remote;
+        bind(&mut remote, &legacy).unwrap();
+        assert_eq!(
+            serde_json::to_value(remote.web.unwrap().account.unwrap().allowed_targets).unwrap(),
+            json!(["webLocal"])
+        );
+    }
+
+    #[test]
+    fn phase1_profiles_concurrent_create_keeps_one() {
+        let path = std::env::temp_dir().join(format!("profile-{}.sqlite", Uuid::new_v4()));
+        let mut a = Connection::open(&path).unwrap();
+        super::super::store::migrate(&mut a).unwrap();
+        a.execute_batch(
+            "CREATE TABLE t_project(id INTEGER PRIMARY KEY, name TEXT);
+                     INSERT INTO t_project VALUES(7,'Demo');",
+        )
+        .unwrap();
+        let mut b = Connection::open(&path).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let create = |db: &mut Connection| {
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let req: SaveRequest = serde_json::from_value(json!({
+                "draft":{"projectId":7,"name":"Demo","environment":1,
+                    "config":{"components":["WebApiHost"]}},"secrets":[]
+            }))
+            .unwrap();
+            gate.wait();
+            save(db, &mut Vec::new(), req).err().map(|e| e.code)
+        };
+        let mut results = std::thread::scope(|s| {
+            let other = s.spawn(|| create(&mut b));
+            [create(&mut a), other.join().unwrap()]
+        });
+        results.sort();
+        assert_eq!(results, [None, Some("RevisionConflict".to_owned())]);
+        let n: i64 = a
+            .query_row(
+                "SELECT count(*) FROM t_test_env_profile
+        WHERE project_id=7 AND archived=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        drop((a, b));
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn phase4_preflight_two_sources_same_profile() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::workspace::initialize(&mut db).unwrap();
+        super::super::store::migrate(&mut db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE t_project(id INTEGER,name TEXT);
+        INSERT INTO t_project VALUES(7,'Demo');",
+        )
+        .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let cfg = json!({
+          "components":["WebClient","WebApiHost","PDA"],
+          "api":{"projectFile":"Api.csproj","launchProfile":"Api"},
+          "existingLocalApi":{"url":"http://localhost:5050/",
+             "evidenceSource":{"kind":"localConfig","path":"C:/Demo/appsettings.Development.json"}},
+          "web":{"projectFile":"Web.csproj","launchProfile":"Web","mode":"Remote","autoLogin":true,
+             "backend":{"source":"runApi"},"browser":"web",
+             "account":{"alias":"A","username":"a","expectedOrg":"1","credentialRef":"ref-web",
+             "allowedTargets":["webRun","webExisting"]}},
+          "pda":{"root":"C:/Demo/PDA","script":"dev","loginFile":"src/assets/js/devLogin.js",
+             "homeRoute":"/#/home/homepage","backend":{"source":"runApi"},"browser":"pda",
+             "accounts":[{"alias":"pda-a","username":"b","expectedOrg":"1","credentialRef":"ref-pda",
+             "allowedTargets":["pdaRun","pdaExisting"]}]}
+        });
+        db.execute(
+            "INSERT INTO t_test_env_profile VALUES(?1,7,1,'Demo',1,?2,0)",
+            params![id, cfg.to_string()],
+        )
+        .unwrap();
+        for (source, with_api) in [("runApi", true), ("existingApi", false)] {
+            let mut parts = vec!["WebClient", "PDA"];
+            if with_api {
+                parts.push("WebApiHost");
+            }
+            let mut input = json!({"profileId":id, "components":parts,
+            "webClientMode":"Remote", "webAutoLogin":true, "pdaAccountAlias":"pda-a",
+            "webBackendSource":source, "pdaBackendSource":source});
+            let check = serde_json::from_value(input.clone()).unwrap();
+            let CheckedSnapshot::Ready(checked) = check_snapshot(&db, &check).unwrap() else {
+                panic!("selection rejected: {source}");
+            };
+            input["requestId"] = json!(Uuid::new_v4().to_string());
+            input["expectedRevision"] = json!(checked.revision);
+            let started = snapshot(&db, &serde_json::from_value(input).unwrap()).unwrap();
+            assert_eq!(checked.config, started.config);
+            assert_eq!(started.config["api"].is_object(), with_api);
+            assert_eq!(started.config["web"]["backend"]["source"], source);
+            assert_eq!(started.config["pda"]["backend"]["source"], source);
+            assert!(started.config.get("existingLocalApi").is_none());
+        }
+        assert_eq!(get(&db, &id).unwrap().item.revision, 1);
+    }
+
+    #[test]
+    fn project_accounts_infer_only_configured_local_targets() {
+        use LoginTarget::*;
+        let mut cfg: ProfileConfig = serde_json::from_value(json!({
+            "components":["WebClient","WebApiHost","PDA"],
+            "accounts":[{"alias":"", "username":"demo","expectedOrg":"1"}],
+            "web":{"projectFile":"Web.csproj","launchProfile":"Web","mode":"Local","autoLogin":true},
+            "api":{"projectFile":"Api.csproj","launchProfile":"Api"},
+            "pda":{"root":"demo","script":"dev","loginFile":"login","homeRoute":"/","backend":{"source":"existingApi","url":"http://10.2.200.50:8030/"}}
+        })).unwrap();
+        cfg.sanitize().unwrap();
+        assert_eq!(cfg.accounts.as_ref().unwrap()[0].alias, "demo");
+        let targets = cfg.project_login_targets(false);
+        assert!(targets == [WebLocal, WebRun, PdaRun]);
+        cfg.existing_local_api = Some(serde_json::from_value(json!({
+            "url":"http://localhost:5050/", "evidenceSource":{"kind":"localConfig","path":"C:/Demo/config.json"}
+        })).unwrap());
+        assert!(
+            cfg.project_login_targets(false)
+                == [WebLocal, WebRun, WebExisting, PdaRun, PdaExisting]
+        );
+        cfg.existing_local_api.as_mut().unwrap().url = "http://10.2.200.46:8035/".into();
+        assert!(cfg.project_login_targets(false) == [WebLocal, WebRun, PdaRun]);
+        cfg.components = vec![Component::WebApiHost];
+        assert!(cfg.project_login_targets(false).is_empty());
+    }
+
+    #[test]
+    fn project_accounts_preserve_legacy_grants_and_reject_expansion() {
+        let legacy: ProfileConfig = serde_json::from_value(json!({
+            "components":["WebClient","WebApiHost","PDA"],
+            "api":{"projectFile":"Api.csproj","launchProfile":"Api"},
+            "web":{"projectFile":"Web.csproj","launchProfile":"Web","mode":"Local","autoLogin":true,
+                "account":{"alias":"A","username":"a","expectedOrg":"1","credentialRef":"web-ref"}},
+            "pda":{"root":"demo","script":"dev","loginFile":"login","homeRoute":"/","backend":{"source":"runApi"},
+                "accounts":[{"alias":"A","username":"b","expectedOrg":"2","credentialRef":"pda-ref"}]}
+        })).unwrap();
+        let mut cfg = legacy.clone();
+        cfg.use_project_accounts();
+        cfg.sanitize().unwrap();
+        bind_credentials("test", &mut cfg, Some(&legacy), vec![], &mut vec![]).unwrap();
+        let accounts = cfg.accounts.as_ref().unwrap();
+        assert_ne!(accounts[0].alias, accounts[1].alias);
+        assert_eq!(accounts[0].credential_ref.as_deref(), Some("web-ref"));
+        assert_eq!(accounts[1].credential_ref.as_deref(), Some("pda-ref"));
+        assert!(accounts[0].ready(&cfg, Component::WebClient));
+        assert!(!accounts[0].ready(&cfg, Component::PDA));
+        assert!(accounts[1].ready(&cfg, Component::PDA));
+        let mut edited = cfg.clone();
+        edited.accounts.as_mut().unwrap()[0]
+            .allowed_targets
+            .as_mut()
+            .unwrap()
+            .push(LoginTarget::PdaRun);
+        edited.sanitize().unwrap();
+        assert!(bind_credentials("test", &mut edited, Some(&cfg), vec![], &mut vec![]).is_err());
+        edited.accounts.as_mut().unwrap()[1].alias = " A ".into();
+        assert!(edited.sanitize().is_err());
+    }
+
+    #[test]
+    fn project_accounts_select_independently_and_prune_snapshot() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::workspace::initialize(&mut db).unwrap();
+        super::super::store::migrate(&mut db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE t_project(id INTEGER,name TEXT); INSERT INTO t_project VALUES(7,'Demo');",
+        )
+        .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let config = json!({
+            "tfsConnectorId":"obsolete-reference",
+            "components":["WebClient","WebApiHost","PDA"],
+            "api":{"projectFile":"Api.csproj","launchProfile":"Api"},
+            "web":{"projectFile":"Web.csproj","launchProfile":"Web","mode":"Local","autoLogin":false,"browser":"web"},
+            "pda":{"root":"Demo","script":"dev","loginFile":"login","homeRoute":"/","backend":{"source":"runApi"},"browser":"pda"},
+            "accounts":[
+                {"alias":"A","username":"one","expectedOrg":"1","credentialRef":"ref-a","allowedTargets":["webLocal","pdaRun"]},
+                {"alias":"B","username":"two","expectedOrg":"1","credentialRef":"ref-b","allowedTargets":["webLocal"]}
+            ]
+        });
+        db.execute(
+            "INSERT INTO t_test_env_profile VALUES(?1,7,1,'Demo',1,?2,0)",
+            params![id, config.to_string()],
+        )
+        .unwrap();
+        assert!(committed_references(&db).unwrap().contains("ref-b"));
+        let mut input = json!({"profileId":id, "components":["WebClient","WebApiHost","PDA"],
+            "requestId":Uuid::new_v4().to_string()});
+        let resolve = |value: &serde_json::Value| {
+            snapshot(&db, &serde_json::from_value(value.clone()).unwrap())
+        };
+        assert_eq!(resolve(&input).err().unwrap().code, "InvalidAccount");
+        input["webAccountAlias"] = json!("A");
+        let same = resolve(&input).unwrap();
+        assert_eq!(same.credential_refs, ["ref-a"]);
+        assert_eq!(same.config["web"]["autoLogin"], true);
+        assert!(same.config["web"].get("browser").is_none());
+        assert!(same.config["pda"].get("browser").is_none());
+        assert!(!get(&db, &id)
+            .unwrap()
+            .item
+            .missing_fields
+            .iter()
+            .any(|f| f.ends_with(".browser")));
+        assert!(same.config.get("tfsConnectorId").is_none());
+        assert!(same.connectors.is_empty());
+        assert!(same.config.get("accounts").is_none());
+        assert!(!same.config.to_string().contains("ref-b"));
+        assert_eq!(same.config["pda"]["accounts"][0]["alias"], "A");
+        input["webAccountAlias"] = json!("B");
+        let different = resolve(&input).unwrap();
+        assert_eq!(different.config["web"]["account"]["alias"], "B");
+        assert_eq!(different.credential_refs.len(), 2);
+        input["pdaAccountAlias"] = json!("B");
+        assert_eq!(resolve(&input).err().unwrap().code, "InvalidAccount");
+        assert_eq!(get(&db, &id).unwrap().item.revision, 1);
+    }
+
+    #[test]
+    fn phase1_profiles_consolidation_checks_all_revisions_and_rolls_back() {
+        let path = std::env::temp_dir().join(format!("consolidate-{}.sqlite", Uuid::new_v4()));
+        let mut a = Connection::open(&path).unwrap();
+        super::super::store::migrate(&mut a).unwrap();
+        a.execute_batch(
+            "CREATE TABLE t_project(id INTEGER PRIMARY KEY);INSERT INTO t_project VALUES(7);",
+        )
+        .unwrap();
+        let b = Connection::open(&path).unwrap();
+        let ids: Vec<_> = (0..4).map(|_| Uuid::new_v4().to_string()).collect();
+        let mut records = vec![];
+        let config = json!({"components":["WebApiHost"]});
+        for (index, id) in ids.iter().enumerate() {
+            a.execute(
+                "INSERT INTO t_test_env_profile VALUES(?1,7,?2,'Demo',1,?3,0)",
+                params![id, if index == 3 { 2 } else { 1 }, config.to_string()],
+            )
+            .unwrap();
+            records.push(json!({"profileId":id,"revision":1}));
+        }
+        let mut request = json!({"draft":{"profileId":ids[0],"expectedRevision":1,"projectId":7,"name":"After","environment":1,"config":config},"secrets":[],"consolidate":{"records":records,"archiveIds":[ids[1],ids[2]]}});
+        let submit = |db: &mut Connection, v: &serde_json::Value| {
+            save(db, &mut vec![], serde_json::from_value(v.clone()).unwrap())
+        };
+        b.execute(
+            "UPDATE t_test_env_profile SET revision=2 WHERE id=?1",
+            [&ids[3]],
+        )
+        .unwrap();
+        assert_eq!(
+            submit(&mut a, &request).err().unwrap().code,
+            "RevisionConflict"
+        );
+        request["consolidate"]["records"][3]["revision"] = json!(2);
+        let mut mixed = request.clone();
+        mixed["consolidate"]["archiveIds"][1] = json!(ids[3]);
+        assert_eq!(
+            submit(&mut a, &mixed).err().unwrap().code,
+            "RevisionConflict"
+        );
+        a.execute_batch(&format!("CREATE TEMP TRIGGER reject_archive BEFORE UPDATE ON t_test_env_profile WHEN NEW.id='{}' BEGIN SELECT RAISE(ABORT,'fixture'); END;",ids[2])).unwrap();
+        assert!(submit(&mut a, &request).is_err());
+        for id in &ids[..3] {
+            assert_eq!(get(&b, id).unwrap().item.revision, 1);
+        }
+        a.execute_batch("DROP TRIGGER reject_archive;").unwrap();
+        b.execute("INSERT INTO t_test_env_run(id,request_id,request_hash,profile_id,revision,snapshot_json,status,stage,cleanup,created_utc,updated_utc) VALUES('r','req','hash',?1,1,'{}','Stopped','Stopped','Pending','now','now')",[&ids[1]]).unwrap();
+        assert_eq!(
+            submit(&mut a, &request).err().unwrap().code,
+            "RevisionConflict"
+        );
+        b.execute("UPDATE t_test_env_run SET cleanup='Complete'", [])
+            .unwrap();
+        assert_eq!(submit(&mut a, &request).unwrap().item.revision, 2);
+        assert_eq!(get(&b, &ids[3]).unwrap().item.revision, 2);
+        assert_eq!(
+            b.query_row(
+                "SELECT count(*) FROM t_test_env_profile WHERE revision=2 AND archived=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            b.query_row(
+                "SELECT profile_id FROM t_test_env_run WHERE id='r'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            ids[1]
+        );
+        drop((a, b));
+        std::fs::remove_file(path).unwrap();
     }
 }

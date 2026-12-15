@@ -8,9 +8,10 @@ use super::{
     run::{self, CheckStatus, ResourceIntent, RunCheck, Snapshot, SnapshotConnector},
     scan, TestEnvError,
 };
+use crate::cmd_module::tfs_module;
 use crate::workspace::{self, Scope};
 use reqwest::Url;
-use rmcp::{model::JsonObject, schemars};
+use rmcp::schemars;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,7 +23,6 @@ use std::{
     time::Duration,
 };
 use tauri::AppHandle;
-use tokio::sync::Mutex;
 
 const FILE_LIMIT: u64 = 16 * 1024 * 1024;
 const SHORT: Duration = Duration::from_secs(10);
@@ -37,13 +37,19 @@ pub struct CheckRequest {
     pub(super) web_client_mode: Option<WebMode>,
     pub(super) web_account_alias: Option<String>,
     pub(super) pda_account_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) web_auto_login: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) web_backend_source: Option<BackendSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pda_backend_source: Option<BackendSource>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckSummary {
     profile_id: String,
-    revision: i64,
+    pub(super) revision: i64,
     components: Vec<Component>,
     pub(super) checks: Vec<RunCheck>,
     pub(super) can_start: bool,
@@ -76,7 +82,6 @@ pub(super) struct Plan {
     pub hosts: Vec<Host>,
     pub msbuild: Option<String>,
     pub pda: Option<super::pda::PdaPlan>,
-    pub pda_tfs: Option<TfsWorkspace>,
     pub pda_external: Option<ExternalApi>,
     pub web_login: Option<Login>,
     pub pda_login: Option<Login>,
@@ -85,7 +90,6 @@ pub(super) struct Plan {
     pub build_scopes: Vec<Scope>,
     pub(super) databases: Vec<VerifiedDatabase>,
     pub external: Option<ExternalApi>,
-    pub tfs: Option<TfsWorkspace>,
 }
 
 pub(super) struct Host {
@@ -187,12 +191,6 @@ pub(super) struct VerifiedDatabase {
     aliases: BTreeSet<String>,
 }
 
-pub(super) struct TfsWorkspace {
-    pub root: PathBuf,
-    pub connector: SnapshotConnector,
-    session: Mutex<Session>,
-}
-
 fn failure(code: &str, message: &str) -> TestEnvError {
     TestEnvError::new(code, message)
 }
@@ -281,7 +279,6 @@ pub(super) fn inspect(
                     | "ConnectorUnavailable"
                     | "LicenseBaselineNotClean" => Some("database"),
                     "MissingDependency" | "LocalApiVsUnverified" => Some("web.backend"),
-                    "TfsOwnershipUnverified" => Some("tfsConnectorId"),
                     _ => None,
                 };
                 summary
@@ -306,7 +303,6 @@ fn prepare(
     let mut runtime_scopes = Vec::new();
     let mut hosts = Vec::new();
     let mut msbuild_path = None;
-    let mut tfs = None;
     if snapshot.components.iter().any(|c| *c != Component::PDA) {
         let csharp = config
             .csharp
@@ -383,7 +379,6 @@ fn prepare(
             return Err(e);
         }
         msbuild_path = Some(msbuild);
-        tfs = check_tfs(root, &hosts, snapshot, config.tfs_connector_id.as_deref())?;
     }
     let mut external = None;
     let backend_url = if let Some(web) = config
@@ -429,7 +424,6 @@ fn prepare(
     };
 
     let mut pda_external = None;
-    let mut pda_tfs = None;
     let pda = if let Some(client) = &config.pda {
         let root = Path::new(&client.root);
         check_pda_scope(db, root, own_run)?;
@@ -479,12 +473,7 @@ fn prepare(
             path: format!("component:PDA|{path}"),
             access: "write".into(),
         });
-        pda_tfs = pda_workspace(
-            &canonical,
-            &plan.files(),
-            snapshot,
-            config.tfs_connector_id.as_deref(),
-        )?;
+        pda_workspace(&canonical, &plan.files())?;
         let host_ports = hosts
             .iter()
             .flat_map(|h| h.endpoints.iter())
@@ -509,8 +498,8 @@ fn prepare(
     } else {
         None
     };
-    let mut login_for = |component, name: &str, field: &str| -> Result<Option<Login>> {
-        let Some(mut login) = config.login(component)? else {
+    let mut login_for = |component, field: &str| -> Result<Option<Login>> {
+        let Some(login) = config.login(component)? else {
             return Ok(None);
         };
         if !snapshot.credential_refs.contains(&login.credential_ref)
@@ -528,52 +517,10 @@ fn prepare(
             ));
             return Err(e);
         }
-        let browser_field = if component == Component::PDA {
-            "pda.browser"
-        } else {
-            "web.browser"
-        };
-        login.browser = super::browser::resolve(&login.browser).inspect_err(|e| {
-            checks.push(result_check(
-                Some(component),
-                "Browser",
-                Some(browser_field),
-                Err(e.clone()),
-            ))
-        })?;
-        let reserved: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM t_test_env_resource WHERE resource_key='browser'
-             AND phase NOT IN ('Released','Detached') AND (?1 IS NULL OR run_id<>?1)
-             AND json_extract(intent_json,'$.browserId')=?2)",
-            rusqlite::params![own_run, login.browser],
-            |r| r.get(0),
-        )?;
-        if reserved
-            || resources
-                .iter()
-                .any(|r| r.component.ends_with("Browser") && r.endpoint == login.browser)
-        {
-            let e = run::error("ResourceBusy");
-            checks.push(result_check(
-                Some(component),
-                "Browser",
-                Some(browser_field),
-                Err(e.clone()),
-            ));
-            return Err(e);
-        }
-        resources.push(ResourceIntent {
-            component: name.into(),
-            solution_path: None,
-            project_path: None,
-            endpoint: login.browser.clone(),
-            ports: vec![],
-            external: false,
-        });
         Ok(Some(login))
     };
-    let web_login = login_for(Component::WebClient, "WebBrowser", "web.account")?;
-    let pda_login = login_for(Component::PDA, "PdaBrowser", "pda.accounts")?;
+    let web_login = login_for(Component::WebClient, "web.account")?;
+    let pda_login = login_for(Component::PDA, "pda.accounts")?;
     if web_login.is_some()
         && backend_url
             .as_ref()
@@ -586,7 +533,7 @@ fn prepare(
         checks.push(result_check(
             Some(Component::WebClient),
             "Identity",
-            Some("web.autoLogin"),
+            Some("web.backend"),
             Err(e.clone()),
         ));
         return Err(e);
@@ -790,20 +737,16 @@ fn prepare(
     for database in &mut databases {
         checks.push(database.sample(true)?);
     }
-    if tfs.is_some() || pda_tfs.is_some() {
-        checks.push(result_check(
-            None,
-            "TfsWorkspace",
-            Some("tfsConnectorId"),
-            Ok("已核对 TFVC 工作区状态及逐文件检查能力".into()),
-        ));
+    if web_login.is_some() || pda_login.is_some() {
+        super::browser::check_available().inspect_err(|e| {
+            checks.push(result_check(None, "Browser", None, Err(e.clone())));
+        })?;
     }
     Ok(Plan {
         hosts,
         msbuild: msbuild_path,
         pda,
         pda_external,
-        pda_tfs,
         web_login,
         pda_login,
         resources,
@@ -811,7 +754,6 @@ fn prepare(
         build_scopes,
         databases,
         external,
-        tfs,
     })
 }
 
@@ -907,120 +849,228 @@ fn check_pda_scope(db: &Connection, root: &Path, own_run: Option<&str>) -> Resul
     Ok(())
 }
 
-fn pda_workspace(
-    root: &Path,
-    files: &[PathBuf],
-    snapshot: &Snapshot,
-    configured: Option<&str>,
-) -> Result<Option<TfsWorkspace>> {
-    let tfvc = root
-        .ancestors()
-        .any(|dir| dir.join("$tf").is_dir() || dir.join(".tf").is_dir());
-    let other_vcs = root
-        .ancestors()
-        .any(|dir| dir.join(".svn").is_dir() || dir.join(".git").exists());
-    if tfvc && other_vcs {
-        return Err(tfs_unverified());
-    }
-    let workspace = if tfvc || (!other_vcs && configured.is_some()) {
-        Some(check_tfs(root, &[], snapshot, configured)?.ok_or_else(tfs_unverified)?)
-    } else {
-        None
-    };
-    let pending = workspace.as_ref().map(TfsWorkspace::status).transpose()?;
+fn pda_workspace(root: &Path, files: &[PathBuf]) -> Result<()> {
     for file in files {
         let file = dunce::canonicalize(file).map_err(|_| run::error("WorkspaceScopeUnverified"))?;
         if !file.starts_with(root) || workspace::physical_key(&file, true).is_err() {
             return Err(run::error("WorkspaceScopeUnverified"));
         }
-        if let Some(status) = &pending {
-            if pending_change(status, &file)?.is_some_and(|change| change != "edit") {
-                return Err(tfs_unverified());
-            }
-        } else {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&file)
-                .map_err(|_| {
-                    failure(
-                        "WorkspaceScopeUnverified",
-                        "PDA 文件不可写，请核对工作区映射和文件属性",
-                    )
-                })?;
-        }
     }
-    Ok(workspace)
+    Ok(())
 }
 
 fn tfs_unverified() -> TestEnvError {
     failure(
         "TfsOwnershipUnverified",
-        "无法通过 TFS MCP 核对工作区映射或文件签出状态",
+        "无法确认待修改文件的本机 TFVC 映射或签出状态，请核对 TFS 管理中的 TF.exe 路径和工作区",
     )
 }
 
-fn check_tfs(
-    root: &Path,
-    hosts: &[Host],
-    snapshot: &Snapshot,
-    configured: Option<&str>,
-) -> Result<Option<TfsWorkspace>> {
-    let bound = hosts.iter().any(|host| {
-        read_file(&host.solution).is_ok_and(|bytes| {
-            String::from_utf8_lossy(&bytes).contains("GlobalSection(TeamFoundationVersionControl)")
-        }) || host.project.with_extension("csproj.vspscc").is_file()
-    });
-    if configured.is_none() && !bound {
-        return Ok(None);
-    }
-    let connector = configured
-        .and_then(|id| snapshot.connectors.iter().find(|entry| entry.item.id == id))
-        .ok_or_else(tfs_unverified)?;
-    let session = tauri::async_runtime::block_on(Session::open(connector))?;
-    for tool in ["tfs_status", "tfs_history", "tfs_diff", "tfs_checkout"] {
-        session.tool(tool)?;
-    }
-    let tfs = TfsWorkspace {
-        root: root.to_owned(),
-        connector: connector.clone(),
-        session: Mutex::new(session),
-    };
-    tfs.status()?;
-    Ok(Some(tfs))
+#[derive(PartialEq, Debug)]
+enum FileState {
+    Untracked,
+    Edited,
+    Clean,
 }
 
-impl TfsWorkspace {
-    fn call_text(&self, name: &'static str, args: JsonObject) -> Result<String> {
-        tauri::async_runtime::block_on(async {
-            self.session
-                .lock()
-                .await
-                .call_tfs_text(&self.connector, name, args)
-                .await
-        })
+// Do not guess from the read-only bit. Only accept an explicit result for this exact file.
+fn tf_file_state(output: &str, file: &Path, server: &str) -> Result<FileState> {
+    let path = file_label(file)?;
+    let text = output.trim();
+    if [
+        format!("没有任何项与 {path} 匹配"),
+        format!("No items match {path}"),
+    ]
+    .iter()
+    .any(|s| text.trim_end_matches(['.', '。']).eq_ignore_ascii_case(s))
+    {
+        return Ok(FileState::Untracked);
     }
-
-    fn status(&self) -> Result<Vec<(String, PathBuf)>> {
-        let args = serde_json::Map::from_iter([(
-            "workingDirectory".into(),
-            file_label(&self.root)?.into(),
-        )]);
-        let output = self.call_text("tfs_status", args)?;
-        parse_tfs_status(&output)
+    let mut local = None;
+    let mut change = None;
+    let mut mapped = false;
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once([':', '：']) else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim() {
+            "本地路径" | "Local path" => {
+                if local.replace(value).is_some() {
+                    return Err(tfs_unverified());
+                }
+            }
+            "服务器路径" | "Server path" => {
+                if !value.eq_ignore_ascii_case(server) {
+                    return Err(tfs_unverified());
+                }
+                mapped = true;
+            }
+            "更改" | "Change" => {
+                if change.replace(value).is_some() {
+                    return Err(tfs_unverified());
+                }
+            }
+            _ => {}
+        }
     }
+    if !mapped
+        || !local.is_some_and(|p| tfs_module::path_cmp_key(p) == tfs_module::path_cmp_key(&path))
+    {
+        return Err(tfs_unverified());
+    }
+    match change.map(str::to_ascii_lowercase).as_deref() {
+        Some("编辑" | "edit") => Ok(FileState::Edited),
+        Some("无" | "none") => Ok(FileState::Clean),
+        _ => Err(tfs_unverified()),
+    }
+}
 
-    pub fn checkout(&self, db: &mut Connection, id: &str, file: &Path) -> Result<()> {
-        let relative = file
-            .strip_prefix(&self.root)
-            .map_err(|_| tfs_unverified())?;
-        let args = serde_json::Map::from_iter([
-            ("workingDirectory".into(), file_label(&self.root)?.into()),
-            ("filePath".into(), file_label(relative)?.into()),
-        ]);
-        if let Some(change) = pending_change(&self.status()?, file)? {
-            if change != "edit" {
+fn tf_command(tool: &Path, verb: &str, target: &Path) -> Result<String> {
+    use std::{
+        io::Read,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        thread,
+        time::Instant,
+    };
+    let mut child = Command::new(tool)
+        .arg(verb)
+        .arg(target)
+        .arg("/noprompt")
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| tfs_unverified())?;
+    let stdout = child.stdout.take().ok_or_else(tfs_unverified)?;
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.take(65537).read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Err(tfs_unverified()),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(30)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(tfs_unverified());
             }
+        }
+    }
+    let bytes = reader
+        .join()
+        .map_err(|_| tfs_unverified())?
+        .map_err(|_| tfs_unverified())?;
+    if bytes.len() > 65536 {
+        return Err(tfs_unverified());
+    }
+    Ok(tfs_module::decode_tf_output(&bytes))
+}
+
+fn local_tf_tool(db: &Connection, file: &Path, host: Option<&Host>) -> Result<Option<PathBuf>> {
+    let mut tfvc = false;
+    for dir in file.ancestors().skip(1) {
+        if dir.join("$tf").is_dir() || dir.join(".tf").is_dir() {
+            tfvc = true;
+            break;
+        }
+        if dir.join(".git").exists() || dir.join(".svn").is_dir() {
+            return Ok(None);
+        }
+    }
+    let mut matched = None;
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='t_team_foundation_server')", [], |row| row.get::<_, bool>(0))? {
+        let mut query = db.prepare("SELECT tfs_local_path,tfvc_path FROM t_team_foundation_server WHERE tfs_local_path IS NOT NULL")?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (root, tool) = row?;
+            let key = tfs_module::path_cmp_key(&root);
+            if !key.is_empty()
+                && file.ancestors().skip(1).any(|dir| {
+                    dir.to_str()
+                        .is_some_and(|p| tfs_module::path_cmp_key(p) == key)
+                })
+                && matched
+                    .as_ref()
+                    .is_none_or(|(length, _)| key.len() > *length)
+            {
+                matched = Some((key.len(), tool));
+            }
+        }
+    }
+    if matched.is_none() && !tfvc {
+        let Some(host) = host else { return Ok(None) };
+        if !host.project.with_extension("csproj.vspscc").is_file()
+            && !String::from_utf8_lossy(&read_file(&host.solution)?)
+                .contains("GlobalSection(TeamFoundationVersionControl)")
+        {
+            return Ok(None);
+        }
+    }
+    let tool = matched
+        .and_then(|(_, p)| p)
+        .map(PathBuf::from)
+        .filter(|p| {
+            p.is_absolute()
+                && p.is_file()
+                && p.file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("tf.exe"))
+        })
+        .or_else(|| tfs_module::find_tf_exe().map(PathBuf::from))
+        .ok_or_else(tfs_unverified)?;
+    Ok(Some(tool))
+}
+
+fn local_tf_state(tool: &Path, file: &Path) -> Result<FileState> {
+    let dir = file.parent().ok_or_else(tfs_unverified)?;
+    let mapping = tfs_module::parse_workfold_output(&tf_command(tool, "workfold", dir)?)
+        .ok_or_else(tfs_unverified)?;
+    let root = dir
+        .ancestors()
+        .find(|p| {
+            p.to_str().is_some_and(|path| {
+                tfs_module::path_cmp_key(path) == tfs_module::path_cmp_key(&mapping.mapping_local)
+            })
+        })
+        .ok_or_else(tfs_unverified)?;
+    let relative = file.strip_prefix(root).map_err(|_| tfs_unverified())?;
+    let server = format!(
+        "{}/{}",
+        mapping.mapping_server.trim_end_matches('/'),
+        file_label(relative)?.replace('\\', "/")
+    );
+    tf_file_state(&tf_command(tool, "info", file)?, file, &server)
+}
+
+// Called only at a concrete mutation site. No TFS process or session during preflight.
+pub(super) fn prepare_file_edit(
+    db: &mut Connection,
+    id: &str,
+    file: &Path,
+    host: Option<&Host>,
+) -> Result<()> {
+    let file = dunce::simplified(file);
+    let Some(tool) = local_tf_tool(db, file, host)? else {
+        return Ok(());
+    };
+    run::authorize_mutation(db, id)?;
+    let key = workspace::physical_key(file, true).map_err(|_| tfs_unverified())?;
+    {
+        let tx = db.transaction()?;
+        workspace::require_test_write(&tx, id, &key).map_err(|_| tfs_unverified())?;
+        tx.commit()?;
+    }
+    let state = || local_tf_state(&tool, file);
+    match state()? {
+        FileState::Untracked => return Ok(()),
+        FileState::Edited => {
             run::append(
                 db,
                 id,
@@ -1030,106 +1080,30 @@ impl TfsWorkspace {
             )?;
             return Ok(());
         }
-        let mut history = args.clone();
-        history.insert("maxCount".into(), 1.into());
-        let history = self.call_text("tfs_history", history)?;
-        let history = history.trim();
-        if history == "错误 [UNKNOWN]: 获取历史记录失败: Not Found"
-            || history
-                .strip_prefix("错误 [UNKNOWN]: 获取历史记录失败: 服务器上不存在项 $/")
-                .is_some_and(|item| item.ends_with("，或您不具有访问此项的权限。"))
-        {
-            let difference = self.call_text("tfs_diff", args)?;
-            let reported = reported_untracked_file(&difference).ok_or_else(tfs_unverified)?;
-            let actual = workspace::physical_key(file, true).map_err(|_| tfs_unverified())?;
-            if workspace::physical_key(reported, true).ok().as_deref() != Some(actual.as_str()) {
-                return Err(tfs_unverified());
-            }
-            run::append(db, id, "Checkout", "UntrackedVerified", &file_label(file)?)?;
-            return Ok(());
-        }
-        if !history
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .all(|line| {
-                line.split_whitespace()
-                    .next()
-                    .is_some_and(|id| id.parse::<u64>().is_ok())
-            })
-            || history.trim().is_empty()
-        {
-            return Err(tfs_unverified());
-        }
-        let before = mutation::snapshot_file(file)?.map(|(bytes, _)| mutation::hash(&bytes));
-        {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            run::authorize_mutation(&tx, id)?;
-            let key = workspace::physical_key(file, true).map_err(|_| tfs_unverified())?;
-            workspace::require_test_write(&tx, id, &key).map_err(|_| tfs_unverified())?;
-            run::append(
-                &tx,
-                id,
-                "Checkout",
-                "CheckoutDispatched",
-                &file_label(file)?,
-            )?;
-            tx.commit()?;
-        }
-        let reply = self.call_text("tfs_checkout", args);
-        let pending = pending_change(&self.status()?, file)?;
-        if pending.as_deref() != Some("edit") {
-            return Err(reply.err().unwrap_or_else(tfs_unverified));
-        }
-        let after = mutation::snapshot_file(file)?.map(|(bytes, _)| mutation::hash(&bytes));
-        if after != before {
-            return Err(tfs_unverified());
-        }
-        run::append(db, id, "Checkout", "PendingEditCreated", &file_label(file)?)?;
-        Ok(())
+        FileState::Clean => {}
     }
-}
-
-fn reported_untracked_file(response: &str) -> Option<&Path> {
-    let path = response
-        .trim()
-        .strip_prefix("错误 [UNKNOWN]: 未在源代码管理中找到文件 ")?
-        .strip_suffix('。')?;
-    let path = Path::new(path);
-    path.is_absolute().then_some(path)
-}
-
-fn parse_tfs_status(text: &str) -> Result<Vec<(String, PathBuf)>> {
-    let mut lines = text.trim().lines();
-    let header = lines.next().ok_or_else(tfs_unverified)?;
-    if header == "没有挂起的更改。" || header == "No pending changes." {
-        return Ok(Vec::new());
+    let before = mutation::snapshot_file(file)?.ok_or_else(tfs_unverified)?;
+    {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        run::authorize_mutation(&tx, id)?;
+        workspace::require_test_write(&tx, id, &key).map_err(|_| tfs_unverified())?;
+        run::append(
+            &tx,
+            id,
+            "Checkout",
+            "CheckoutDispatched",
+            &file_label(file)?,
+        )?;
+        tx.commit()?;
     }
-    let valid_header = header.starts_with("工作区 ") && header.contains("挂起");
-    if !valid_header {
+    tf_command(&tool, "checkout", file)?;
+    if state()? != FileState::Edited
+        || mutation::snapshot_file(file)?.is_none_or(|(bytes, _)| bytes != before.0)
+    {
         return Err(tfs_unverified());
     }
-    lines
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let (change, path) = line
-                .trim()
-                .split_once(char::is_whitespace)
-                .ok_or_else(tfs_unverified)?;
-            let path = PathBuf::from(path.trim());
-            if !path.is_absolute() {
-                return Err(tfs_unverified());
-            }
-            Ok((change.into(), path))
-        })
-        .collect()
-}
-
-fn pending_change(status: &[(String, PathBuf)], file: &Path) -> Result<Option<String>> {
-    let key = workspace::physical_key(file, true).map_err(|_| tfs_unverified())?;
-    Ok(status
-        .iter()
-        .find(|(_, path)| workspace::physical_key(path, true).is_ok_and(|p| p == key))
-        .map(|(change, _)| change.clone()))
+    run::append(db, id, "Checkout", "PendingEditCreated", &file_label(file)?)?;
+    Ok(())
 }
 
 fn check_read(db: &Connection, path: &Path, own_run: Option<&str>) -> Result<()> {
@@ -1365,7 +1339,7 @@ fn resolve_host(
         .unwrap_or("http://localhost:5000");
     let endpoints = local_endpoints(urls)?;
     let probe = host.probe.clone().unwrap_or(HostProbe {
-        path: "/".into(),
+        path: if web { "/Account/Login" } else { "/" }.into(),
         status: 200,
         marker: web.then(|| "type=\"password\"".into()),
     });
@@ -1434,7 +1408,7 @@ fn local_endpoints(value: &str) -> Result<Vec<Url>> {
     Ok(endpoints)
 }
 
-fn local(url: &Url) -> bool {
+pub(super) fn local(url: &Url) -> bool {
     url.host_str() == Some("localhost")
         || url.host_str().is_some_and(|host| {
             host.trim_matches(['[', ']'])
@@ -1552,7 +1526,7 @@ fn after_string(bytes: &[u8], first_quote: usize) -> Result<usize> {
     Err(bad_config())
 }
 
-fn parse_config(bytes: &[u8]) -> Result<Value> {
+pub(super) fn parse_config(bytes: &[u8]) -> Result<Value> {
     let clean = jsonc(bytes)?;
     let value = serde_json::from_slice(&clean).map_err(|_| bad_config())?;
     let mut objects = Vec::new();
@@ -1752,23 +1726,35 @@ pub(super) fn edit_launch_probe(
             .collect::<Vec<_>>(),
     ));
     env.extend(additions);
-    if disable_hot_reload {
-        let settings = expected["profiles"][profile_name]
-            .as_object_mut()
-            .ok_or_else(bad_config)?;
-        let configured = settings
-            .keys()
-            .find(|key| key.eq_ignore_ascii_case("hotReloadEnabled"))
-            .cloned();
-        if let Some(key) = configured {
-            let value = object_member(&clean, profile.start, &key)?.ok_or_else(bad_config)?;
-            edits.push((value, b"false".to_vec()));
-            settings.insert(key, Value::Bool(false));
-        } else {
-            let index = profile.start + 1;
-            edits.push((index..index, br#""hotReloadEnabled":false,"#.to_vec()));
-            settings.insert("hotReloadEnabled".into(), Value::Bool(false));
+    // Prevent VS from opening the default browser with an unrelated login.
+    // This edit is covered by the same rollback as the startup hook.
+    let settings = expected["profiles"][profile_name]
+        .as_object_mut()
+        .ok_or_else(bad_config)?;
+    let mut insert = Vec::new();
+    for key in ["launchBrowser", "hotReloadEnabled"] {
+        if key == "hotReloadEnabled" && !disable_hot_reload {
+            continue;
         }
+        let mut names = settings
+            .keys()
+            .filter(|name| name.eq_ignore_ascii_case(key));
+        let configured = names.next().cloned();
+        if names.next().is_some() {
+            return Err(bad_config());
+        }
+        if let Some(name) = configured {
+            let value = object_member(&clean, profile.start, &name)?.ok_or_else(bad_config)?;
+            edits.push((value, b"false".to_vec()));
+            settings.insert(name, Value::Bool(false));
+        } else {
+            insert.extend_from_slice(format!(r#""{key}":false,"#).as_bytes());
+            settings.insert(key.into(), Value::Bool(false));
+        }
+    }
+    if !insert.is_empty() {
+        let index = profile.start + 1;
+        edits.push((index..index, insert));
     }
     let mut edited = original.to_vec();
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
@@ -1875,7 +1861,11 @@ fn edit_web_config(bytes: &[u8], mode: WebMode, endpoint: Option<&Url>) -> Resul
     Ok(Some(edited))
 }
 
-fn collect_sql(document: &Value, component: &str, all: &mut Vec<(String, String)>) -> Result<()> {
+fn collect_sql(
+    document: &Value,
+    component: &str,
+    all: &mut Vec<(String, String, bool)>,
+) -> Result<()> {
     let connections = document
         .get("ConnectionStrings@Section")
         .and_then(Value::as_object)
@@ -1898,20 +1888,29 @@ fn collect_sql(document: &Value, component: &str, all: &mut Vec<(String, String)
             .get("ProviderName")
             .and_then(Value::as_str)
             .ok_or_else(unverified)?;
-        if !["System.Data.SqlClient", "Microsoft.Data.SqlClient"]
-            .iter()
-            .any(|known| provider.eq_ignore_ascii_case(known))
+        let oracle = [
+            "Oracle.ManagedDataAccess.Client",
+            "Oracle.DataAccess.Client",
+            "System.Data.OracleClient",
+            "Oracle",
+        ]
+        .iter()
+        .any(|known| provider.trim().eq_ignore_ascii_case(known));
+        if !oracle
+            && !["System.Data.SqlClient", "Microsoft.Data.SqlClient"]
+                .iter()
+                .any(|known| provider.trim().eq_ignore_ascii_case(known))
         {
             return Err(failure(
                 "UnsupportedDatabaseType",
-                &format!("连接别名 {name} 的数据库类型未受支持"),
+                &format!("连接别名 {component}/{name} 的数据库驱动未受支持"),
             ));
         }
         let connection = item
             .get("ConnectionString")
             .and_then(Value::as_str)
             .ok_or_else(unverified)?;
-        all.push((format!("{component}/{name}"), connection.into()));
+        all.push((format!("{component}/{name}"), connection.into(), oracle));
     }
     if aliases.is_empty() {
         return Err(unverified());
@@ -1923,37 +1922,37 @@ fn verify_databases(
     app: &AppHandle,
     snapshot: &Snapshot,
     database: Option<&Database>,
-    bindings: &[(String, String)],
+    bindings: &[(String, String, bool)],
 ) -> Result<Vec<VerifiedDatabase>> {
     let target = database
         .filter(|db| db.environment == DatabaseEnvironment::Test)
         .ok_or_else(unverified)?;
-    if !["SQL Server", "SqlServer"]
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(&target.database_type))
-    {
-        return Err(run::error("UnsupportedDatabaseType"));
-    }
+    let oracle: Vec<_> = bindings.iter().map(|entry| entry.2).collect();
     let strings = bindings
         .iter()
-        .map(|(_, connection)| connection)
+        .map(|(_, connection, _)| connection)
         .collect::<Vec<_>>();
     let reply: SqlReply = if strings.is_empty() {
         SqlReply { bindings: vec![] }
     } else {
-        helper::call(app, "parseSql", &json!({"connections":strings}), SHORT)?
+        helper::call(
+            app,
+            "parseSql",
+            &json!({"connections":strings, "oracle":oracle}),
+            SHORT,
+        )?
     };
     if reply.bindings.len() != bindings.len() || bindings.is_empty() {
         return Err(unverified());
     }
-    let mut groups = BTreeMap::<(&str, &str), Vec<(&str, Option<SqlBinding>)>>::new();
-    for ((alias, _), binding) in bindings.iter().zip(reply.bindings) {
-        if binding.is_none() {
-            return Err(failure(
+    let mut groups = BTreeMap::<(&str, &str), Vec<(&str, SqlBinding, bool, Option<&str>)>>::new();
+    for ((alias, _, oracle), binding) in bindings.iter().zip(reply.bindings) {
+        let binding = binding.ok_or_else(|| {
+            failure(
                 "DatabaseIdentityUnverified",
                 &format!("无法解析数据库连接别名 {alias}"),
-            ));
-        }
+            )
+        })?;
         let mut matches = target
             .alias_targets
             .iter()
@@ -1970,10 +1969,14 @@ fn verify_databases(
         if connector.is_empty() || project.trim().is_empty() {
             return Err(unverified());
         }
+        let saved_type = match mapping {
+            Some(entry) => entry.database_type.as_deref(),
+            None => Some(target.database_type.as_str()),
+        };
         groups
             .entry((connector, project))
             .or_default()
-            .push((alias, binding));
+            .push((alias, binding, *oracle, saved_type));
     }
     if groups.len() > 8 {
         return Err(unverified());
@@ -1986,27 +1989,37 @@ fn verify_databases(
             .iter()
             .find(|c| c.item.id == id)
             .ok_or_else(|| run::error("ConnectorUnavailable"))?;
-        let (session, identity) = tauri::async_runtime::block_on(async {
+        let (session, identity, database_type) = tauri::async_runtime::block_on(async {
             let mut session = Session::open(connector).await?;
+            let projects = session.projects().await?;
+            let actual = projects
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(project))
+                .ok_or_else(|| {
+                    failure(
+                        "DatabaseIdentityUnverified",
+                        &format!("MCP 未列出测试项目 {project}，请重新选择数据库项目"),
+                    )
+                })?;
+            for (alias, _, oracle, saved_type) in &group {
+                verify_provider(alias, *oracle, *saved_type, &actual.database_type)?;
+            }
             let identity = session
                 .query(
                     connector,
                     project,
                     "测试",
-                    &target.database_type,
+                    &actual.database_type,
                     false,
                     None,
                 )
                 .await?
                 .identity;
-            Ok::<_, TestEnvError>((session, identity))
+            Ok::<_, TestEnvError>((session, identity, actual.database_type.clone()))
         })?;
         let mut aliases = BTreeSet::new();
-        for (alias, binding) in group {
-            if binding
-                .as_ref()
-                .is_none_or(|binding| binding_matches(binding, &identity))
-            {
+        for (alias, binding, _, _) in group {
+            if binding_matches(&binding, &identity) {
                 aliases.insert(alias.into());
             } else {
                 unconfirmed.push(format!(
@@ -2019,6 +2032,7 @@ fn verify_databases(
             target: Database {
                 connector_id: id.into(),
                 project: project.into(),
+                database_type,
                 ..target.clone()
             },
             connector: connector.clone(),
@@ -2036,6 +2050,22 @@ fn verify_databases(
     Ok(databases)
 }
 
+fn verify_provider(alias: &str, oracle: bool, saved: Option<&str>, actual: &str) -> Result<()> {
+    let expected = if oracle { "Oracle" } else { "SqlServer" };
+    if !actual.eq_ignore_ascii_case(expected)
+        || saved
+            .is_some_and(|ty| !ty.is_empty() && !ty.replace(' ', "").eq_ignore_ascii_case(actual))
+    {
+        return Err(failure(
+            "UnsupportedDatabaseType",
+            &format!(
+                "{alias} 的本机驱动为 {expected}，请核对 MCP 数据库类型 {actual} 及已保存的映射"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn binding_matches(binding: &SqlBinding, identity: &DatabaseIdentity) -> bool {
     if !binding
         .database
@@ -2045,6 +2075,22 @@ fn binding_matches(binding: &SqlBinding, identity: &DatabaseIdentity) -> bool {
         return false;
     }
     let data = binding.data_source.trim();
+    if let Some(expected) = &identity.oracle_source_hash {
+        use sha2::{Digest, Sha256};
+        let data = data.strip_prefix("//").unwrap_or(data);
+        if data.is_empty() || !data.is_ascii() || (!data.starts_with('(') && !data.contains('/')) {
+            return false;
+        }
+        let normalized = if data.starts_with('(') {
+            data.split_whitespace().collect::<String>()
+        } else {
+            data.to_owned()
+        };
+        return format!(
+            "{:X}",
+            Sha256::digest(normalized.to_ascii_uppercase().as_bytes())
+        ) == *expected;
+    }
     let data = if data
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tcp:"))
@@ -2115,7 +2161,8 @@ impl VerifiedDatabase {
     }
 
     pub fn sample(&mut self, baseline: bool) -> Result<RunCheck> {
-        let count_license = !is_hangfire_store(&self.identity.database, &self.aliases);
+        let count_license = self.identity.oracle_source_hash.is_some()
+            || !is_hangfire_store(&self.identity.database, &self.aliases);
         if baseline && !count_license {
             return Ok(self.hangfire_identity_check());
         }
@@ -2259,7 +2306,7 @@ fn backend_database<'a>(
         .ok_or_else(unverified)
 }
 
-fn execute_endpoint(raw: &str) -> Result<Url> {
+pub(super) fn execute_endpoint(raw: &str) -> Result<Url> {
     let mut url = Url::parse(&config_profile::public_endpoint(raw)?).map_err(|_| unverified())?;
     if url.path() != "/" && !url.path().eq_ignore_ascii_case(EXECUTE_PATH) {
         return Err(unverified());
@@ -2476,6 +2523,8 @@ impl Plan {
                     db.target.project,
                     db.target.environment,
                     db.identity.instance,
+                    db.identity.oracle_source_hash,
+                    db.target.database_type,
                     db.identity.database,
                     db.identity.address,
                     db.identity.port,
@@ -2484,8 +2533,7 @@ impl Plan {
             })
             .collect::<Vec<_>>();
         json!({"pda":self.pda.as_ref().map(|p|p.signature()),"pdaLogin":self.pda_login,"webLogin":self.web_login,
-            "webBackend":self.external.as_ref().map(external),"pdaBackend":self.pda_external.as_ref().map(external),"databases":databases,
-            "pdaTfs":self.pda_tfs.as_ref().map(|tfs|(&tfs.root,&tfs.connector.item.id,tfs.connector.item.version))})
+            "webBackend":self.external.as_ref().map(external),"pdaBackend":self.pda_external.as_ref().map(external),"databases":databases})
     }
 
     pub(super) fn verify_external(&self, app: &AppHandle) -> Result<()> {
@@ -2516,13 +2564,32 @@ pub(super) async fn http_get(
     status: u16,
     read_body: bool,
 ) -> Result<Vec<u8>> {
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| run::error("HostProbeFailed"))?;
+    let mut response = client.get(url).send().await.map_err(|err| {
+        if err.is_redirect() {
+            failure(
+                "HostRedirectRejected",
+                "探测遇到跨源、无效或过多的重定向，已拒绝继续",
+            )
+        } else if err.is_timeout() {
+            failure(
+                "HostProbeFailed",
+                "等待宿主响应超时，请检查 WebClient 的 Error.log 和数据库响应时间",
+            )
+        } else {
+            failure(
+                "HostProbeFailed",
+                "无法连接到本机宿主，请检查监听端口和调试输出",
+            )
+        }
+    })?;
     if response.status().as_u16() != status {
-        return Err(run::error("HostProbeFailed"));
+        return Err(failure(
+            "HostProbeFailed",
+            &format!(
+                "宿主返回 HTTP {}，预期 HTTP {status}",
+                response.status().as_u16()
+            ),
+        ));
     }
     if !read_body {
         return Ok(Vec::new());
@@ -2534,7 +2601,10 @@ pub(super) async fn http_get(
         .map_err(|_| run::error("HostProbeFailed"))?
     {
         if bytes.len() + chunk.len() > 1024 * 1024 {
-            return Err(run::error("HostProbeFailed"));
+            return Err(failure(
+                "HostProbeFailed",
+                "探测页超过 1 MiB，无法确认登录表单",
+            ));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -2636,7 +2706,7 @@ mod tests {
             target:serde_json::from_value(json!({"connectorId":name,"project":name,"environment":"测试","databaseType":"SqlServer"})).unwrap(),
             connector:serde_json::from_value(json!({"id":name,"version":1,"kind":"database","transport":"http","endpoint":"https://example.invalid","hasCredential":false})).unwrap(),
             session:None,
-            identity:DatabaseIdentity{instance:"fixture".into(),database:name.into(),address:None,port:None},
+            identity:DatabaseIdentity{oracle_source_hash:None,instance:"fixture".into(),database:name.into(),address:None,port:None},
             aliases:BTreeSet::from([alias.to_string()]),
         }
         };
@@ -2832,11 +2902,26 @@ mod tests {
             parse_config(&armed).unwrap()["profiles"]["Next"]
         );
         assert_eq!(result["other"], 1);
+        assert_eq!(result["profiles"]["Next"]["launchBrowser"], false);
         assert!(isolate_launch_profile(
             br#"{"profiles":{"A":{"commandName":"Project"},"a":{}}}"#.to_vec(),
             "A"
         )
         .is_err());
+    }
+
+    #[test]
+    fn visible_browser_suppresses_only_selected_launch_and_keeps_jsonc() {
+        let original=br#"{"profiles":{"Web":{"commandName":"Project",
+            // preserve this
+            "LaunchBrowser":true,"environmentVariables":{"A":"b"}},"Other":{"launchBrowser":true}}}"#;
+        let armed = edit_launch_probe(original, "Web", "hook", "target", "spec", false).unwrap();
+        let result = parse_config(&armed).unwrap();
+        assert_eq!(result["profiles"]["Web"]["LaunchBrowser"], false);
+        assert_eq!(result["profiles"]["Other"]["launchBrowser"], true);
+        assert!(String::from_utf8(armed)
+            .unwrap()
+            .contains("// preserve this"));
     }
 
     #[test]
@@ -2953,20 +3038,110 @@ mod tests {
     }
 
     #[test]
-    fn phase3_tfs_diff_requires_an_explicit_untracked_local_path() {
-        let path = r"C:\Fixture\bin\appsettings.json";
-        assert_eq!(
-            reported_untracked_file(&format!(
-                "错误 [UNKNOWN]: 未在源代码管理中找到文件 {path}。"
-            )),
-            Some(Path::new(path)),
+    fn local_tf_requires_exact_file_and_known_change() {
+        let path = Path::new(r"C:\Fixture\settings.json");
+        let server = "$/Demo/settings.json";
+        let state = |msg: &str| tf_file_state(msg, path, server);
+        let text = format!(
+            "本地路径 : {}\n服务器路径: {server}\n更改 : 编辑",
+            path.display()
         );
-        assert!(reported_untracked_file(
-            "错误 [UNKNOWN]: 未在源代码管理中找到文件 bin/appsettings.json。"
+        assert_eq!(state(&text).unwrap(), FileState::Edited);
+        assert_eq!(
+            state(&text.replace("编辑", "无")).unwrap(),
+            FileState::Clean
+        );
+        assert!(state(&text.replace("编辑", "删除")).is_err());
+        assert!(state(&text.replace("Fixture", "Other")).is_err());
+        assert!(state(&text.replace("Demo", "Other")).is_err());
+        assert!(state("Access denied").is_err());
+        assert!(state("No items match settings.json").is_err());
+        assert_eq!(
+            state(&format!("没有任何项与 {} 匹配", path.display())).unwrap(),
+            FileState::Untracked
+        );
+        assert_eq!(
+            state(&format!(
+                "Local path: {}\nServer path: {server}\nChange: edit",
+                path.display()
+            ))
+            .unwrap(),
+            FileState::Edited
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a local TFVC mapping and explicitly supplied fixture paths"]
+    fn local_tf_read_only_fixture() {
+        let tf = PathBuf::from(std::env::var_os("SMOM_FIXTURE_TF").unwrap());
+        for (var, state) in [
+            ("SMOM_FIXTURE_EDIT", FileState::Edited),
+            ("SMOM_FIXTURE_CLEAN", FileState::Clean),
+            ("SMOM_FIXTURE_UNTRACKED", FileState::Untracked),
+        ] {
+            let file = PathBuf::from(std::env::var_os(var).unwrap());
+            assert_eq!(local_tf_state(&tf, &file).unwrap(), state);
+        }
+    }
+
+    #[test]
+    fn local_tf_skips_unmapped_and_git_workspaces() {
+        let db = Connection::open_in_memory().unwrap();
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = root.join("example.json");
+        assert!(local_tf_tool(&db, &file, None).unwrap().is_none());
+        fs::create_dir_all(root.join(".git")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE t_team_foundation_server(tfs_local_path TEXT,tfvc_path TEXT)",
         )
-        .is_none());
-        assert!(reported_untracked_file("错误 [UNKNOWN]: 获取历史记录失败: Not Found").is_none());
-        assert!(reported_untracked_file("错误 [UNKNOWN]: 没有权限。").is_none());
+        .unwrap();
+        db.execute(
+            "INSERT INTO t_team_foundation_server VALUES(?1, NULL)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(local_tf_tool(&db, &file, None).unwrap().is_none());
+        fs::remove_dir(root.join(".git")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn oracle_mixed_provider_mapping_and_source_checks() {
+        let value = json!({"ConnectionStrings@Section": {
+            "master":{"Name":"master","ProviderName":"System.Data.SqlClient","ConnectionString":"test"},
+            "job":{"Name":"job","ProviderName":"Oracle.ManagedDataAccess.Client","ConnectionString":"test"}
+        }});
+        let mut bindings = vec![];
+        collect_sql(&value, "WebClient", &mut bindings).unwrap();
+        assert!(bindings.iter().any(|x| x.0 == "WebClient/job" && x.2));
+        assert!(bindings.iter().any(|x| x.0 == "WebClient/master" && !x.2));
+        verify_provider("master", false, Some("SQL Server"), "SqlServer").unwrap();
+        verify_provider("job", true, None, "Oracle").unwrap();
+        assert!(verify_provider("job", true, Some("SqlServer"), "Oracle").is_err());
+        assert!(verify_provider("job", false, None, "Oracle").is_err());
+        let identity = DatabaseIdentity {
+            oracle_source_hash: Some(
+                "21A4103411C650AE19E1E57DBAECA81369A25BC5A0D3EC9F6FDD9D2C5A930CFF".into(),
+            ),
+            instance: "db/inst/db1/demo".into(),
+            database: "MES".into(),
+            address: None,
+            port: None,
+        };
+        let matches = |source: &str, schema: &str| {
+            binding_matches(
+                &SqlBinding {
+                    data_source: source.into(),
+                    database: schema.into(),
+                },
+                &identity,
+            )
+        };
+        assert!(matches("//db:1521/demo", "mes"));
+        assert!(!matches("db:1522/demo", "mes"));
+        assert!(!matches("db:1521/other", "mes"));
+        assert!(!matches("db:1521/demo", "other"));
+        assert!(!matches("demo", "mes"));
     }
 
     #[test]
@@ -3007,6 +3182,7 @@ mod tests {
     #[test]
     fn phase3_preflight_distinguishes_addresses_instances_and_database_aliases() {
         let identity = DatabaseIdentity {
+            oracle_source_hash: None,
             instance: "SQL-SERVER".into(),
             database: "MES_TEST".into(),
             address: Some("192.0.2.1".parse().unwrap()),
@@ -3040,7 +3216,7 @@ mod tests {
         assert_eq!(
             bindings
                 .into_iter()
-                .map(|(alias, _)| alias)
+                .map(|(alias, _, _)| alias)
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from(["WebClient/MES".into(), "WebClient/hangfire".into()])
         );

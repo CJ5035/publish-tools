@@ -72,6 +72,24 @@ pub async fn test_env_logs(app: AppHandle, request: Value) -> Result<run::LogPag
     .await
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetryLoginRequest {
+    run_id: String,
+    checked_utc: String,
+    #[serde(default)]
+    continue_web: bool,
+}
+
+#[tauri::command]
+pub async fn test_env_retry_login(app: AppHandle, request: Value) -> Result<run::RunSummary, TestEnvError> {
+    let request: RetryLoginRequest = decode(request)?;
+    background(move || {
+        let _permit = crate::shutdown::admit().map_err(super::closing)?;
+        run::retry_login(&mut app.state::<TestEnvironmentManager>().open(&app)?, &request.run_id, &request.checked_utc, request.continue_web)
+    }).await
+}
+
 #[tauri::command]
 pub async fn test_env_stop(
     app: AppHandle,
@@ -220,6 +238,15 @@ pub async fn test_env_get_profile(
     .await
 }
 
+// A new UI must never send a shared list to an older binary that ignores it.
+#[tauri::command]
+pub async fn test_env_save_project_profile(
+    app: AppHandle,
+    request: Value,
+) -> Result<ProfileDetail, TestEnvError> {
+    test_env_save_profile(app, request).await
+}
+
 #[tauri::command]
 pub async fn test_env_save_profile(
     app: AppHandle,
@@ -243,6 +270,48 @@ pub async fn test_env_archive_profile(app: AppHandle, request: Value) -> Result<
             .write(&app, |db, _| config_profile::archive(db, request))
     })
     .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TakeDraftRequest {
+    draft_id: String,
+}
+
+#[test]
+fn project_draft_request_matches_tauri_envelope() {
+    let args = serde_json::json!({"request":{"draftId":"draft-1"}});
+    let request: TakeDraftRequest = decode(args["request"].clone()).unwrap();
+    assert_eq!(request.draft_id, "draft-1");
+    assert!(decode::<TakeDraftRequest>(args).is_err());
+    assert!(decode::<TakeDraftRequest>(serde_json::json!({"draftId":"x","extra":1})).is_err());
+}
+
+#[tauri::command]
+pub fn test_env_take_project_draft(
+    window: tauri::WebviewWindow,
+    request: Value,
+) -> Result<Value, TestEnvError> {
+    if window.label() != "main" {
+        return Err(config_profile::invalid_input());
+    }
+    let TakeDraftRequest { draft_id } = decode(request)?;
+    super::mcp_handler::take_draft(&window.state::<TestEnvironmentManager>().drafts, &draft_id)
+}
+
+#[tauri::command]
+pub async fn test_env_publish_candidates(
+    app: AppHandle,
+    request: Value,
+) -> Result<Vec<scan::PublishCandidate>, TestEnvError> {
+    let filter: ProfileFilter = decode(request)?;
+    let (Some(project), Some(environment)) = (filter.project_id, filter.environment) else {
+        return Err(config_profile::invalid_input());
+    };
+    background(move || {
+        let db = app.state::<TestEnvironmentManager>().open(&app)?;
+        scan::publish_candidates(&db, project, environment)
+    }).await
 }
 
 #[tauri::command]
@@ -269,6 +338,23 @@ pub async fn test_env_scan(
         Ok(result)
     })
     .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DatabaseProjectsRequest {
+    connector_id: String,
+}
+
+#[tauri::command]
+pub async fn test_env_database_projects(app: AppHandle, request: Value) -> Result<Vec<connector::DatabaseProject>, TestEnvError> {
+    let request: DatabaseProjectsRequest = decode(request)?;
+    let snapshot = background(move || {
+        let db = app.state::<TestEnvironmentManager>().open(&app)?;
+        let (item, credential_ref) = connector::get(&db, &request.connector_id)?;
+        Ok(run::SnapshotConnector { item, credential_ref })
+    }).await?;
+    connector::list_projects(&snapshot).await
 }
 
 #[tauri::command]
@@ -362,11 +448,6 @@ pub async fn test_env_get_client_config(app: AppHandle) -> Result<Value, TestEnv
         }))
     })
     .await
-}
-
-#[tauri::command]
-pub async fn test_env_list_browsers() -> Result<Vec<super::browser::Browser>, TestEnvError> {
-    background(super::browser::list).await
 }
 
 #[derive(serde::Deserialize)]

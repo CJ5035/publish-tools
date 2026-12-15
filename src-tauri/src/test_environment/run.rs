@@ -1,4 +1,4 @@
-use super::config_profile::{self, identifier, invalid_input, Component, WebMode};
+use super::config_profile::{self, identifier, invalid_input, BackendSource, Component, WebMode};
 use super::{connector, TestEnvError};
 use chrono::{SecondsFormat, Utc};
 use rmcp::schemars;
@@ -17,6 +17,14 @@ pub struct StartRequest {
     pub(super) web_client_mode: Option<WebMode>,
     pub(super) web_account_alias: Option<String>,
     pub(super) pda_account_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) web_auto_login: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) web_backend_source: Option<BackendSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pda_backend_source: Option<BackendSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected_revision: Option<i64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -215,7 +223,9 @@ pub(super) fn error(code: &str) -> TestEnvError {
         "ComponentDriverUnavailable" => "当前版本还没有可用的组件启动驱动",
         "Interrupted" => "应用异常退出，已检查本轮占用及文件变更",
         "RestoreConflict" => "临时文件的当前状态需要人工核对",
-        "OwnershipUnknown" => "须核对宿主和 Visual Studio 的状态与归属，工作区仍由本轮占用",
+        "OwnershipUnknown" => {
+            "尚未确认进程已退出。请检查本轮 VS 是否有未保存的文档或仍在调试，处理后点「重新核对」"
+        }
         "RecoveryUnavailable" => "暂无法核对或恢复本轮工作区",
         "RunNotFound" => "运行记录不存在",
         "RequestConflict" => "此请求编号已用于不同的启动参数",
@@ -225,7 +235,12 @@ pub(super) fn error(code: &str) -> TestEnvError {
         "MissingDependency" => "使用本轮 API 时必须同时选择 WebApiHost",
         "Cancelled" => "本轮已请求停止",
         "ConnectorUnavailable" => "连接器未返回符合协议的只读结果",
-        "UnsupportedDatabaseType" => "仅支持已核验的 SQL Server 授权查询",
+        "UnsupportedDatabaseType" => {
+            "测试预检仅支持 SQL Server 和 Oracle，请核对 MCP 项目与本机数据库驱动"
+        }
+        "ApiProbeFailed" => "API 宿主未返回预期的响应",
+        "DebugPaused" => "Visual Studio 已暂停，请继续调试后重试",
+        "HostRedirectRejected" => "宿主重定向超出允许范围，已停止测试",
         "HostProbeFailed" => "宿主未返回符合预期的只读探测结果",
         "LocalApiVsUnverified" => {
             "已有本机 API 必须通过 Visual Studio 调试启动，并保持在同一调试会话中"
@@ -234,15 +249,28 @@ pub(super) fn error(code: &str) -> TestEnvError {
         "BuildFailed" => "Visual Studio 构建未成功或构建输出证据不一致",
         "LicenseChanged" => "本轮观察到未授权记录增加",
         "IdentityUnverified" => "服务端账号或组织证据不足",
+        "HomeIdentityMismatch" => {
+            "首页显示的账号与本轮选择不一致，已停止测试。请核对测试账号和登录缓存"
+        }
+        "HomeIdentityMissing" => "无法读取首页右上角账号，请确认首页已加载后继续验证",
+        "SolutionOpenTimeout" => "Visual Studio 打开解决方案超时，程序将自动核对并恢复临时文件",
+        "HelperTimeout" => "等待 Visual Studio 或本机辅助程序响应超时",
         "IdentityMismatch" => "服务端登录编码与所选账号不一致",
         "OrganizationMismatch" => "服务端当前库存组织与预期不一致",
         "BusinessProbeFailed" => "同一会话的只读业务验证未通过",
         "AuthenticationFailed" => "服务端拒绝了登录请求",
         "LoginTransportFailed" => "登录请求或浏览器通信失败",
+        "LoginButtonUnavailable" => "登录按钮尚未就绪、被遮挡或无法唯一定位，请检查页面后重试",
+        "LoginFillFailed" => "登录表单未接受输入，请检查页面状态",
+        "LoginRequestMissing" => "未观察到登录请求，可在原窗口手动登录后继续验证",
+        "LoginResponseMissing" => "未取得登录响应，无法核实账号和组织",
+        "LoginChanged" => "检测到多次登录提交，请确认后在原窗口继续验证",
+        "LoginNavigationTimeout" => "账号和组织已通过校验，但浏览器仍停留在登录页",
+        "WebMenuTimeout" => "登录后未取得有效的 GetNavMenus 响应，请检查首页加载或菜单接口",
         "LoginTimeout" => "等待登录响应超时",
         "SessionExpired" => "已核验的浏览器会话失效",
         "BackendRequestUnverified" => "未核实本次请求抵达目标后台",
-        "BrowserUnavailable" => "请安装 BrowserAct 并选择空闲的专用私密 Chrome 配置",
+        "BrowserUnavailable" => "无法准备自动登录环境，请检查本机 BrowserAct 和 Chrome 是否可用",
         "MissingExecutable" => "Node 或配套 npm 不可用",
         "PortOccupied" => "本轮预订的端口已被占用",
         "MissingCredential" | "CredentialUnavailable" => "请重新保存选中账号的凭据",
@@ -439,6 +467,75 @@ pub(super) fn logs(db: &mut Connection, request: LogsRequest) -> Result<LogPage,
     Ok(LogPage { items, next_cursor })
 }
 
+pub(super) fn progress(db: &Connection, id: &str, stage: &str) -> Result<(), TestEnvError> {
+    if db.execute(
+        "UPDATE t_test_env_run SET stage=?2, updated_utc=?3 WHERE id=?1
+         AND cancel_requested=0 AND status IN ('Starting','Verifying')",
+        params![id, stage, now()],
+    )? != 1
+    {
+        return Err(error("Cancelled"));
+    }
+    Ok(())
+}
+
+pub(super) fn retry_login(
+    db: &mut Connection,
+    id: &str,
+    checked_utc: &str,
+    continue_web: bool,
+) -> Result<RunSummary, TestEnvError> {
+    let id = identifier(id)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // The failing check identifies this pause, so a delayed double click cannot retry a later failure.
+    if tx.execute(
+        "UPDATE t_test_env_run SET stage=CASE WHEN ?4 THEN 'ContinueWeb' ELSE 'RetryRequested' END,updated_utc=?3
+        WHERE id=?1 AND status='Verifying' AND stage='AwaitingRetry' AND cancel_requested=0
+        AND json_extract(checks_json,'$[#-1].checkedUtc')=?2
+        AND (NOT ?4 OR (json_extract(checks_json,'$[#-1].source')='WebLogin' AND EXISTS(
+          SELECT 1 FROM t_test_env_resource WHERE run_id=?1 AND component='WebBrowser' AND phase='Running')))",
+        params![id, checked_utc, now(), continue_web],
+    )? != 1
+    {
+        return Err(TestEnvError::new(
+            "RetryUnavailable",
+            "运行状态已变化，请刷新后重试",
+        ));
+    }
+    append(
+        &tx,
+        &id,
+        "RetryRequested",
+        "RetryRequested",
+        if continue_web {
+            "已请求在原窗口继续验证，不再点击登录"
+        } else {
+            "已请求在原调试环境重试，未重新构建"
+        },
+    )?;
+    let summary = status(&tx, &id)?;
+    tx.commit()?;
+    Ok(without_sessions(summary))
+}
+
+pub(super) fn take_retry(db: &Connection, id: &str) -> Result<Option<bool>, TestEnvError> {
+    authorize_mutation(db, id)?;
+    let stage: String = db.query_row(
+        "SELECT stage FROM t_test_env_run WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !matches!(stage.as_str(), "RetryRequested" | "ContinueWeb") {
+        return Ok(None);
+    }
+    let taken = db.execute(
+        "UPDATE t_test_env_run SET stage='Verify',updated_utc=?2
+        WHERE id=?1 AND status='Verifying' AND stage=?3 AND cancel_requested=0",
+        params![id, now(), stage],
+    )? == 1;
+    Ok(taken.then_some(stage == "ContinueWeb"))
+}
+
 pub(super) fn stop(db: &mut Connection, id: &str) -> Result<RunSummary, TestEnvError> {
     let id = identifier(id)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -556,7 +653,7 @@ pub(super) fn ready(
     let summary = status(&tx, id)?;
     let entered = tx.execute(
         "UPDATE t_test_env_run SET status='Ready',stage='Verified',readiness=?2,checks_json=?3,updated_utc=?4
-         WHERE id=?1 AND status='Verifying' AND cancel_requested=0",
+         WHERE id=?1 AND status='Verifying' AND cancel_requested=0 AND stage NOT IN ('AwaitingRetry','RetryRequested','ContinueWeb')",
         params![id, readiness, serde_json::to_string(&summary.checks).map_err(|_| TestEnvError::unavailable())?, now()],
     )? == 1;
     if entered {
@@ -606,7 +703,16 @@ fn begin_start(
     Ok(allowed)
 }
 
-fn reserve_resources(
+pub(super) fn browser_reserved(db: &Connection, browser: &str) -> Result<bool, TestEnvError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM t_test_env_resource WHERE resource_key='browser'
+         AND phase NOT IN ('Released','Detached') AND json_extract(intent_json,'$.browserId')=?1)",
+        [browser],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn reserve_resources(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
     resources: &[ResourceIntent],
@@ -614,7 +720,7 @@ fn reserve_resources(
     for resource in resources {
         if matches!(resource.component.as_str(), "WebBrowser" | "PdaBrowser") {
             let browser = &resource.endpoint;
-            let taken:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM t_test_env_resource WHERE resource_key='browser' AND phase NOT IN ('Released','Detached') AND json_extract(intent_json,'$.browserId')=?1)",[browser],|r|r.get(0))?;
+            let taken = browser_reserved(tx, browser)?;
             if taken || browser.is_empty() {
                 return Err(error("ResourceBusy"));
             }
@@ -880,6 +986,148 @@ mod tests {
     }
 
     #[test]
+    fn retry_login_requires_current_failure_and_yields_to_stop() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let id = accept(&mut db, request(&["WebApiHost"], None))
+            .unwrap()
+            .0
+            .run_id;
+        assert!(retry_login(&mut db, &id, "first", false).is_err());
+        assert!(enter(&mut db, &id, "Accepted", "Verifying", "Verify").unwrap());
+        let fail = |db: &mut Connection, stamp: &str| {
+            record_check(
+                db,
+                &id,
+                RunCheck {
+                    code: "HostProbeFailed".into(),
+                    component: Some(Component::WebClient),
+                    status: CheckStatus::Failed,
+                    checked_utc: stamp.into(),
+                    source: "LoginPage".into(),
+                    message: "timeout".into(),
+                    field: None,
+                },
+            )
+            .unwrap();
+            progress(db, &id, "AwaitingRetry").unwrap();
+        };
+        fail(&mut db, "first");
+        assert!(!ready(&mut db, &id, Some("LoggedInTestable")).unwrap());
+        assert!(retry_login(&mut db, &id, "old", false).is_err());
+        assert!(retry_login(&mut db, &id, "first", true).is_err());
+        let pending = retry_login(&mut db, &id, "first", false).unwrap();
+        assert_eq!(pending.stage, "RetryRequested");
+        assert!(pending.readiness.is_none());
+        assert!(retry_login(&mut db, &id, "first", false).is_err());
+        assert_eq!(take_retry(&db, &id).unwrap(), Some(false));
+        assert_eq!(take_retry(&db, &id).unwrap(), None);
+        fail(&mut db, "second");
+        assert!(retry_login(&mut db, &id, "first", false).is_err());
+        stop(&mut db, &id).unwrap();
+        assert!(retry_login(&mut db, &id, "second", false).is_err());
+        assert!(take_retry(&db, &id).is_err());
+        assert!(!ready(&mut db, &id, Some("LoggedInTestable")).unwrap());
+    }
+
+    #[test]
+    fn web_continue_only_rechecks_the_current_running_window() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let id = accept(&mut db, request(&["WebApiHost"], None))
+            .unwrap()
+            .0
+            .run_id;
+        assert!(enter(&mut db, &id, "Accepted", "Verifying", "AwaitingRetry").unwrap());
+        record_check(
+            &mut db,
+            &id,
+            RunCheck {
+                code: "WebMenuTimeout".into(),
+                component: Some(Component::WebClient),
+                status: CheckStatus::Failed,
+                checked_utc: "stamp".into(),
+                source: "WebLogin".into(),
+                message: "fixture".into(),
+                field: None,
+            },
+        )
+        .unwrap();
+        assert!(retry_login(&mut db, &id, "stamp", true).is_err());
+        db.execute("INSERT INTO t_test_env_resource(id,run_id,component,resource_key,phase,vs_owner,host_owner,intent_json,updated_utc)
+            VALUES(?1,?1,'WebBrowser','browser','Running','none','none','{}','now')",[&id]).unwrap();
+        let pending = retry_login(&mut db, &id, "stamp", true).unwrap();
+        assert_eq!(pending.stage, "ContinueWeb");
+        assert!(!ready(&mut db, &id, Some("LoggedInTestable")).unwrap());
+        assert_eq!(take_retry(&db, &id).unwrap(), Some(true));
+        assert_eq!(take_retry(&db, &id).unwrap(), None);
+    }
+
+    #[test]
+    fn phase2_run_optional_selection_changes_hash() {
+        let mut old = request(&["WebClient"], None);
+        let mut raw = serde_json::to_value(&old).unwrap();
+        let hash = old.normalize().unwrap();
+        let bytes = format!(
+            r#"{{"profileId":"{PROFILE}","requestId":"{REQUEST}","components":["WebClient"],"webClientMode":null,"webAccountAlias":null,"pdaAccountAlias":null}}"#
+        );
+        assert_eq!(serde_json::to_string(&old).unwrap(), bytes);
+        for key in [
+            "webAutoLogin",
+            "webBackendSource",
+            "pdaBackendSource",
+            "expectedRevision",
+        ] {
+            raw[key] = serde_json::Value::Null;
+        }
+        let mut nullable: StartRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(hash, nullable.normalize().unwrap());
+        raw["webAutoLogin"] = serde_json::json!(false);
+        let mut changed: StartRequest = serde_json::from_value(raw).unwrap();
+        assert_ne!(hash, changed.normalize().unwrap());
+    }
+    #[test]
+    fn phase2_run_revision_applies_only_to_new_requests() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let make = |rev| {
+            let mut req = request(&["WebClient"], Some("old"));
+            req.expected_revision = Some(rev);
+            req
+        };
+        assert_eq!(
+            accept(&mut db, make(6)).err().unwrap().code,
+            "RevisionConflict"
+        );
+        assert!(list(&db, None).unwrap().is_empty());
+        let (first, fresh) = accept(&mut db, make(7)).unwrap();
+        assert!(fresh);
+        db.execute(
+            "UPDATE t_test_env_profile SET revision=8 WHERE id=?1",
+            [PROFILE],
+        )
+        .unwrap();
+        let (again, fresh) = accept(&mut db, make(7)).unwrap();
+        assert!(!fresh);
+        assert_eq!(first.run_id, again.run_id);
+        let mut different = make(7);
+        different.web_auto_login = Some(false);
+        assert_eq!(
+            accept(&mut db, different).err().unwrap().code,
+            "RequestConflict"
+        );
+        let mut different = make(7);
+        different.web_backend_source = Some(BackendSource::ExistingApi);
+        assert_eq!(
+            accept(&mut db, different).err().unwrap().code,
+            "RequestConflict"
+        );
+        assert_eq!(
+            accept(&mut db, make(8)).err().unwrap().code,
+            "RequestConflict"
+        );
+    }
+    #[test]
     #[ignore = "Requires an explicitly authorized private BrowserAct fixture"]
     fn phase4_browser_live_fixture() {
         let mut db = Connection::open_in_memory().unwrap();
@@ -890,7 +1138,8 @@ mod tests {
             .run_id;
         let tx = db.transaction().unwrap();
         let browser = super::super::browser::resolve(
-            &std::env::var("SMOM_BROWSER_FIXTURE").unwrap_or_else(|_| "smom-phase4-fixture".into()),
+            &std::env::var("SMOM_BROWSER_FIXTURE")
+                .expect("set an explicitly authorized test browser"),
         )
         .unwrap();
         let intent = ResourceIntent {
@@ -946,8 +1195,12 @@ mod tests {
 <input id="UserName" type="text"><input id="Password" type="password">
 <button id="btn-login" type="button" onclick="onLogin()">login</button></form>
 <script>
+let trusted=false, filled=false;
+document.querySelector('#btn-login').addEventListener('click',e=>trusted=e.isTrusted,true);
+document.querySelector('#Password').addEventListener('input',()=>filled=true);
 function Ajax(url,o){const x=new XMLHttpRequest();x.open('POST',url);x.onload=()=>o.onSuccess(x);x.send(JSON.stringify(o.data))}
 function onLogin(){
+ if(!trusted || !filled)return;
  Ajax('/api/AccountApi/Login',{method:'post',data:{UserName:document.querySelector('#UserName').value,Password:document.querySelector('#Password').value},
  onSuccess:r=>{if(JSON.parse(r.responseText).Success)location.replace('/home')},onError:()=>{}})
 }</script></html>"#.into())
@@ -956,7 +1209,7 @@ function onLogin(){
                                 && request.contains("001");
                             ("application/json",serde_json::json!({"Success":valid,"Result":{"Code":"001","CurInvOrg":9999}}).to_string())
                         } else if request.starts_with("GET /home ") {
-                            ("text/html",r#"<html><script>
+                            ("text/html",r#"<html><label name="LoginUser">Hello,Demo[001]</label><script>
 fetch('/api/DataPortal/Query',{method:'POST',body:JSON.stringify({type:'SIE.Web.Rbac.Menus.DataQueryer.MenuDataQueryer',filter:JSON.stringify({Method:'GetNavMenus',Parameters:[]})})}).then(r=>r.json())
 </script></html>"#.into())
                         } else if request.starts_with("POST /api/DataPortal/Query ") {
@@ -1012,15 +1265,35 @@ fetch('/api/DataPortal/Query',{method:'POST',body:JSON.stringify({type:'SIE.Web.
             super::super::browser::web_login(&mut db, &web_id, &account, base, &token, || {
                 Ok(b"synthetic-web-marker-81".to_vec())
             });
+        if let Err(e) = &web_login {
+            eprintln!("Web fixture failure {}", e.code);
+        }
+        let web_continue = web_login.as_ref().ok().map(|_| {
+            super::super::browser::verify_web_login(&mut db, &web_id, &account, base, &token, true)
+        });
         let web_observation = web_login
             .as_ref()
             .ok()
             .map(|_| super::super::browser::observe_web(&db, &web_id, base, &token));
+        let mismatch = web_observation.as_ref().filter(|r| r.is_ok()).map(|_| {
+            super::super::browser::tests::change_fixture_home_label(&web_id, &token)?;
+            super::super::browser::observe_web(&db, &web_id, base, &token)
+        });
         let web_close = super::super::browser::stop(&db, &web_id);
         token.cancel();
         worker.join().unwrap();
         web_login.unwrap();
+        web_continue.unwrap().unwrap();
         web_observation.unwrap().unwrap();
+        assert_eq!(mismatch.unwrap().unwrap_err().code, "HomeIdentityMismatch");
+        let clicks: i64 = db
+            .query_row(
+                "SELECT count(*) FROM t_test_env_log WHERE run_id=?1 AND code='WebClickRequested'",
+                [&web_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(clicks, 1);
         web_close.unwrap();
         assert!(!pending_resources(&db, &web_id).unwrap());
         login.unwrap();

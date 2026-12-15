@@ -225,9 +225,7 @@ impl PdaPlan {
             let bytes = outputs[i].as_bytes();
             let hash = mutation::hash(bytes);
             let change = if hash != hashes[i] {
-                if let Some(tfs) = &plan.pda_tfs {
-                    tfs.checkout(db, id, file)?;
-                }
+                super::preflight::prepare_file_edit(db, id, file, None)?;
                 run::authorize_mutation(db, id)?;
                 Some(mutation::apply_file(db, id, file, Some(&hashes[i]), bytes)?)
             } else {
@@ -663,7 +661,6 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
             hosts: vec![],
             msbuild: None,
             pda: Some(p),
-            pda_tfs: None,
             pda_external: None,
             web_login: None,
             pda_login: Some(Login {
@@ -678,7 +675,6 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
             build_scopes: vec![],
             databases: vec![],
             external: None,
-            tfs: None,
         };
         let mut db = Connection::open_in_memory().unwrap();
         crate::workspace::initialize(&mut db).unwrap();

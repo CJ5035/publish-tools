@@ -216,11 +216,13 @@ onMounted(async () => {
   const unlisten = await listen<Record<string, any>>("mcp-action", async (event) => {
     const payload = event.payload;
     if (!payload || !payload.action) return;
-    if (payload.action === "openTestConfiguration") {
+    if (payload.action === "openTestConfiguration" || payload.action === "openTestDraft") {
       try {
         const failure = await router.push({
           path: "/testEnvironment",
-          query: { openRequest: payload.request_id, profileId: payload.appconfig?.profileId },
+          query: payload.action === "openTestDraft"
+            ? { draftRequest: payload.request_id, draftId: payload.appconfig?.draftId }
+            : { openRequest: payload.request_id, profileId: payload.appconfig?.profileId },
         });
         if (!failure) return;
       } catch {

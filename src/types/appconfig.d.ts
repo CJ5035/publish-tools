@@ -52,6 +52,7 @@ declare type SpcMonitorConfigType = CommonAppconfigType & {
 
 // configItemsType
 declare type ConfigItemsType = {
+	slnPath?: string;
 	webApiHost: WebApiHostConfigType;
 	scheduleServer: ScheduleServerConfigType;
 	webClient: WebClientConfigType;

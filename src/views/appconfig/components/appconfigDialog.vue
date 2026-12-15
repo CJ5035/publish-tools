@@ -695,6 +695,7 @@ const onSlnFileChange = async () => {
   }
   // 得到项目路径
   const slnFilePath = removeSlash(String(selectSlnFileResult));
+  state.ruleForm.configItems.slnPath = slnFilePath;
   // 解析解决方案文件
   const modules = [
     "SIE.WebApiHost.csproj",

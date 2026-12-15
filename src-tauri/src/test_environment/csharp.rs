@@ -28,6 +28,7 @@ const LOAD: Duration = Duration::from_secs(120);
 const BUILD: Duration = Duration::from_secs(240);
 const QUERY: Duration = Duration::from_secs(10);
 const HTTP: Duration = Duration::from_secs(60);
+const LOGIN_PAGE: Duration = Duration::from_secs(180);
 const VS_CLOSE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -77,6 +78,8 @@ struct VsState {
     vs_pid: u32,
     vs_created: String,
     solution_path: PathBuf,
+    #[serde(default)]
+    empty_window: bool,
     project_path: Option<PathBuf>,
     unique_name: Option<String>,
     debug_mode: u8,
@@ -378,7 +381,7 @@ impl ComponentDriver for CsharpDriver<'_> {
         )?;
         let (summary, next) = preflight::inspect(self.app, db, &profile_id, snapshot, Some(id))?;
         run::write_checks(db, id, &summary.checks)?;
-        let next = next.ok_or_else(|| {
+        let mut next = next.ok_or_else(|| {
             summary
                 .checks
                 .iter()
@@ -390,6 +393,13 @@ impl ComponentDriver for CsharpDriver<'_> {
         if plan_signature(&previous)? != plan_signature(&next)? {
             return Err(run::error("WorkspaceScopeUnverified"));
         }
+        browser::assign(
+            db,
+            id,
+            &mut next.web_login,
+            &mut next.pda_login,
+            self.cancel,
+        )?;
         self.start_hosts(db, id, &next)?;
         next.verify_external(self.app)?;
         let outcome = pda::launch(db, id, &next, self.jobs, self.held_files, self.cancel);
@@ -398,40 +408,135 @@ impl ComponentDriver for CsharpDriver<'_> {
     }
 
     fn verify(&mut self, db: &mut Connection, id: &str) -> Result<()> {
-        self.check_hosts(db, id)?;
-        if let Err(error) = self.sample(db, id) {
-            run::record_check(db, id, check_error(&error))?;
-            return Err(error);
-        }
-        let plan = self.plan.as_ref().ok_or_else(unknown)?;
-        if let Some(account) = &plan.web_login {
-            let base = web_base(plan)?;
-            let result = browser::web_login(db, id, account, base, self.cancel, || {
-                plan.verify_external(self.app)?;
-                super::credentials::read(&account.credential_ref)?
-                    .ok_or_else(|| run::error("MissingCredential"))
-            });
-            if let Err(e) = result {
-                let mut check = check_error(&e);
-                check.component = Some(Component::WebClient);
-                check.source = "BrowserAct".into();
-                run::record_check(db, id, check)?;
-                return Err(e);
+        let mut web_done = false;
+        let mut pda_done = false;
+        let mut page_deadline = None;
+        'verify: loop {
+            run::authorize_mutation(db, id)?;
+            if let Err(e) = self.check_processes(db, id) {
+                if e.code != "DebugPaused" {
+                    return Err(e);
+                }
+                self.await_retry(db, id, Component::WebClient, "Debugger", e)?;
+                page_deadline = None;
+                continue;
+            }
+            self.sample(db, id)?;
+            let plan = self.plan.as_ref().ok_or_else(unknown)?;
+            if let Some(api) = plan
+                .hosts
+                .iter()
+                .find(|h| h.component == Component::WebApiHost)
+            {
+                if let Err(e) = probe_host(api, Instant::now() + QUERY, self.cancel) {
+                    self.await_retry(db, id, Component::WebApiHost, "HostProbe", e)?;
+                    continue;
+                }
+            }
+            if !web_done {
+                if let Some(host) = plan
+                    .hosts
+                    .iter()
+                    .find(|h| h.component == Component::WebClient)
+                {
+                    run::progress(db, id, "WaitingForLoginPage")?;
+                    let deadline =
+                        *page_deadline.get_or_insert_with(|| Instant::now() + LOGIN_PAGE);
+                    if let Err(e) = probe_host(
+                        host,
+                        deadline.min(Instant::now() + Duration::from_secs(45)),
+                        self.cancel,
+                    ) {
+                        if e.code == "HostProbeFailed" && Instant::now() < deadline {
+                            continue;
+                        }
+                        let error = if e.code == "HostProbeFailed" {
+                            TestEnvError::new(
+                                "HostProbeFailed",
+                                &format!("等待 Web 登录页 180 秒仍未就绪。{}", e.message),
+                            )
+                        } else {
+                            e
+                        };
+                        self.await_retry(db, id, Component::WebClient, "LoginPage", error)?;
+                        page_deadline = None;
+                        continue;
+                    }
+                    page_deadline = None;
+                    // Recheck ownership and database identity after a potentially slow cold start.
+                    if let Err(e) = self.check_processes(db, id) {
+                        if e.code != "DebugPaused" {
+                            return Err(e);
+                        }
+                        self.await_retry(db, id, Component::WebClient, "Debugger", e)?;
+                        continue;
+                    }
+                    self.sample(db, id)?;
+                }
+                let plan = self.plan.as_ref().ok_or_else(unknown)?;
+                if let Some(account) = &plan.web_login {
+                    run::progress(db, id, "WebLogin")?;
+                    let base = web_base(plan)?;
+                    let mut result = browser::web_login(db, id, account, base, self.cancel, || {
+                        plan.verify_external(self.app)?;
+                        super::credentials::read(&account.credential_ref)?
+                            .ok_or_else(|| run::error("MissingCredential"))
+                    });
+                    while let Err(e) = result {
+                        let continue_web =
+                            self.await_retry(db, id, Component::WebClient, "WebLogin", e)?;
+                        if !continue_web {
+                            browser::reset_login(db, id, Component::WebClient)?;
+                            continue 'verify;
+                        }
+                        let plan = self.plan.as_ref().ok_or_else(unknown)?;
+                        let account = plan.web_login.as_ref().ok_or_else(unknown)?;
+                        plan.verify_external(self.app)?;
+                        result = browser::verify_web_login(
+                            db,
+                            id,
+                            account,
+                            web_base(plan)?,
+                            self.cancel,
+                            true,
+                        );
+                    }
+                }
+                web_done = true;
+            }
+            let plan = self.plan.as_ref().ok_or_else(unknown)?;
+            if !pda_done {
+                if let Some(p) = &plan.pda {
+                    run::progress(db, id, "PdaLogin")?;
+                    let base = pda::endpoint(db, id, self.jobs)?;
+                    plan.verify_external(self.app)?;
+                    let account = plan.pda_login.as_ref().ok_or_else(unknown)?;
+                    if let Err(e) = browser::login(db, id, account, &base, &p.route, self.cancel) {
+                        self.await_retry(db, id, Component::PDA, "PdaLogin", e)?;
+                        browser::reset_login(db, id, Component::PDA)?;
+                        continue;
+                    }
+                }
+                pda_done = true;
+            }
+            run::progress(db, id, "Observation")?;
+            match self.observe_window(db, id) {
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "HostProbeFailed" | "ApiProbeFailed" | "DebugPaused"
+                    ) =>
+                {
+                    let component = if e.code == "ApiProbeFailed" {
+                        Component::WebApiHost
+                    } else {
+                        Component::WebClient
+                    };
+                    self.await_retry(db, id, component, "HostProbe", e)?;
+                }
+                result => return result,
             }
         }
-        if let Some(p) = &plan.pda {
-            let base = pda::endpoint(db, id, self.jobs)?;
-            plan.verify_external(self.app)?;
-            let account = plan.pda_login.as_ref().ok_or_else(unknown)?;
-            if let Err(e) = browser::login(db, id, account, &base, &p.route, self.cancel) {
-                let mut check = check_error(&e);
-                check.component = Some(Component::PDA);
-                check.source = "BrowserAct".into();
-                run::record_check(db, id, check)?;
-                return Err(e);
-            }
-        }
-        self.observe_window(db, id)
     }
 
     fn readiness(&self) -> Option<&'static str> {
@@ -456,8 +561,9 @@ impl ComponentDriver for CsharpDriver<'_> {
         let mut ready = true;
         while wait(token, Duration::from_secs(15)) {
             let check = self
-                .check_hosts(db, id)
+                .check_processes(db, id)
                 .and_then(|_| self.check_clients(db, id))
+                .and_then(|_| self.probe_hosts())
                 .and_then(|_| {
                     if ready {
                         self.sample(db, id)
@@ -477,8 +583,10 @@ impl ComponentDriver for CsharpDriver<'_> {
                     if matches!(
                         e.code.as_str(),
                         "HostExited"
+                            | "HostRedirectRejected"
                             | "LicenseChanged"
                             | "DatabaseIdentityUnverified"
+                            | "HomeIdentityMismatch"
                             | "IdentityMismatch"
                             | "OrganizationMismatch"
                             | "SessionExpired"
@@ -520,7 +628,7 @@ impl CsharpDriver<'_> {
         let mut unchanged_profiles = Vec::new();
         for host in &plan.hosts {
             run::authorize_mutation(db, id)?;
-            unchanged_profiles.push(self.prepare_files(db, id, host, plan.tfs.as_ref())?);
+            unchanged_profiles.push(self.prepare_files(db, id, host)?);
         }
         for (host, unchanged_profile) in plan.hosts.iter().zip(unchanged_profiles) {
             if let Some(web) = &external_web {
@@ -578,6 +686,7 @@ impl CsharpDriver<'_> {
                 return Err(unknown());
             }
             let deadline = Instant::now() + BUILD;
+            run::progress(db, id, "Building")?;
             let built = self.dispatch(db, &resource, "build", json!({"context":context}), BUILD)?;
             let built_state = loop {
                 let observed = vs_call(self.app, &resource, "inspectVs", json!({}), QUERY);
@@ -599,9 +708,10 @@ impl CsharpDriver<'_> {
             }
         }
         for host in &plan.hosts {
-            self.protect_files(db, id, host, plan.tfs.as_ref())?;
+            self.protect_files(db, id, host)?;
         }
         for host in &plan.hosts {
+            run::progress(db, id, "StartingDebugger")?;
             self.start_debug(db, id, host)?;
         }
         workspace::narrow_test(db, self.instance, id, &plan.runtime_scopes)
@@ -678,13 +788,7 @@ impl CsharpDriver<'_> {
         plan.verify_external(self.app)
     }
 
-    fn prepare_files(
-        &mut self,
-        db: &mut Connection,
-        id: &str,
-        host: &Host,
-        tfs: Option<&preflight::TfsWorkspace>,
-    ) -> Result<bool> {
+    fn prepare_files(&mut self, db: &mut Connection, id: &str, host: &Host) -> Result<bool> {
         let resource = load_host(db, id, host.component)?;
         let probe = StartupProbe::for_resource(self.app, &resource)?;
         probe.compile(self.app)?;
@@ -729,17 +833,13 @@ impl CsharpDriver<'_> {
                 host.settings.to_str().ok_or_else(runtime_unverified)?
             ],
         )?;
-        if let Some(tfs) = tfs {
-            tfs.checkout(db, id, &host.settings)?;
-        }
+        preflight::prepare_file_edit(db, id, &host.settings, Some(host))?;
         let applied = mutation::apply_file(db, id, &host.settings, Some(&original_hash), &armed)?;
         self.frozen
             .insert(host.settings.clone(), (mutation::hash(&armed), applied));
 
         if let Some(bytes) = next {
-            if let Some(tfs) = tfs {
-                tfs.checkout(db, id, &user_file)?;
-            }
+            preflight::prepare_file_edit(db, id, &user_file, Some(host))?;
             mutation::apply_file(
                 db,
                 id,
@@ -760,9 +860,7 @@ impl CsharpDriver<'_> {
             }
             if file.output == host.selected {
                 if let Some(next) = &host.changed_source {
-                    if let Some(tfs) = tfs {
-                        tfs.checkout(db, id, &file.source)?;
-                    }
+                    preflight::prepare_file_edit(db, id, &file.source, Some(host))?;
                     mutation::apply_file(db, id, &file.source, Some(&file.hash), next)?;
                     (bytes, time) = mutation::snapshot_file(&file.source)?
                         .ok_or_else(|| run::error("BuildFailed"))?;
@@ -780,9 +878,7 @@ impl CsharpDriver<'_> {
                 fs::create_dir_all(parent).map_err(|_| run::error("BuildFailed"))?;
                 tx.commit()?;
             }
-            if let Some(tfs) = tfs {
-                tfs.checkout(db, id, &file.output)?;
-            }
+            preflight::prepare_file_edit(db, id, &file.output, Some(host))?;
             let previous =
                 mutation::snapshot_file(&file.output)?.map(|(old, _)| mutation::hash(&old));
             let write = mutation::apply_with_mtime(
@@ -799,13 +895,7 @@ impl CsharpDriver<'_> {
         Ok(unchanged_profile)
     }
 
-    fn protect_files(
-        &self,
-        db: &mut Connection,
-        id: &str,
-        host: &Host,
-        tfs: Option<&preflight::TfsWorkspace>,
-    ) -> Result<()> {
+    fn protect_files(&self, db: &mut Connection, id: &str, host: &Host) -> Result<()> {
         let mut protected = Vec::new();
         let (runtime, _) =
             mutation::snapshot_file(&host.runtime_config)?.ok_or_else(runtime_unverified)?;
@@ -824,9 +914,7 @@ impl CsharpDriver<'_> {
             Some((bytes, _)) => (mutation::hash(&bytes), None),
             None => {
                 let bytes = br#"{"runtimeOptions":{}}"#;
-                if let Some(tfs) = tfs {
-                    tfs.checkout(db, id, &host.runtime_dev_config)?;
-                }
+                preflight::prepare_file_edit(db, id, &host.runtime_dev_config, Some(host))?;
                 let applied = mutation::apply_file(db, id, &host.runtime_dev_config, None, bytes)?;
                 (mutation::hash(bytes), Some(applied))
             }
@@ -940,6 +1028,7 @@ impl CsharpDriver<'_> {
         if remaining.is_zero() {
             return Err(unknown());
         }
+        run::progress(db, id, "OpeningSolution")?;
         let dispatch = begin_dispatch(db, &resource, "openSolution", json!({}), true)?;
         let mut observed = vs_call(
             self.app,
@@ -948,7 +1037,9 @@ impl CsharpDriver<'_> {
             json!({"dispatchId":dispatch}),
             remaining,
         );
+        // A timed-out DTE call can still finish inside VS. Reinspect, never re-dispatch Open.
         let mut last_error = None;
+        let deadline = deadline + Duration::from_secs(20);
         loop {
             match observed {
                 Ok(reply)
@@ -966,14 +1057,20 @@ impl CsharpDriver<'_> {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(last_error.unwrap_or_else(unknown));
+                return Err(match last_error {
+                    Some(e) if e.code != "HelperTimeout" => e,
+                    _ => run::error("SolutionOpenTimeout"),
+                });
             }
             if !wait(self.cancel, remaining.min(Duration::from_millis(300))) {
                 return Err(run::error("Cancelled"));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(last_error.unwrap_or_else(unknown));
+                return Err(match last_error {
+                    Some(e) if e.code != "HelperTimeout" => e,
+                    _ => run::error("SolutionOpenTimeout"),
+                });
             }
             observed = vs_call(
                 self.app,
@@ -1174,17 +1271,19 @@ impl CsharpDriver<'_> {
                 if self.cancel.is_cancelled() {
                     return Err(run::error("Cancelled"));
                 }
-                probe_host(host, deadline, self.cancel)?;
+                if host.component != Component::WebClient {
+                    probe_host(host, Instant::now() + HTTP, self.cancel)?;
+                }
                 log.verify(host)?;
                 run::record_check(
                     db,
                     id,
                     RunCheck {
-                        code: "HostProbe".into(),
+                        code: "DebugHostVerified".into(),
                         component: Some(host.component),
                         status: CheckStatus::Verified,
                         checked_utc: run::now(),
-                        source: "HostProbe".into(),
+                        source: "VisualStudio".into(),
                         message: format!(
                             "{} · {} · {} · PID {} · {}",
                             host.endpoints[0],
@@ -1227,7 +1326,48 @@ impl CsharpDriver<'_> {
         }
         Ok(())
     }
-    fn check_hosts(&self, db: &Connection, id: &str) -> Result<()> {
+    fn await_retry(
+        &mut self,
+        db: &mut Connection,
+        id: &str,
+        component: Component,
+        source: &str,
+        e: TestEnvError,
+    ) -> Result<bool> {
+        let mut check = check_error(&e);
+        check.component = Some(component);
+        check.source = source.to_owned();
+        run::record_check(db, id, check)?;
+        if !retryable(&e.code) && e.code != "DebugPaused" {
+            return Err(e);
+        }
+        run::progress(db, id, "AwaitingRetry")?;
+        let mut next_check = Instant::now();
+        while wait(self.cancel, Duration::from_millis(500)) {
+            let retry = run::take_retry(db, id)?;
+            if retry.is_some() || Instant::now() >= next_check {
+                // Keep the last failure visible while continuing all safety checks.
+                for sample in self.plan.as_mut().ok_or_else(unknown)?.observations() {
+                    sample?;
+                }
+                match self.check_processes(db, id) {
+                    Err(e) if e.code == "DebugPaused" => {
+                        if retry.is_some() {
+                            run::record_check(db, id, check_error(&e))?;
+                            run::progress(db, id, "AwaitingRetry")?;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                    Ok(()) if retry.is_some() => return Ok(retry == Some(true)),
+                    Ok(()) => {}
+                }
+                next_check = Instant::now() + Duration::from_secs(15);
+            }
+        }
+        Err(run::error("Cancelled"))
+    }
+
+    fn check_processes(&self, db: &Connection, id: &str) -> Result<()> {
         let plan = self.plan.as_ref().ok_or_else(unknown)?;
         plan.verify_external(self.app)?;
         for host in &plan.hosts {
@@ -1265,7 +1405,24 @@ impl CsharpDriver<'_> {
             {
                 return Err(run::error("HostExited"));
             }
-            probe_host(host, Instant::now() + QUERY, self.cancel)?;
+        }
+        Ok(())
+    }
+
+    fn check_hosts(&self, db: &Connection, id: &str) -> Result<()> {
+        self.check_processes(db, id)?;
+        self.probe_hosts()
+    }
+
+    fn probe_hosts(&self) -> Result<()> {
+        for host in &self.plan.as_ref().ok_or_else(unknown)?.hosts {
+            probe_host(host, Instant::now() + QUERY, self.cancel).map_err(|e| {
+                if host.component == Component::WebApiHost && e.code == "HostProbeFailed" {
+                    TestEnvError::new("ApiProbeFailed", &e.message)
+                } else {
+                    e
+                }
+            })?;
         }
         Ok(())
     }
@@ -1379,8 +1536,7 @@ fn plan_signature(plan: &Plan) -> Result<Value> {
     Ok(
         json!({"resources":plan.resources,"buildScopes":plan.build_scopes,"runtimeScopes":plan.runtime_scopes,
         "hosts":hosts,"msbuild":plan.msbuild,"clients":plan.client_signature(),
-        "externalDebugger":plan.external.as_ref().and_then(preflight::ExternalApi::debug_target),
-        "tfs":plan.tfs.as_ref().map(|tfs| (&tfs.root,&tfs.connector.item.id,tfs.connector.item.version))}),
+        "externalDebugger":plan.external.as_ref().and_then(preflight::ExternalApi::debug_target)}),
     )
 }
 
@@ -1639,6 +1795,47 @@ fn attributable<'a>(
     Ok(Some(target))
 }
 
+fn retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "HostProbeFailed"
+            | "ApiProbeFailed"
+            | "AuthenticationFailed"
+            | "LoginButtonUnavailable"
+            | "LoginFillFailed"
+            | "LoginRequestMissing"
+            | "LoginResponseMissing"
+            | "LoginChanged"
+            | "LoginNavigationTimeout"
+            | "HomeIdentityMissing"
+            | "WebMenuTimeout"
+            | "LoginTimeout"
+            | "LoginTransportFailed"
+            | "BusinessProbeFailed"
+    )
+}
+
+fn probe_redirects(web: bool) -> reqwest::redirect::Policy {
+    if !web {
+        return reqwest::redirect::Policy::none();
+    }
+    reqwest::redirect::Policy::custom(|attempt| {
+        let target = attempt.url();
+        if attempt.previous().len() <= 5
+            && target.username().is_empty()
+            && target.password().is_none()
+            && attempt
+                .previous()
+                .first()
+                .is_some_and(|start| start.origin() == target.origin())
+        {
+            attempt.follow()
+        } else {
+            attempt.error("unsafe or excessive host redirect")
+        }
+    })
+}
+
 fn probe_host(host: &Host, deadline: Instant, token: &CancellationToken) -> Result<()> {
     let url = host.endpoints[0]
         .join(&host.probe.path)
@@ -1646,16 +1843,21 @@ fn probe_host(host: &Host, deadline: Instant, token: &CancellationToken) -> Resu
     if url.origin() != host.endpoints[0].origin() {
         return Err(run::error("HostProbeFailed"));
     }
+    let mut last = run::error("HostProbeFailed");
     loop {
         let budget = deadline.saturating_duration_since(Instant::now());
         if budget.is_zero() {
-            return Err(run::error("HostProbeFailed"));
+            return Err(last);
         }
         let result = tauri::async_runtime::block_on(async {
             let client = reqwest::Client::builder()
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(budget.min(QUERY))
+                .redirect(probe_redirects(host.component == Component::WebClient))
+                .timeout(if host.component == Component::WebClient {
+                    budget
+                } else {
+                    budget.min(QUERY)
+                })
                 .build()
                 .map_err(|_| run::error("HostProbeFailed"))?;
             let reply = tokio::select! {
@@ -1665,13 +1867,28 @@ fn probe_host(host: &Host, deadline: Instant, token: &CancellationToken) -> Resu
             };
             if let Some(marker) = &host.probe.marker {
                 if !String::from_utf8_lossy(&reply).contains(marker) {
-                    return Err(run::error("HostProbeFailed"));
+                    return Err(TestEnvError::new(
+                        "HostProbeFailed",
+                        "页面已响应，但没有找到预期的登录表单标记",
+                    ));
                 }
             }
             Ok::<_, TestEnvError>(())
         });
-        if result.is_ok() || !wait(token, Duration::from_millis(300).min(budget)) {
-            return result;
+        match result {
+            Err(e) if e.code == "HostProbeFailed" => {
+                last = TestEnvError::new(
+                    "HostProbeFailed",
+                    &format!("{} · {}", url.path(), e.message),
+                );
+                if !wait(
+                    token,
+                    Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
+                ) {
+                    return Err(run::error("Cancelled"));
+                }
+            }
+            other => return other,
         }
     }
 }
@@ -2140,6 +2357,7 @@ impl RecoveryActivity {
         self.verified
             && !self.vs_alive
             && !self.host_alive
+            && self.occupied_ports.is_empty()
             && self.builders.is_empty()
             && self.helpers.is_empty()
     }
@@ -2210,7 +2428,12 @@ fn recovery_activity(
         candidate_vs.clear();
     }
     let mut occupied_ports = Vec::new();
-    if host_identity.is_none() && matches!(pending, Some("startDebug" | "stopDebug")) {
+    if host_identity.is_none()
+        && (matches!(pending, Some("startDebug" | "stopDebug" | "openSolution"))
+            || (resource.vs_owner == "created"
+                && resource.fields.is_none()
+                && resource.host.is_none()))
+    {
         let mut query = db.prepare(
             "SELECT local_port FROM t_test_env_resource
             WHERE run_id=?1 AND component=?2 AND local_port IS NOT NULL",
@@ -2484,13 +2707,17 @@ pub(super) fn stop_resources(
                         WHERE id=?1 AND phase NOT IN ('Released','Detached')",
                 params![resource.id, run::now()],
             )?;
-            run::append(
-                db,
-                id,
-                "Recovery",
-                &error.code,
-                "宿主或 Visual Studio 仍需核对",
-            )?;
+            let mut check = check_error(&error);
+            check.source = "Recovery".into();
+            check.component = match resource.component.as_str() {
+                "WebClient" => Some(Component::WebClient),
+                "WebApiHost" => Some(Component::WebApiHost),
+                _ => None,
+            };
+            if let Some((pid, _)) = resource.vs {
+                check.message = format!("VS PID {pid} · {}", check.message);
+            }
+            run::record_check(db, id, check)?;
             unresolved.get_or_insert(error);
         }
     }
@@ -2565,6 +2792,13 @@ fn stop_resource(app: &AppHandle, db: &mut Connection, resource: &Resource) -> R
     };
     if !process_alive(app, vs)? {
         let settled = match pending.as_ref().map(|step| step.op.as_str()) {
+            Some("closeOwnedVs")
+                if pending
+                    .as_ref()
+                    .is_some_and(|d| d.target["emptyOnly"] == true) =>
+            {
+                recovery_activity(app, db, resource, pending.as_ref())?.opened_vs_gone()
+            }
             None | Some("stopDebug" | "closeOwnedVs") => true,
             Some("build") => recovery_activity(app, db, resource, pending.as_ref())?
                 .can_recheck(Some("build"), None),
@@ -2586,14 +2820,45 @@ fn stop_resource(app: &AppHandle, db: &mut Connection, resource: &Resource) -> R
         .state
         .ok_or_else(unknown)?;
     if !matching_solution(resource, &state) {
-        // A freshly created, owned instance may be released before solution dispatch.
-        if resource.vs_owner == "created"
-            && resource.fields.is_none()
-            && pending.is_none()
-            && state.solution_path.as_os_str().is_empty()
-            && state.idle()
-        {
-            // An empty VS is kept available for the user when no solution ever bound.
+        if resource.vs_owner == "created" && state.solution_path.as_os_str().is_empty() {
+            let mut facts = recovery_activity(app, db, resource, pending.as_ref())?;
+            // Allow an outgoing helper to disappear before treating the check as unresolved.
+            for _ in 0..2 {
+                if facts.helpers.is_empty() && facts.builders.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                facts = recovery_activity(app, db, resource, pending.as_ref())?;
+            }
+            if !safe_empty_vs(resource, &state, pending.as_ref(), &facts) {
+                return Err(TestEnvError::new(
+                    "OwnershipUnknown",
+                    "VS 仍有文档、调试目标或未完成操作，请检查本轮 VS 后重新核对",
+                ));
+            }
+            // Re-read the exact PID + creation time and DTE state after the helper/build scan.
+            std::thread::sleep(Duration::from_millis(500));
+            let fresh = vs_call(app, resource, "inspectDebug", json!({}), QUERY)?
+                .state
+                .ok_or_else(unknown)?;
+            let facts = recovery_activity(app, db, resource, pending.as_ref())?;
+            if !safe_empty_vs(resource, &fresh, pending.as_ref(), &facts) {
+                return Err(unknown());
+            }
+            if let Some(dispatch) = pending.as_ref() {
+                complete_dispatch(db, &resource.id, &dispatch.id)?;
+            }
+            run::append(
+                db,
+                &resource.run,
+                "Recovery",
+                "EmptyVsVerified",
+                "已确认本轮创建的 VS 仍为空白，正在正常关闭",
+            )?;
+            close_owned_vs(app, db, resource, vs, true)?;
+            if !recovery_activity(app, db, resource, None)?.opened_vs_gone() {
+                return Err(unknown());
+            }
             return release(db, resource, "Released");
         }
         return Err(unknown());
@@ -2726,24 +2991,67 @@ fn stop_resource(app: &AppHandle, db: &mut Connection, resource: &Resource) -> R
         }
     }
     if resource.vs_owner == "created" {
-        let dispatch = begin_dispatch(db, resource, "closeOwnedVs", json!({}), false)?;
-        let closed = vs_call(
-            app,
-            resource,
-            "closeOwnedVs",
-            json!({"dispatchId":dispatch}),
-            QUERY,
-        );
-        let deadline = Instant::now() + VS_CLOSE;
-        while process_alive(app, vs)? {
-            if Instant::now() >= deadline {
-                return Err(closed.err().unwrap_or_else(unknown));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        complete_dispatch(db, &resource.id, &dispatch)?;
+        close_owned_vs(app, db, resource, vs, false)?;
     }
     release(db, resource, "Released")
+}
+
+fn safe_empty_vs(
+    resource: &Resource,
+    state: &VsState,
+    pending: Option<&Dispatch>,
+    facts: &RecoveryActivity,
+) -> bool {
+    resource.vs_owner == "created"
+        && !resource.external
+        && resource.host.is_none()
+        && resource.fields.is_none()
+        && resource.vs == preflight::filetime(&state.vs_created).map(|time| (state.vs_pid, time))
+        && resource.vs.is_some()
+        && pending.is_none_or(|d| d.op == "openSolution")
+        && state.empty_window
+        && state.solution_path.as_os_str().is_empty()
+        && state.project_path.is_none()
+        && state.idle()
+        && state.fields.startup_projects.is_empty()
+        && facts.verified
+        && facts.vs_alive
+        && !facts.host_alive
+        && facts.helpers.is_empty()
+        && facts.builders.is_empty()
+        && facts.occupied_ports.is_empty()
+}
+
+fn close_owned_vs(
+    app: &AppHandle,
+    db: &mut Connection,
+    resource: &Resource,
+    vs: (u32, i64),
+    empty_only: bool,
+) -> Result<()> {
+    let dispatch = begin_dispatch(
+        db,
+        resource,
+        "closeOwnedVs",
+        json!({"emptyOnly":empty_only}),
+        false,
+    )?;
+    let closed = vs_call(
+        app,
+        resource,
+        "closeOwnedVs",
+        json!({"dispatchId":dispatch,"emptyOnly":empty_only}),
+        QUERY,
+    );
+    let deadline = Instant::now() + VS_CLOSE;
+    while process_alive(app, vs)? {
+        if Instant::now() >= deadline {
+            return Err(closed.err().unwrap_or_else(unknown));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    complete_dispatch(db, &resource.id, &dispatch)?;
+    Ok(())
 }
 
 fn release(db: &mut Connection, resource: &Resource, end: &str) -> Result<()> {
@@ -2808,6 +3116,86 @@ pub(super) fn retire_probes(app: &AppHandle, db: &Connection, id: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_login_never_holds_unsafe_failures() {
+        for code in [
+            "IdentityMismatch",
+            "IdentityUnverified",
+            "OrganizationMismatch",
+            "DatabaseIdentityUnverified",
+            "LicenseChanged",
+            "ProductionApi",
+            "HostRedirectRejected",
+            "HostExited",
+            "Cancelled",
+            "OwnershipUnknown",
+        ] {
+            assert!(!retryable(code));
+        }
+        for code in [
+            "HostProbeFailed",
+            "LoginTransportFailed",
+            "AuthenticationFailed",
+            "BusinessProbeFailed",
+        ] {
+            assert!(retryable(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_login_same_origin_redirect_and_http_errors() {
+        use axum::{http::StatusCode, response::Redirect, routing::get, Router};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new()
+            .route("/", get(|| async { Redirect::temporary("/Account/Login") }))
+            .route(
+                "/Account/Login",
+                get(|| async { r#"<input type="password">"# }),
+            )
+            .route(
+                "/bad",
+                get(|| async { Redirect::temporary("http://127.0.0.1:1/other") }),
+            )
+            .route("/loop", get(|| async { Redirect::temporary("/loop") }))
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    "slow"
+                }),
+            )
+            .route("/fail", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .redirect(probe_redirects(true))
+            .build()
+            .unwrap();
+        let page = preflight::http_get(&client, &base, 200, true)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&page).contains(r#"type="password""#));
+        for path in ["/bad", "/loop"] {
+            let e = preflight::http_get(&client, &format!("{base}{path}"), 200, true)
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, "HostRedirectRejected");
+        }
+        let e = preflight::http_get(&client, &format!("{base}/fail"), 200, true)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("503"));
+        let e = preflight::http_get(&client, &format!("{base}/slow"), 200, true)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("超时"));
+        server.abort();
+    }
 
     #[test]
     fn phase3_vs_borrowed_runtime_config_preserves_other_settings_and_rejects_foreign_hooks() {
@@ -3011,6 +3399,67 @@ mod tests {
             .is_err());
         reply.process.as_mut().unwrap().path = Some(PathBuf::from(r"C:\Fixture\dotnet.exe"));
         assert!(reply.confirm_debug_start(vs, "first").is_err());
+    }
+
+    #[test]
+    fn empty_vs_cleanup_requires_owned_quiet_instance_and_matching_creation() {
+        let mut resource = Resource {
+            id: "r".into(),
+            run: "fixture".into(),
+            phase: "Bound".into(),
+            component: "WebClient".into(),
+            solution: None,
+            project: None,
+            vs: Some((7, 1000)),
+            host: None,
+            vs_owner: "created".into(),
+            external: false,
+            intent: json!({}),
+            fields: None,
+        };
+        let mut state:VsState=serde_json::from_value(json!({
+            "vsPid":7,"vsCreated":"1000","solutionPath":"","projectPath":null,"emptyWindow":true,
+            "uniqueName":null,"debugMode":1,"dirtyDocuments":[],"debugProfile":null,"buildState":1,"buildErrors":0,
+            "projectConfiguration":null,"projectPlatform":null,"debugTargetCount":0,"targets":[],
+            "configuration":null,"platform":null,"startupProjects":[],"suppressUi":false
+        })).unwrap();
+        let mut facts = RecoveryActivity {
+            verified: true,
+            vs_alive: true,
+            ..Default::default()
+        };
+        let mut dispatch = Dispatch {
+            id: "d".into(),
+            op: "openSolution".into(),
+            target: json!({}),
+        };
+        assert!(safe_empty_vs(&resource, &state, Some(&dispatch), &facts));
+        assert!(safe_empty_vs(&resource, &state, None, &facts));
+        dispatch.op = "build".into();
+        assert!(!safe_empty_vs(&resource, &state, Some(&dispatch), &facts));
+        state.empty_window = false;
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
+        state.empty_window = true;
+        state.dirty_documents.push("unsaved".into());
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
+        state.dirty_documents.clear();
+        state.solution_path = "other.sln".into();
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
+        state.solution_path = PathBuf::new();
+        facts.helpers.push((8, 1));
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
+        facts.helpers.clear();
+        facts.builders.push((9, 1));
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
+        facts.builders.clear();
+        facts.occupied_ports.push((1106, 7, "1000".into()));
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
+        facts.occupied_ports.clear();
+        resource.vs = Some((7, 1001));
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
+        resource.vs = Some((7, 1000));
+        resource.vs_owner = "borrowed".into();
+        assert!(!safe_empty_vs(&resource, &state, None, &facts));
     }
 
     #[test]

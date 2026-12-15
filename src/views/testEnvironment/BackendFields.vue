@@ -28,6 +28,7 @@
 </template>
 
 <script setup lang="ts">
+import { ElMessageBox } from 'element-plus';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { Backend, EvidenceSource } from '@/types/testEnvironment';
@@ -46,7 +47,14 @@ const remote = computed(() => {
     return '';
 });
 
-function setSource(source?: Backend['source']) {
+async function setSource(source?: Backend['source']) {
+	const old = props.modelValue;
+	if (source === old?.source) return;
+	if (old?.url || old?.evidenceSource) {
+		try { await ElMessageBox.confirm(label('dropEndpoint'), label('backendSource'), { type: 'warning' }); }
+		catch { return; }
+		if (old !== props.modelValue) return;
+	}
 	emit('update:modelValue', source ? { source } : undefined);
 }
 

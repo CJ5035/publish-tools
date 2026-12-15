@@ -5,7 +5,6 @@ use super::{
     TestEnvError,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
-use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     process::Command,
@@ -181,18 +180,17 @@ impl<'a> Cli<'a> {
         }
     }
 }
-#[derive(Serialize)]
-pub struct Browser {
+const MANAGED_PREFIX: &str = "smom-test-";
+const MANAGED_DESC: &str = "SmomPublish managed test browser";
+
+struct Browser {
     id: String,
     name: String,
-    #[serde(rename = "type")]
-    kind: String,
+    managed: bool,
     busy: bool,
 }
-pub(super) fn list() -> Result<Vec<Browser>> {
-    let result = Cli::new("", &CancellationToken::new())
-        .call(&["browser", "list"], "")
-        .map_err(|_| missing())?;
+
+fn private_browsers(result: &Value) -> Result<Vec<Browser>> {
     result["browsers"]
         .as_array()
         .ok_or_else(missing)?
@@ -206,23 +204,148 @@ pub(super) fn list() -> Result<Vec<Browser>> {
                 && b["profile"].is_null()
         })
         .map(|b| {
+            let name = b["name"].as_str().ok_or_else(missing)?;
+            let managed = b["desc"] == MANAGED_DESC
+                && name
+                    .strip_prefix(MANAGED_PREFIX)
+                    .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok());
             Ok(Browser {
-                id: b["id"].as_str().ok_or_else(missing)?.into(),
-                name: b["name"].as_str().ok_or_else(missing)?.into(),
-                kind: "chrome".into(),
+                id: b["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(missing)?
+                    .into(),
+                name: name.into(),
+                managed,
                 busy: b["active_session_count"] != 0 || b["state"] != "idle",
             })
         })
         .collect()
 }
+
+fn list(cancel: &CancellationToken) -> Result<Vec<Browser>> {
+    let result = Cli::new("", cancel)
+        .call(&["browser", "list"], "")
+        .map_err(|_| missing())?;
+    private_browsers(&result)
+}
+
+pub(super) fn check_available() -> Result<()> {
+    list(&CancellationToken::new()).map(|_| ())
+}
+
+// Bind both clients in one transaction. No CLI calls while holding a database lock.
+fn assign_with(
+    db: &mut Connection,
+    run_id: &str,
+    web: &mut Option<Login>,
+    pda: &mut Option<Login>,
+    mut inventory: impl FnMut() -> Result<Vec<Browser>>,
+    mut create: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let required = usize::from(web.is_some()) + usize::from(pda.is_some());
+    if required == 0 {
+        return Ok(());
+    }
+    let mut created: Option<String> = None;
+    for attempt in 0..=required + 1 {
+        run::authorize_mutation(db, run_id)?;
+        let rows = inventory()?;
+        if let Some(name) = created.take() {
+            if rows
+                .iter()
+                .filter(|row| row.name == name && row.managed)
+                .count()
+                != 1
+            {
+                return Err(missing());
+            }
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        run::authorize_mutation(&tx, run_id)?;
+        let mut ids = Vec::new();
+        for row in rows.iter().filter(|b| b.managed && !b.busy) {
+            if !ids.contains(&row.id) && !run::browser_reserved(&tx, &row.id)? {
+                ids.push(row.id.clone());
+                if ids.len() == required {
+                    break;
+                }
+            }
+        }
+        if ids.len() == required {
+            let intents = [("WebBrowser", web.is_some()), ("PdaBrowser", pda.is_some())]
+                .into_iter()
+                .filter(|(_, enabled)| *enabled)
+                .zip(&ids)
+                .map(|((component, _), browser)| run::ResourceIntent {
+                    component: component.into(),
+                    endpoint: browser.clone(),
+                    solution_path: None,
+                    project_path: None,
+                    ports: vec![],
+                    external: false,
+                })
+                .collect::<Vec<_>>();
+            run::reserve_resources(&tx, run_id, &intents)?;
+            tx.commit()?;
+            for (account, browser) in web.iter_mut().chain(pda.iter_mut()).zip(ids) {
+                account.browser = browser;
+            }
+            return Ok(());
+        }
+        drop(tx);
+        if attempt == required + 1 {
+            break;
+        }
+        let name = format!("{MANAGED_PREFIX}{}", uuid::Uuid::new_v4());
+        create(&name)?;
+        created = Some(name);
+    }
+    Err(error("ResourceBusy"))
+}
+
+pub(super) fn assign(
+    db: &mut Connection,
+    run_id: &str,
+    web: &mut Option<Login>,
+    pda: &mut Option<Login>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    assign_with(
+        db,
+        run_id,
+        web,
+        pda,
+        || list(cancel),
+        |name| {
+            Cli::new("", cancel)
+                .call(
+                    &[
+                        "browser",
+                        "create",
+                        "--type",
+                        "chrome",
+                        "--mode",
+                        "private",
+                        "--name",
+                        name,
+                        "--desc",
+                        MANAGED_DESC,
+                    ],
+                    "",
+                )
+                .map_err(|_| missing())?;
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
 pub(super) fn resolve(id: &str) -> Result<String> {
-    let rows = list()?;
+    let rows = list(&CancellationToken::new())?;
     let mut found = rows.iter().filter(|b| b.id == id || b.name == id);
     let item = found.next().ok_or_else(missing)?;
-    if found.next().is_some() {
-        return Err(missing());
-    }
-    if item.busy {
+    if found.next().is_some() || item.busy {
         return Err(error("ResourceBusy"));
     }
     Ok(item.id.clone())
@@ -342,7 +465,20 @@ fn open_session(
     };
     let cli = Cli::new(&name, cancel);
     let browser = &account.browser;
-    if resolve(browser)? != *browser
+    let rows = list(cancel)?;
+    let eligible = rows
+        .iter()
+        .filter(|row| &row.id == browser && !row.busy && row.managed)
+        .count()
+        == 1;
+    #[cfg(test)]
+    let eligible = eligible
+        || std::env::var("SMOM_BROWSER_FIXTURE").is_ok_and(|fixture| {
+            rows.iter().any(|row| {
+                &row.id == browser && !row.busy && (row.name == fixture || row.id == fixture)
+            })
+        });
+    if !eligible
         || cli
             .sessions()?
             .iter()
@@ -358,7 +494,7 @@ fn open_session(
     // Finish acknowledging ownership even when stop races the open command.
     let handshake = CancellationToken::new();
     let opener = Cli::new(&name, &handshake);
-    let open = opener.call(&["browser", "open", browser, "about:blank"], "")?;
+    let open = opener.call(&["browser", "open", browser, "about:blank", "--headed"], "")?;
     if open["reused"] != false
         || open["session_name"] != name
         || open["url"] != "about:blank"
@@ -615,7 +751,12 @@ fn menu_result(body: &Value) -> bool {
 }
 
 impl Cli<'_> {
-    fn web_response(&self, base: &str, login_id: Option<&str>) -> Result<(Value, String)> {
+    fn web_response(
+        &self,
+        base: &str,
+        login_id: Option<&str>,
+        manual: bool,
+    ) -> Result<(Value, String, usize)> {
         let login_url = format!("{base}{WEB_LOGIN}");
         let query_url = format!("{base}{WEB_QUERY}");
         let login = login_id.is_none();
@@ -628,9 +769,24 @@ impl Cli<'_> {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| r["url"] == login_url && r["method"] == "POST");
-            let anchor = auth.next();
-            if auth.next().is_some() {
-                return Err(identity());
+            let count = auth.clone().count();
+            let anchor = if manual {
+                auth.next_back()
+            } else {
+                let anchor = auth.next();
+                if auth.next().is_some() {
+                    return Err(error("LoginChanged"));
+                }
+                anchor
+            };
+            if Instant::now() + Duration::from_secs(2) >= self.deadline {
+                return Err(error(if !login {
+                    "WebMenuTimeout"
+                } else if anchor.is_none() {
+                    "LoginRequestMissing"
+                } else {
+                    "LoginTimeout"
+                }));
             }
             let start = if let Some(id) = login_id {
                 let (idx, row) = anchor.ok_or_else(identity)?;
@@ -639,7 +795,7 @@ impl Cli<'_> {
                 }
                 idx + 1
             } else {
-                0
+                anchor.map_or(0, |(i, _)| i)
             };
             for row in &rows[start..] {
                 if row["url"] != target.as_str()
@@ -672,7 +828,7 @@ impl Cli<'_> {
                 }
                 let Some(raw) = item["response_body"].as_str() else {
                     if login {
-                        return Ok((Value::Null, id.to_owned()));
+                        return Ok((Value::Null, id.to_owned(), count));
                     }
                     continue;
                 };
@@ -680,51 +836,161 @@ impl Cli<'_> {
                     return Err(identity());
                 }
                 let body = serde_json::from_str(raw).map_err(|_| identity())?;
-                return Ok((body, id.to_string()));
+                return Ok((body, id.to_string(), count));
             }
             std::thread::sleep(Duration::from_millis(125));
         }
     }
 }
 
-fn web_submit_script(base: &str, username: &str, password: &str) -> Result<String> {
-    let args = serde_json::to_string(&(base, username, password)).map_err(|_| identity())?;
-    Ok(format!(
-        r#"(([base,user,pwd])=>{{
-      const unique=s=>document.querySelectorAll(s).length===1 && document.querySelector(s);
-      const form=unique('form#login-form'), u=unique('#UserName'), p=unique('#Password'), b=unique('#btn-login');
-      if (window!==top || location.href!==base+'Account/Login' || document.baseURI!==location.href ||
-          !form || form.action!==location.href || !u || !p || !b || u.form!==form || p.form!==form || b.form!==form ||
-          p.type!=='password' || u.type!=='text' || b.type!=='button' || b.disabled || b.hasAttribute('formaction') ||
-          b.getAttribute('onclick')!=='onLogin()' || typeof onLogin!=='function' ||
-          !Function.prototype.toString.call(onLogin).includes('/api/AccountApi/Login')) return false;
-      const remember=document.getElementById('RememberMe');
-      if(remember)remember.checked=false;
-      if (typeof window.Ajax!=='function') return false;
-      return new Promise(resolve=>{{
+// The CLI's "input" command exposes its text as a process argument. Keep form
+// values on stdin and use the browser's indexed click for the submit action.
+const WEB_FORM: &str = r#"
+const unique = s => document.querySelectorAll(s).length === 1 && document.querySelector(s);
+const form=unique('form#login-form'), u=unique('#UserName'), p=unique('#Password'), b=unique('#btn-login');
+if (window!==top || location.href!==base+'Account/Login' || document.baseURI!==location.href) return 'unsafe';
+if (document.readyState!=='complete' || !form || !u || !p || !b || typeof onLogin!=='function' ||
+    typeof window.Ajax!=='function') return 'waiting';
+if (form.action!==location.href || u.form!==form || p.form!==form || b.form!==form ||
+    p.type!=='password' || u.type!=='text' || b.type!=='button' || b.hasAttribute('formaction') ||
+    b.getAttribute('onclick')?.replace(/[\s;]+/g,'')!=='onLogin()' ||
+    !Function.prototype.toString.call(onLogin).includes('/api/AccountApi/Login')) return 'unsafe';
+if ([u,p,b].some(el=>el.disabled || el.readOnly || !el.getClientRects().length ||
+    getComputedStyle(el).visibility!=='visible') || b.getAttribute('aria-disabled')==='true') return 'waiting';
+b.scrollIntoView({block:'nearest'});
+const rect=b.getBoundingClientRect();
+if (!b.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2))) return 'waiting';
+"#;
+
+fn login_button(state: &Value, page: &str) -> Result<String> {
+    if state["url"] != page {
+        return Err(identity());
+    }
+    let mut indices = state["text"]
+        .as_str()
+        .ok_or_else(identity)?
+        .lines()
+        .filter_map(|line| {
+            let (index, tag) = line.trim().strip_prefix('[')?.split_once(']')?;
+            let tag = tag.trim_start().split_once('>')?.0;
+            if !tag.starts_with("<button ")
+                || !tag
+                    .split_whitespace()
+                    .any(|s| matches!(s, "id=btn-login" | "id=\"btn-login\"" | "id='btn-login'"))
+            {
+                return None;
+            }
+            index.parse::<u32>().ok().map(|i| i.to_string())
+        });
+    indices
+        .next()
+        .filter(|_| indices.next().is_none())
+        .ok_or_else(|| error("LoginButtonUnavailable"))
+}
+
+// BrowserAct may lose the response body on a full navigation. Compare only the
+// account and organization before the page's success callback redirects. Keep
+// just an outcome flag in this tab, never the response, account or credentials.
+fn arm_login_check(cli: &Cli<'_>, base: &str, account: &Login, dispatch: &str) -> Result<()> {
+    let org = number(&json!(account.expected_org))?;
+    let args =
+        serde_json::to_string(&(base, &account.username, org, dispatch)).map_err(|_| identity())?;
+    let script = format!(
+        r#"(([base,user,org,dispatch])=>{{
+        {WEB_FORM}
+        if(window.name!==dispatch) return 'unsafe';
+        const key='smom.login.'+dispatch;
         const original=window.Ajax;
-        let dispatched=false;
+        sessionStorage.removeItem(key);
+        let sequence=0;
         window.Ajax=function(url,options){{
-          if(dispatched || url!=='/api/AccountApi/Login' || options.method.toLowerCase()!=='post') {{
-            resolve(false);return;
-          }}
-          dispatched=true;
-          const success=options.onSuccess, failure=options.onError;
-          options.onSuccess=function(reply){{
-            try {{
-              const data=JSON.parse(reply.responseText);
-              resolve({{Success:data.Success, Result:{{Code:data.Result?.Code,CurInvOrg:data.Result?.CurInvOrg}}}});
-            }}catch{{resolve(false)}}
-            return success.call(this,reply);
-          }};
-          options.onError=function(reply){{resolve({{transportFailed:true}});return failure.call(this,reply)}};
-          return original.call(this,url,options);
+            if(url!=='/api/AccountApi/Login' || options?.method?.toLowerCase()!=='post')
+                return original.apply(this,arguments);
+            const attempt=++sequence;
+            sessionStorage.removeItem(key);
+            const success=options.onSuccess;
+            options.onSuccess=function(reply){{
+                let outcome='unknown';
+                try {{
+                    const body=JSON.parse(reply.responseText);
+                    const actual=body?.Result?.CurInvOrg;
+                    if(body.Success===false) outcome='denied';
+                    else if(body.Success===true && typeof body.Result?.Code==='string' &&
+                        (typeof actual==='number'||typeof actual==='string' && /^[0-9]+$/.test(actual)) &&
+                        Number.isSafeInteger(Number(actual)) && Number(actual)>0) {{
+                        outcome=body.Result.Code!==user ? 'userMismatch' : Number(actual)!==org ? 'orgMismatch' : 'matched';
+                    }}
+                }} catch {{}}
+                if(sequence===attempt) sessionStorage.setItem(key,JSON.stringify([attempt,outcome]));
+                return success.apply(this,arguments);
+            }};
+            return original.apply(this,arguments);
         }};
-        try{{u.value=user;p.value=pwd;b.click()}}
-        finally{{window.Ajax=original;if(!dispatched)resolve(false)}}
-      }});
+        return 'armed';
     }})({args})"#
-    ))
+    );
+    if cli.eval(&script)? != "armed" {
+        return Err(identity());
+    }
+    Ok(())
+}
+
+fn checked_login_outcome(value: &Value, count: usize, account: &Login) -> Result<u64> {
+    if count == 0 || value[0].as_u64() != Some(count as u64) {
+        return Err(error("LoginResponseMissing"));
+    }
+    match value[1].as_str() {
+        Some("matched") => number(&json!(account.expected_org)),
+        Some("denied") => Err(error("AuthenticationFailed")),
+        Some("userMismatch") => Err(error("IdentityMismatch")),
+        Some("orgMismatch") => Err(error("OrganizationMismatch")),
+        _ => Err(error("LoginResponseMissing")),
+    }
+}
+
+fn fill_web_form(cli: &Cli<'_>, base: &str, username: &str, password: &str) -> Result<()> {
+    let args = serde_json::to_string(&(base, username, password)).map_err(|_| identity())?;
+    let script = format!(
+        r#"(([base,user,pwd])=>{{
+        {WEB_FORM}
+        const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+        for(const [el,value] of [[u,user],[p,pwd]]) {{
+            el.focus();
+            set.call(el,value);
+            el.dispatchEvent(new Event('input',{{bubbles:true}}));
+            el.dispatchEvent(new Event('change',{{bubbles:true}}));
+            el.blur();
+        }}
+        const remember=document.getElementById('RememberMe');
+        if(remember)remember.checked=false;
+        return u.value===user && p.value===pwd ? 'filled' : 'failed';
+    }})({args})"#
+    );
+    match cli.eval(&script)?.as_str() {
+        Some("filled") => Ok(()),
+        Some("unsafe") => Err(identity()),
+        _ => Err(error("LoginFillFailed")),
+    }
+}
+
+fn verify_web_window(
+    db: &Connection,
+    id: &str,
+    cli: &Cli<'_>,
+    account: &Login,
+    base: &str,
+) -> Result<String> {
+    let dispatch:String=db.query_row("SELECT json_extract(intent_json,'$.dispatchId') FROM t_test_env_resource
+        WHERE run_id=?1 AND component='WebBrowser' AND phase='Running'
+        AND json_extract(intent_json,'$.browserId')=?2 AND json_extract(intent_json,'$.sessionName')=?3",
+        params![id,account.browser,cli.session],|row|row.get(0))?;
+    if !cli.bound(&account.browser)?
+        || cli.eval("window.name")? != dispatch
+        || cli.eval("location.origin+'/'")? != base
+    {
+        return Err(identity());
+    }
+    Ok(dispatch)
 }
 
 pub(super) fn web_login(
@@ -743,37 +1009,161 @@ pub(super) fn web_login(
         return Err(identity());
     }
     let name = open_session(db, id, account, "WebBrowser", cancel)?;
-    let cli = Cli::new(&name, cancel);
     let page = format!("{base}Account/Login");
+    run::progress(db, id, "WebForm")?;
+    let mut cli = Cli::new(&name, cancel);
+    cli.deadline = Instant::now() + Duration::from_secs(90);
     cli.call(&["navigate", &page], "")?;
-    if cli.eval("location.href")? != page {
-        return Err(identity());
+    let dispatch = verify_web_window(db, id, &cli, account, base)?;
+    let base_json = serde_json::to_string(base).map_err(|_| identity())?;
+    let ready = format!("(base=>{{{WEB_FORM} return 'ready';}})({base_json})");
+    loop {
+        run::authorize_mutation(db, id)?;
+        match cli.eval(&ready)?.as_str() {
+            Some("ready") => break,
+            Some("waiting") if Instant::now() + Duration::from_secs(2) < cli.deadline => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            Some("unsafe") => return Err(identity()),
+            _ => return Err(error("LoginButtonUnavailable")),
+        }
     }
+    let cli = Cli::new(&name, cancel);
+    let index = login_button(&cli.call(&["state"], "")?, &page)?;
+    record(
+        db,
+        id,
+        Component::WebClient,
+        "WebFormReady",
+        "登录表单可见，登录按钮可操作",
+    )?;
     cli.call(&["network", "requests", "--clear"], "")?;
     run::authorize_mutation(db, id)?;
+    arm_login_check(&cli, base, account, &dispatch)?;
     let password = read_password()?;
     if password.is_empty() {
         return Err(error("MissingCredential"));
     }
-    let script = web_submit_script(
+    fill_web_form(
+        &cli,
         base,
         &account.username,
         std::str::from_utf8(&password).map_err(|_| identity())?,
     )?;
     drop(password);
+    record(
+        db,
+        id,
+        Component::WebClient,
+        "WebFormFilled",
+        "已填写并核对登录表单",
+    )?;
+    run::progress(db, id, "WebClick")?;
+    if cli.eval(&ready)? != "ready" {
+        return Err(error("LoginButtonUnavailable"));
+    }
     run::authorize_mutation(db, id)?;
-    let cli = Cli::new(&name, cancel);
-    let submitted = cli.eval(&script);
-    drop(script);
-    let body = submitted?;
-    if body["transportFailed"] == true {
-        return Err(error("LoginTransportFailed"));
+    run::append(
+        db,
+        id,
+        "WebClick",
+        "WebClickRequested",
+        "已请求浏览器点击登录按钮",
+    )?;
+    let clicked = cli.call(&["click", &index], "");
+    if clicked.is_ok() {
+        record(
+            db,
+            id,
+            Component::WebClient,
+            "WebClickCompleted",
+            "浏览器已完成点击操作，等待登录响应",
+        )?;
+    } else if cancel.is_cancelled() {
+        return Err(error("Cancelled"));
+    } else {
+        run::append(
+            db,
+            id,
+            "WebClick",
+            "WebClickUnconfirmed",
+            "未收到点击回执，仅核对页面现有请求，不重复点击",
+        )?;
     }
-    let org = web_identity(&body, &account.username, &account.expected_org)?;
-    let (copy, login_id) = cli.web_response(base, None)?;
-    if !copy.is_null() && web_identity(&copy, &account.username, &account.expected_org)? != org {
-        return Err(identity());
+    verify_web_login(db, id, account, base, cancel, false)
+}
+
+// Only read visible SMOM header labels, never search arbitrary page text for the account.
+fn check_home_account(
+    cli: &Cli<'_>,
+    base: &str,
+    expected: &str,
+    wait_for_render: bool,
+) -> Result<()> {
+    let base = serde_json::to_string(base).map_err(|_| identity())?;
+    let script = format!(
+        r#"(() => {{
+        if (window !== top || location.origin+'/' !== {base}) return null;
+        return Array.from(document.querySelectorAll('label[name="LoginUser"]'))
+            .filter(el => el.getClientRects().length && getComputedStyle(el).visibility==='visible')
+            .map(el => el.innerText.trim().match(/\[([^\[\]]+)\]$/)?.[1]?.trim() || '');
+    }})()"#
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let reply = cli.eval(&script)?;
+        let codes = reply.as_array().ok_or_else(identity)?;
+        if home_identity(codes, expected)? {
+            return Ok(());
+        }
+        if !wait_for_render || Instant::now() >= until {
+            return Err(error("HomeIdentityMissing"));
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+fn home_identity(codes: &[Value], expected: &str) -> Result<bool> {
+    for code in codes {
+        let actual = code.as_str().ok_or_else(identity)?;
+        if !actual.is_empty() && actual != expected {
+            return Err(error("HomeIdentityMismatch"));
+        }
+    }
+    Ok(!codes.is_empty() && codes.iter().all(|v| v.as_str() == Some(expected)))
+}
+
+pub(super) fn verify_web_login(
+    db: &mut Connection,
+    id: &str,
+    account: &Login,
+    base: &str,
+    cancel: &CancellationToken,
+    manual: bool,
+) -> Result<()> {
+    let name = format!("smom-{id}-web");
+    let mut cli = Cli::new(&name, cancel);
+    cli.deadline = Instant::now() + Duration::from_secs(60);
+    run::progress(db, id, "WebResponse")?;
+    let dispatch = verify_web_window(db, id, &cli, account, base)?;
+    let (body, login_id, count) = cli.web_response(base, None, manual)?;
+    let org = if body.is_null() {
+        let key =
+            serde_json::to_string(&format!("smom.login.{dispatch}")).map_err(|_| identity())?;
+        let result = cli.eval(&format!(
+            "JSON.parse(sessionStorage.getItem({key})||'null')"
+        ))?;
+        checked_login_outcome(&result, count, account)?
+    } else {
+        web_identity(&body, &account.username, &account.expected_org)?
+    };
+    record(
+        db,
+        id,
+        Component::WebClient,
+        "WebLoginResponse",
+        "已收到登录接口响应",
+    )?;
     record(
         db,
         id,
@@ -781,19 +1171,48 @@ pub(super) fn web_login(
         "IdentityVerified",
         "已核实 Web 服务端账号与当前库存组织",
     )?;
-    let cli = Cli::new(&name, cancel);
-    let (menu, probe_id) = cli.web_response(base, Some(&login_id)).map_err(|e| {
-        if e.code == "Cancelled" {
-            e
-        } else {
-            error("BusinessProbeFailed")
+    run::progress(db, id, "WebNavigation")?;
+    let mut cli = Cli::new(&name, cancel);
+    loop {
+        let location = cli.eval("location.href")?;
+        let href = location
+            .as_str()
+            .filter(|u| u.starts_with(base))
+            .ok_or_else(identity)?;
+        if !href.to_ascii_lowercase().contains("/account/") {
+            break;
         }
-    })?;
-    if !menu_result(&menu) || cli.eval("location.origin+'/'")? != base {
+        if Instant::now() + Duration::from_secs(2) >= cli.deadline {
+            return Err(error("LoginNavigationTimeout"));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    record(
+        db,
+        id,
+        Component::WebClient,
+        "WebNavigationVerified",
+        "已离开登录页，正在核对首页菜单",
+    )?;
+    run::progress(db, id, "WebMenu")?;
+    cli.deadline = Instant::now() + Duration::from_secs(90);
+    let (menu, probe_id, _) = cli.web_response(base, Some(&login_id), manual)?;
+    if !menu_result(&menu) {
         return Err(error("BusinessProbeFailed"));
     }
+    let cli = Cli::new(&name, cancel);
+    verify_web_window(db, id, &cli, account, base)?;
+    run::progress(db, id, "WebHomeIdentity")?;
+    check_home_account(&cli, base, &account.username, true)?;
+    record(
+        db,
+        id,
+        Component::WebClient,
+        "HomeIdentityVerified",
+        "首页显示账号与本轮选择、服务端登录账号一致",
+    )?;
     let now = run::now();
-    let proof = json!({"userCode":body["Result"]["Code"],"invOrgId":org.to_string(),"probe":"GetNavMenus","checkedUtc":now,"verified":true,"probeId":probe_id});
+    let proof = json!({"userCode":account.username,"invOrgId":org.to_string(),"probe":"GetNavMenus","checkedUtc":now,"verified":true,"probeId":probe_id});
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     run::authorize_mutation(&tx, id)?;
     if tx.execute("UPDATE t_test_env_resource SET intent_json=json_patch(intent_json,?2),updated_utc=?3 WHERE run_id=?1 AND component='WebBrowser' AND phase='Running'",params![id,proof.to_string(),now])?!=1{return Err(unknown())}
@@ -829,6 +1248,12 @@ pub(super) fn observe_web(
     {
         return Err(error("SessionExpired"));
     }
+    check_home_account(
+        &cli,
+        base,
+        proof["userCode"].as_str().ok_or_else(identity)?,
+        false,
+    )?;
     // The deployed [Authorize] HomeController.Privacy returns a view without mutating
     // the organization. Never follow its anonymous redirect back to the login page.
     let expected = serde_json::to_string(base).map_err(|_| identity())?;
@@ -885,9 +1310,23 @@ pub(super) fn gone(meta: &Value) -> Result<bool> {
     Ok(!cli.bound(meta["browserId"].as_str().ok_or_else(unknown)?)?)
 }
 pub(super) fn stop(db: &Connection, id: &str) -> Result<()> {
-    let mut stmt=db.prepare("SELECT id,phase,intent_json FROM t_test_env_resource WHERE run_id=?1 AND resource_key='browser' AND phase!='Released'")?;
+    close_sessions(db, id, None)
+}
+
+pub(super) fn reset_login(db: &Connection, id: &str, component: Component) -> Result<()> {
+    run::authorize_mutation(db, id)?;
+    let browser = match component {
+        Component::WebClient => "WebBrowser",
+        Component::PDA => "PdaBrowser",
+        _ => return Err(unknown()),
+    };
+    close_sessions(db, id, Some(browser))
+}
+
+fn close_sessions(db: &Connection, id: &str, retry: Option<&str>) -> Result<()> {
+    let mut stmt=db.prepare("SELECT id,phase,intent_json FROM t_test_env_resource WHERE run_id=?1 AND resource_key='browser' AND phase!='Released' AND (?2 IS NULL OR component=?2)")?;
     let rows = stmt
-        .query_map([id], |r| {
+        .query_map(params![id, retry], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -895,6 +1334,9 @@ pub(super) fn stop(db: &Connection, id: &str) -> Result<()> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if retry.is_some() && rows.len() != 1 {
+        return Err(unknown());
+    }
     let mut pending = false;
     for (rid, phase, intent) in rows {
         let close = || -> Result<()> {
@@ -922,7 +1364,20 @@ pub(super) fn stop(db: &Connection, id: &str) -> Result<()> {
             }
             Ok(())
         };
-        if close().is_ok() {
+        if retry.is_some() {
+            close()?;
+            run::authorize_mutation(db, id)?;
+            if db.execute(
+                "UPDATE t_test_env_resource SET phase='Intent',updated_utc=?2,
+                intent_json=json_object('browserId',json_extract(intent_json,'$.browserId'),
+                'sessionName',json_extract(intent_json,'$.sessionName'))
+                WHERE id=?1 AND phase=?3 AND intent_json=?4",
+                params![rid, run::now(), phase, intent],
+            )? != 1
+            {
+                return Err(unknown());
+            }
+        } else if close().is_ok() {
             db.execute(
                 "UPDATE t_test_env_resource SET phase='Released',updated_utc=?2 WHERE id=?1",
                 params![rid, run::now()],
@@ -938,7 +1393,210 @@ pub(super) fn stop(db: &Connection, id: &str) -> Result<()> {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    fn fixture_db() -> Connection {
+        let mut db = Connection::open_in_memory().unwrap();
+        super::super::store::migrate(&mut db).unwrap();
+        for id in ["one", "two"] {
+            db.execute("INSERT INTO t_test_env_run(id,request_id,request_hash,profile_id,revision,snapshot_json,status,stage,cleanup,created_utc,updated_utc)
+                VALUES(?1,?1,'hash','demo',1,'{}','Starting','Start','Pending','now','now')",[id]).unwrap();
+        }
+        db
+    }
+
+    fn fixture_login() -> Option<Login> {
+        Some(Login {
+            alias: "fixture".into(),
+            username: "synthetic".into(),
+            expected_org: "1".into(),
+            credential_ref: String::new(),
+            browser: String::new(),
+        })
+    }
+
+    #[test]
+    fn auto_browser_filters_personal_profiles_and_allocates_only_on_demand() {
+        let mut db = fixture_db();
+        assign_with(
+            &mut db,
+            "one",
+            &mut None,
+            &mut None,
+            || panic!(),
+            |_| panic!(),
+        )
+        .unwrap();
+        let row = json!({"id":"user","name":"user","desc":"personal","mode":"private","source":"local",
+            "type":"chrome","state":"idle","active_session_count":0,"confirm_before_use":false});
+        let mut busy = row.clone();
+        busy["name"] = json!(format!("{MANAGED_PREFIX}{}", uuid::Uuid::new_v4()));
+        busy["id"] = json!("busy");
+        busy["desc"] = json!(MANAGED_DESC);
+        busy["active_session_count"] = json!(1);
+        let mut normal = busy.clone();
+        normal["mode"] = json!("normal");
+        normal["active_session_count"] = json!(0);
+        let inventory = std::cell::RefCell::new(json!({"browsers":[row.clone(),busy,normal]}));
+        let list = || private_browsers(&inventory.borrow());
+        let mut web = fixture_login();
+        let mut pda = fixture_login();
+        assign_with(&mut db, "one", &mut web, &mut pda, list, |name| {
+            let mut new = row.clone();
+            new["id"] = json!(name);
+            new["name"] = json!(name);
+            new["desc"] = json!(MANAGED_DESC);
+            inventory.borrow_mut()["browsers"]
+                .as_array_mut()
+                .unwrap()
+                .push(new);
+            Ok(())
+        })
+        .unwrap();
+        let web_id = &web.as_ref().unwrap().browser;
+        let pda_id = &pda.as_ref().unwrap().browser;
+        assert_ne!(web_id, pda_id);
+        assert!(web_id.starts_with(MANAGED_PREFIX) && pda_id.starts_with(MANAGED_PREFIX));
+        assert_eq!(inventory.borrow()["browsers"].as_array().unwrap().len(), 5);
+        let mut single = fixture_login();
+        assert_eq!(
+            assign_with(&mut db, "two", &mut None, &mut single, list, |_| Err(
+                missing()
+            ))
+            .unwrap_err()
+            .code,
+            "BrowserUnavailable"
+        );
+        assert!(single.as_ref().unwrap().browser.is_empty());
+        stop(&db, "one").unwrap();
+        assert!(!run::browser_reserved(&db, web_id).unwrap());
+        assign_with(&mut db, "two", &mut None, &mut single, list, |_| panic!()).unwrap();
+        assert_eq!(&single.unwrap().browser, web_id);
+        assert_eq!(db.query_row("SELECT count(*) FROM t_test_env_resource WHERE run_id='two' AND component='PdaBrowser'",[],|row|row.get::<_,i64>(0)).unwrap(),1);
+    }
+
+    #[test]
+    fn auto_browser_cancellation_prevents_creation() {
+        let mut db = fixture_db();
+        db.execute("UPDATE t_test_env_run SET cancel_requested=1", [])
+            .unwrap();
+        assert!(assign_with(
+            &mut db,
+            "one",
+            &mut fixture_login(),
+            &mut None,
+            || panic!(),
+            |_| panic!()
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[ignore = "requires local BrowserAct and Chrome; opens only isolated blank pages"]
+    fn auto_browser_local_blank_pages() {
+        let mut db = fixture_db();
+        let mut web = fixture_login();
+        let mut pda = fixture_login();
+        let cancel = CancellationToken::new();
+        assign(&mut db, "one", &mut web, &mut pda, &cancel).unwrap();
+        let ids = [
+            web.as_ref().unwrap().browser.clone(),
+            pda.as_ref().unwrap().browser.clone(),
+        ];
+        assert_ne!(ids[0], ids[1]);
+        let opened = open_session(&mut db, "one", web.as_ref().unwrap(), "WebBrowser", &cancel)
+            .and_then(|_| {
+                open_session(&mut db, "one", pda.as_ref().unwrap(), "PdaBrowser", &cancel)
+            })
+            .and_then(|pda_name| {
+                reset_login(&db, "one", Component::WebClient)?;
+                if !Cli::new(&pda_name, &cancel).bound(&ids[1])? {
+                    return Err(unknown());
+                }
+                open_session(&mut db, "one", web.as_ref().unwrap(), "WebBrowser", &cancel)
+            });
+        let cleanup = stop(&db, "one");
+        cleanup.unwrap();
+        opened.unwrap();
+        for id in ids {
+            assert!(!run::browser_reserved(&db, &id).unwrap());
+            assert!(list(&cancel)
+                .unwrap()
+                .iter()
+                .any(|row| row.id == id && row.managed && !row.busy));
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::test_environment) fn change_fixture_home_label(
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let name = format!("smom-{id}-web");
+        let cli = Cli::new(&name, cancel);
+        let result = cli.eval(
+            r#"(() => {
+            if(location.hostname!=='127.0.0.1' || location.pathname!=='/home')return false;
+            const label=document.querySelector('label[name="LoginUser"]');
+            if(label?.innerText!=='Hello,Demo[001]')return false;
+            label.innerText='Hello,Demo[002]'; return true;
+        })()"#,
+        )?;
+        if result != true {
+            return Err(identity());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn visible_browser_requires_matching_home_identity() {
+        assert!(!home_identity(&[], "2341").unwrap());
+        assert!(!home_identity(&[json!("")], "2341").unwrap());
+        assert!(home_identity(&[json!("2341")], "2341").unwrap());
+        for codes in [
+            vec![json!("SIE_9999")],
+            vec![json!("2341"), json!("SIE_9999")],
+            vec![json!("02341")],
+        ] {
+            assert_eq!(
+                home_identity(&codes, "2341").unwrap_err().code,
+                "HomeIdentityMismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn web_login_outcome_must_match_last_submission() {
+        let account = fixture_login().unwrap();
+        assert!(checked_login_outcome(&json!([1, "matched"]), 2, &account).is_err());
+        assert_eq!(
+            checked_login_outcome(&json!([2, "matched"]), 2, &account).unwrap(),
+            1
+        );
+        assert_eq!(
+            checked_login_outcome(&json!([1, "orgMismatch"]), 1, &account)
+                .unwrap_err()
+                .code,
+            "OrganizationMismatch"
+        );
+        assert_eq!(
+            checked_login_outcome(&json!([1, "denied"]), 1, &account)
+                .unwrap_err()
+                .code,
+            "AuthenticationFailed"
+        );
+    }
+
+    #[test]
+    fn web_login_requires_unique_current_button() {
+        let url = "http://localhost:1106/Account/Login";
+        let state = |text: &str| json!({"url":url,"text":text});
+        let button = "[3]<button type=button id=btn-login invalid=false />";
+        assert_eq!(login_button(&state(button), url).unwrap(), "3");
+        assert!(login_button(&state(button), "http://localhost:1107/Account/Login").is_err());
+        assert!(login_button(&state(&format!("{button}\n{button}")), url).is_err());
+        assert!(login_button(&state("[2]<button id=btn-login-other />"), url).is_err());
+    }
+
     #[test]
     fn phase6_identity_requires_current_org_and_exact_user() {
         let mut body = json!({"Success":true,"Result":{"Code":"001","InvOrgs":[1012]}});

@@ -18,7 +18,7 @@ static PROJECT_GUID: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid solution project pattern")
 });
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ScanRequest {
     pub(super) csharp_root: Option<String>,
@@ -211,7 +211,11 @@ fn scan_solutions(root: &Path, request: &ScanRequest, result: &mut ScanResult) {
         None => return,
     };
 
-    let Some(data) = read_under(root, Path::new(&solution)) else {
+    scan_solution(root, &solution, request, result);
+}
+
+fn scan_solution(root: &Path, solution: &str, request: &ScanRequest, result: &mut ScanResult) {
+    let Some(data) = read_under(root, Path::new(solution)) else {
         result.diagnostics.push("无法读取所选解决方案。".into());
         return;
     };
@@ -227,7 +231,32 @@ fn scan_solutions(root: &Path, request: &ScanRequest, result: &mut ScanResult) {
         })
         .collect();
     let mut platform_mappings = parse_platform_mappings(&text);
-    let solution_dir = Path::new(&solution)
+    let builds: std::collections::BTreeSet<_> = text
+        .lines()
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(key, _)| key.trim().to_ascii_uppercase())
+        })
+        .filter(|key| key.ends_with(".BUILD.0"))
+        .collect();
+    for (guid, mappings) in &mut platform_mappings {
+        let mut counts = BTreeMap::new();
+        let key = |m: &PlatformMapping| {
+            format!(
+                "{guid}.{}|{}.BUILD.0",
+                m.solution_config, m.solution_platform
+            )
+            .to_ascii_uppercase()
+        };
+        for mapping in mappings.iter() {
+            *counts.entry(key(mapping)).or_insert(0) += 1;
+        }
+        mappings.retain(|m| {
+            let k = key(m);
+            builds.contains(&k) && counts[&k] == 1
+        });
+    }
+    let solution_dir = Path::new(solution)
         .parent()
         .unwrap_or_else(|| Path::new(""));
     for project in paths {
@@ -286,6 +315,231 @@ fn scan_solutions(root: &Path, request: &ScanRequest, result: &mut ScanResult) {
     result
         .hosts
         .sort_by(|left, right| left.project_file.cmp(&right.project_file));
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishCandidate {
+    root: String,
+    solution: String,
+    build_config: String,
+    web: Option<String>,
+    api: Option<String>,
+    scan: ScanResult,
+}
+
+// Published output may not exist before the first build. Only trust its source directory.
+fn source_directory(raw: &str) -> Option<PathBuf> {
+    let path = local_path(raw)?;
+    path.ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")))?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+fn local_path(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw.trim().replace('/', "\\"));
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn local_dir(path: &Path) -> bool {
+    path.parent().is_some()
+        && path
+            .ancestors()
+            .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !is_link(&m)))
+}
+
+fn publish_host(scan: &ScanResult, root: &Path, dir: Option<&Path>, name: &str) -> Option<String> {
+    let mut matches = scan.hosts.iter().filter(|host| {
+        let path = root.join(&host.project_file);
+        if let Some(dir) = dir {
+            return path
+                .parent()
+                .is_some_and(|p| relative_label(p).eq_ignore_ascii_case(&relative_label(dir)));
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        stem.rsplit('.')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    });
+    matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .map(|h| h.project_file.clone())
+}
+
+pub(super) fn publish_candidates(
+    db: &rusqlite::Connection,
+    project: i64,
+    environment: u8,
+) -> Result<Vec<PublishCandidate>, TestEnvError> {
+    if project <= 0 || !(1..=4).contains(&environment) {
+        return Err(super::config_profile::invalid_input());
+    }
+    // Never send server paths, account data or deployment options to the test page.
+    let mut query = db.prepare(
+        "SELECT a.build_mode, json_extract(a.config_items_json,'$.slnPath'),
+         json_extract(a.config_items_json,'$.webClient.clientPath'),
+         json_extract(a.config_items_json,'$.webApiHost.clientPath'), t.tfs_local_path
+         FROM t_app_config a LEFT JOIN t_team_foundation_server t ON t.id =
+         CASE WHEN a.dll_mode='TFS' AND json_valid(a.dll_mode_value) THEN json_extract(a.dll_mode_value,'$.id') END
+         WHERE a.project_id=?1 AND a.environment=?2 AND json_valid(a.config_items_json) ORDER BY a.id"
+    )?;
+    let rows = query
+        .query_map(rusqlite::params![project, environment], |row| {
+            let string = |i| {
+                row.get::<_, Option<String>>(i)
+                    .map(Option::unwrap_or_default)
+            };
+            Ok((string(0)?, string(1)?, string(2)?, string(3)?, string(4)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut found = BTreeMap::new();
+    for (mode, explicit, web_path, api_path, workspace) in rows {
+        let web_dir = source_directory(&web_path);
+        let api_dir = source_directory(&api_path);
+        let dirs: Vec<_> = web_dir.iter().chain(&api_dir).collect();
+        let workspace = local_path(&workspace)
+            .filter(|p| local_dir(p) && dirs.iter().all(|dir| dir.starts_with(p)));
+        let preferred = local_path(&explicit)
+            .filter(|p| has_extension(p, "sln") && p.parent().is_some_and(local_dir));
+        let mut solutions = Vec::new();
+        if let Some(path) = &preferred {
+            solutions.push(path.clone());
+        }
+        // Only list immediate children of ancestors, never walk a drive or adjacent projects.
+        if let Some(dir) = dirs.first().filter(|p| local_dir(p)) {
+            for ancestor in dir.ancestors().take(7).take_while(|p| p.parent().is_some()) {
+                let before = solutions.len();
+                if dirs.iter().all(|d| d.starts_with(ancestor)) {
+                    if let Ok(entries) = fs::read_dir(ancestor) {
+                        for entry in entries.flatten() {
+                            if has_extension(&entry.path(), "sln")
+                                && !solutions.contains(&entry.path())
+                            {
+                                solutions.push(entry.path());
+                            }
+                        }
+                    }
+                }
+                if (workspace.is_none() && solutions.len() > before)
+                    || workspace.as_deref() == Some(ancestor)
+                    || ancestor.join("$tf").is_dir()
+                    || ancestor.join(".git").exists()
+                    || ancestor.join(".svn").is_dir()
+                {
+                    break;
+                }
+            }
+        } else if let Some(root) = workspace.as_ref() {
+            if let Ok(entries) = fs::read_dir(root) {
+                solutions.extend(
+                    entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| has_extension(p, "sln")),
+                );
+            }
+        }
+        for path in solutions {
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let root = if dirs.iter().all(|d| d.starts_with(parent)) {
+                parent
+            } else if let Some(mapped) = workspace.as_deref().filter(|w| parent.starts_with(w)) {
+                mapped
+            } else {
+                continue;
+            };
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let solution = relative_label(relative);
+            let build = if mode.eq_ignore_ascii_case("Release") {
+                "Release"
+            } else {
+                "Debug"
+            };
+            let request = ScanRequest {
+                build_config: Some(build.into()),
+                ..Default::default()
+            };
+            let mut scan = ScanResult {
+                solutions: vec![solution.clone()],
+                ..Default::default()
+            };
+            scan_solution(root, &solution, &request, &mut scan);
+            let web = publish_host(&scan, root, web_dir.as_deref(), "WebClient");
+            let api = publish_host(&scan, root, api_dir.as_deref(), "WebApiHost");
+            if web == api
+                || (web_dir.is_some() && web.is_none())
+                || (api_dir.is_some() && api.is_none())
+            {
+                continue;
+            }
+            let hosts: Vec<_> = scan
+                .hosts
+                .iter()
+                .filter(|h| {
+                    web.as_ref() == Some(&h.project_file) || api.as_ref() == Some(&h.project_file)
+                })
+                .collect();
+            let supports = |config: &str| {
+                hosts[0].platform_mappings.iter().any(|m| {
+                    m.solution_config.eq_ignore_ascii_case(config)
+                        && hosts.iter().all(|h| {
+                            h.platform_mappings.iter().any(|p| {
+                                p.solution_config.eq_ignore_ascii_case(config)
+                                    && p.solution_platform
+                                        .eq_ignore_ascii_case(&m.solution_platform)
+                            })
+                        })
+                })
+            };
+            let build_config = if supports(build) {
+                build.to_string()
+            } else {
+                let mut configs: Vec<_> = hosts[0]
+                    .platform_mappings
+                    .iter()
+                    .map(|m| m.solution_config.clone())
+                    .filter(|c| supports(c))
+                    .collect();
+                configs.sort();
+                configs.dedup();
+                if configs.len() != 1 {
+                    continue;
+                }
+                configs.remove(0)
+            };
+            let key = (
+                relative_label(&path).to_lowercase(),
+                build_config.to_lowercase(),
+            );
+            found.insert(
+                key,
+                PublishCandidate {
+                    root: relative_label(root),
+                    solution,
+                    build_config,
+                    web,
+                    api,
+                    scan,
+                },
+            );
+            if preferred.as_ref() == Some(&path) {
+                break;
+            }
+        }
+    }
+    Ok(found.into_values().collect())
 }
 
 fn scan_pda(root: &Path, result: &mut ScanResult) {
@@ -420,12 +674,10 @@ fn launch_candidates(
     project_file: &str,
     diagnostics: &mut Vec<String>,
 ) -> Vec<LaunchCandidate> {
-    let Some(settings) = read_under(root, launch_file)
-        .and_then(|data| serde_json::from_slice::<Value>(without_utf8_bom(&data)).ok())
+    let Some(settings) =
+        read_under(root, launch_file).and_then(|data| super::preflight::parse_config(&data).ok())
     else {
-        diagnostics.push(format!(
-            "{project_file} 缺少可读取的 Properties/launchSettings.json。"
-        ));
+        diagnostics.push(format!("{project_file} 的启动配置不可读取或 JSONC 无效。"));
         return Vec::new();
     };
     let Some(profiles) = settings.get("profiles").and_then(Value::as_object) else {
@@ -441,6 +693,9 @@ fn launch_candidates(
         .iter()
         .filter_map(|(name, profile)| {
             let profile = profile.as_object()?;
+            if profile.get("commandName").and_then(Value::as_str) != Some("Project") {
+                return None;
+            }
             let aspnetcore_environment = profile
                 .get("environmentVariables")
                 .and_then(|vars| vars.get("ASPNETCORE_ENVIRONMENT"))
@@ -480,8 +735,7 @@ fn launch_candidates(
                     })
                     .map(|path| display_path(root, &path))
             } else {
-                (profile.get("commandName").and_then(Value::as_str) == Some("Project"))
-                    .then(|| display_path(root, source_dir))
+                Some(display_path(root, source_dir))
             };
             let environment = aspnetcore_environment.as_deref();
             Some(LaunchCandidate {
@@ -653,6 +907,9 @@ Global
  GlobalSection(ProjectConfigurationPlatforms) = postSolution
   {AAAAAAAA-0000-0000-0000-000000000000}.Debug|x64.ActiveCfg = DevBuild|x64
   {AAAAAAAA-0000-0000-0000-000000000000}.Debug|x64.Build.0 = DevBuild|x64
+  {AAAAAAAA-0000-0000-0000-000000000000}.Debug|x86.ActiveCfg = Debug|x86
+  {AAAAAAAA-0000-0000-0000-000000000000}.Debug|X86.ActiveCfg = Other|x86
+  {AAAAAAAA-0000-0000-0000-000000000000}.Debug|x86.Build.0 = Debug|x86
   {BBBBBBBB-0000-0000-0000-000000000000}.Debug|x64.ActiveCfg = Debug|AnyCPU
  EndGlobalSection
 EndGlobal"#,
@@ -672,6 +929,7 @@ EndGlobal"#,
             r#"{"scripts":{"dev":"do not expose executable text","check":"test"}}"#,
         );
         let launch = r#"{
+          // JSONC
           "profiles": {
             "Local": {
               "commandName": "Project",
@@ -707,6 +965,15 @@ EndGlobal"#,
         );
         assert_eq!(result.hosts[0].platform_mappings.len(), 1);
         assert_eq!(result.hosts[0].platform_mappings[0].project_platform, "x64");
+        assert_eq!(
+            result.hosts[0]
+                .launch
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Local"]
+        );
+        assert!(result.hosts[1].platform_mappings.is_empty());
         let local = result.hosts[0]
             .launch
             .iter()
@@ -739,6 +1006,102 @@ EndGlobal"#,
         let public = serde_json::to_string(&result).unwrap();
         assert!(!public.contains("HIDDEN"));
         assert!(!public.contains("do not expose executable text"));
+
+        fixture.write("second.sln", "");
+        let mut request = ScanRequest {
+            probe_powershell: false,
+            csharp_root: Some(fixture.0.display().to_string()),
+            solution: None,
+            pda_root: None,
+            build_config: None,
+            platform: None,
+        };
+        let mut ambiguous = ScanResult::default();
+        scan_solutions(&fixture.0, &request, &mut ambiguous);
+        assert_eq!(ambiguous.solutions.len(), 2);
+        assert!(ambiguous.hosts.is_empty());
+        request.solution = Some("nested/test.sln".into());
+        let selected = scan(request).unwrap();
+        assert_eq!(selected.hosts[0].platform_mappings.len(), 1);
+        assert_eq!(
+            selected.hosts[0].platform_mappings[0].solution_platform,
+            "x64"
+        );
+    }
+
+    #[test]
+    fn publish_candidates_match_outputs_and_respect_environment() {
+        let fixture = ScanFixture::new();
+        fixture.write("src/WebClient/WebClient.csproj", "<Project/>");
+        fixture.write("src/WebClient/Properties/launchSettings.json", r#"{"profiles":{"Local":{"commandName":"Project","environmentVariables":{"ASPNETCORE_ENVIRONMENT":"Development"}}}}"#);
+        let solution = r#"Microsoft Visual Studio Solution File, Format Version 12.00
+Project("{11111111-0000-0000-0000-000000000000}") = "WebClient", "src\WebClient\WebClient.csproj", "{AAAAAAAA-0000-0000-0000-000000000000}"
+EndProject
+Global
+ GlobalSection(ProjectConfigurationPlatforms) = postSolution
+  {AAAAAAAA-0000-0000-0000-000000000000}.Debug|x64.ActiveCfg = Debug|x64
+  {AAAAAAAA-0000-0000-0000-000000000000}.Debug|x64.Build.0 = Debug|x64
+ EndGlobalSection
+EndGlobal"#;
+        fixture.write("One.sln", solution);
+        fixture.write("Wrong.sln", &solution.replace("src", "other"));
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t_app_config(id,project_id,environment,build_mode,config_items_json,dll_mode,dll_mode_value);
+        CREATE TABLE t_team_foundation_server(id,tfs_local_path);").unwrap();
+        let items = serde_json::json!({"webClient":{"clientPath":fixture.0.join("src/WebClient/bin/Debug/net8.0")}});
+        db.execute(
+            "INSERT INTO t_app_config VALUES(1,7,1,'Debug',?1,'全部',NULL)",
+            [items.to_string()],
+        )
+        .unwrap();
+        assert!(publish_candidates(&db, 8, 1).unwrap().is_empty());
+        assert!(publish_candidates(&db, 7, 3).unwrap().is_empty());
+        let rows = publish_candidates(&db, 7, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].web.as_deref(),
+            Some("src/WebClient/WebClient.csproj")
+        );
+        assert_eq!(rows[0].scan.hosts[0].launch[0].name, "Local");
+        fixture.write("Two.sln", solution);
+        assert_eq!(publish_candidates(&db, 7, 1).unwrap().len(), 2);
+        db.execute(
+            "UPDATE t_app_config SET config_items_json=json_set(config_items_json,'$.slnPath',?1)",
+            [fixture.0.join("Two.sln").to_str().unwrap()],
+        )
+        .unwrap();
+        let rows = publish_candidates(&db, 7, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].solution, "Two.sln");
+        assert!(local_path(r"\\host\external\app.sln").is_none());
+        assert!(local_path(r"C:\demo\..\outside.sln").is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a local application database with publish paths"]
+    fn publish_candidates_readonly_fixture() {
+        let db = rusqlite::Connection::open_with_flags(
+            std::env::var_os("SMOM_PUBLISH_FIXTURE").unwrap(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        for id in [1, 2, 4, 5, 6, 8] {
+            let rows = publish_candidates(&db, id, 1).unwrap();
+            println!(
+                "project {id}: {:?}",
+                rows.iter()
+                    .map(|v| (
+                        &v.solution,
+                        &v.build_config,
+                        v.web.is_some(),
+                        v.api.is_some()
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            if id == 1 {
+                assert!(rows.iter().any(|v| v.web.is_some() && v.api.is_some()));
+            }
+        }
     }
 
     #[test]

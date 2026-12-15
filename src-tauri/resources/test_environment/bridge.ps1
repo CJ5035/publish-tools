@@ -241,6 +241,8 @@ function Observe-Vs($dte, $process, [string]$projectPath) {
         vsPid = $process.pid
         vsCreated = $process.created
         solutionPath = [string]$solution.FullName
+        emptyWindow = (-not $solution.IsOpen -and [string]::IsNullOrEmpty($solution.FullName) -and
+            $solution.Projects.Count -eq 0 -and $dte.Documents.Count -eq 0)
         projectPath = $project.Path
         uniqueName = if ($null -ne $project) { [string]$project.UniqueName } else { $null }
         debugMode = [int]$debugger.CurrentMode
@@ -288,6 +290,7 @@ function Invoke-VsAction($request) {
     $allowed = @('op','runId','component','solutionPath','projectPath','vsPid','vsCreated')
     switch -CaseSensitive ($request.op) {
         'openSolution' { $allowed += @('create','probeSpec') }
+        'closeOwnedVs' { $allowed += 'emptyOnly' }
         'setBuildContext' { $allowed += @('context','fields','original') }
         'build' { $allowed += 'context' }
         'startDebug' { $allowed += @('context','existingTarget') }
@@ -340,8 +343,10 @@ function Invoke-VsAction($request) {
     if ($request.op -cin @('inspectVs','inspectDebug')) {
         return @{ process = $process; state = $state; instances = @() }
     }
-    if ($request.op -ceq 'closeOwnedVs' -and -not $state.solutionPath) {
+    if ($request.op -ceq 'closeOwnedVs' -and $request.emptyOnly -eq $true) {
         Assert-Idle $state
+        if (!$state.emptyWindow -or $dte.Solution.IsOpen -or $dte.Documents.Count -ne 0 -or
+            $dte.Solution.Projects.Count -ne 0 -or $dte.Solution.FullName) { throw 'VS no longer empty' }
         $null = $dte.Quit()
         return @{ process = (Process-Identity $request.vsPid); state = $null; instances = @() }
     }
@@ -486,16 +491,28 @@ try {
         }
         'parseSql' {
             if ($request.connections -isnot [array] -or $request.connections.Count -gt 128) { exit 2 }
+            $i = 0
             $bindings = foreach ($connection in $request.connections) {
                 if ($connection -isnot [string]) { exit 2 }
                 try {
-                    $builder = [System.Data.SqlClient.SqlConnectionStringBuilder]::new($connection)
-                    @{
-                        dataSource = [System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('DataSource').GetValue($builder)
-                        database = [System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('InitialCatalog').GetValue($builder)
+                    if ($request.PSObject.Properties['oracle'] -and $request.oracle[$i] -eq $true) {
+                        $builder = [System.Data.Common.DbConnectionStringBuilder]::new()
+                        [System.Data.Common.DbConnectionStringBuilder].GetProperty('ConnectionString').SetValue($builder, $connection)
+                        $source = [string]$builder['Data Source']
+                        $schema = [string]$builder['User Id']
+                        if (!$source -or !$schema) { throw 'Invalid Oracle connection' }
+                        @{ dataSource = $source; database = $schema }
+                    } else {
+                        $builder = [System.Data.SqlClient.SqlConnectionStringBuilder]::new($connection)
+                        @{
+                            dataSource = [System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('DataSource').GetValue($builder)
+                            database = [System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('InitialCatalog').GetValue($builder)
+                        }
                     }
                 } catch {
                     $null
+                } finally {
+                    $i++
                 }
             }
             $reply = @{ bindings = @($bindings) }

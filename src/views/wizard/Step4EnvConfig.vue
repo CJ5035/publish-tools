@@ -280,7 +280,7 @@ function buildSummaryRows(): { service: string; server: string; path: string }[]
 function buildConfigItems(env: number): RowAppconfigType {
   // 迁自 Step6Confirm.buildConfigItems（MsBuild 快照语义不变：insert 分支在 submitEnv 内处理）
   const c = draft.envConfig[env];
-  const items: any = { isRebuild: 1, isBackup: 0, isNewVersion: draft.project.isNewVersion, backupBasePath: null };
+  const items: any = { slnPath: draft.project.slnPath, isRebuild: 1, isBackup: 0, isNewVersion: draft.project.isNewVersion, backupBasePath: null };
   for (const name of NORMAL_SERVICES) {
     const svc = c.services.find((s) => s.name === name)!;
     const { serverIds, serverArr } = svc.enabled

@@ -21,14 +21,12 @@ use uuid::Uuid;
 #[serde(rename_all = "kebab-case")]
 enum ConnectorKind {
     DatabaseMcp,
-    TfsMcp,
 }
 
 impl ConnectorKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::DatabaseMcp => "database-mcp",
-            Self::TfsMcp => "tfs-mcp",
         }
     }
 }
@@ -81,6 +79,47 @@ const IDENTITY_SQL: &str = "SELECT SERVERPROPERTY('ServerName') AS instance_name
  CONNECTIONPROPERTY('local_net_address') AS local_net_address, CONNECTIONPROPERTY('local_tcp_port') AS local_tcp_port";
 const COUNT_SUFFIX: &str =
     ", COUNT(*) AS unlicensed_count FROM SYS_APP_LNS WHERE ID LIKE 'Unlicensed%'";
+const ORACLE_IDENTITY: &str = r#"SELECT SYS_CONTEXT('USERENV','SERVER_HOST') || '/' || SYS_CONTEXT('USERENV','INSTANCE_NAME') || '/' || SYS_CONTEXT('USERENV','DB_UNIQUE_NAME') || '/' || SYS_CONTEXT('USERENV','SERVICE_NAME') AS "instance_name",
+ SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS "database_name", NULL AS "local_net_address", NULL AS "local_tcp_port""#;
+
+fn probe_sql(database_type: &str, count: bool) -> Result<String, TestEnvError> {
+    if database_type.eq_ignore_ascii_case("Oracle") {
+        let sample = if count {
+            r#", (SELECT COUNT(*) FROM SYS_APP_LNS WHERE ID LIKE 'Unlicensed%') AS "unlicensed_count""#
+        } else {
+            ""
+        };
+        return Ok(format!("{ORACLE_IDENTITY}{sample} FROM DUAL"));
+    }
+    if !database_type
+        .replace(' ', "")
+        .eq_ignore_ascii_case("SqlServer")
+    {
+        return Err(super::run::error("UnsupportedDatabaseType"));
+    }
+    Ok(format!(
+        "{IDENTITY_SQL}{}",
+        if count { COUNT_SUFFIX } else { "" }
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseProject {
+    pub name: String,
+    pub environment: String,
+    pub database_type: String,
+}
+
+pub(super) async fn list_projects(
+    snapshot: &super::run::SnapshotConnector,
+) -> Result<Vec<DatabaseProject>, TestEnvError> {
+    if snapshot.item.kind != "database-mcp" {
+        return Err(invalid_input());
+    }
+    Session::open(snapshot).await?.projects().await
+}
+
 const IDENTITY_COLUMNS: &[&str] = &[
     "instance_name",
     "database_name",
@@ -167,26 +206,6 @@ impl Session {
         Ok(Some(reply))
     }
 
-    pub async fn call_tfs_text(
-        &mut self,
-        connector: &super::run::SnapshotConnector,
-        name: &'static str,
-        arguments: JsonObject,
-    ) -> Result<String, TestEnvError> {
-        let reply = match self.call_result(name, arguments.clone()).await? {
-            None if matches!(name, "tfs_status" | "tfs_history" | "tfs_diff") => {
-                *self = Self::open(connector).await?;
-                self.call_result(name, arguments).await?
-            }
-            reply => reply,
-        }
-        .ok_or_else(unavailable)?;
-        let [block] = reply.content.as_slice() else {
-            return Err(unavailable());
-        };
-        Ok(block.as_text().ok_or_else(unavailable)?.text.clone())
-    }
-
     fn payload(reply: CallToolResult) -> Result<serde_json::Value, TestEnvError> {
         if let Some(value) = reply.structured_content {
             return Ok(value);
@@ -196,6 +215,37 @@ impl Session {
         };
         let text = block.as_text().ok_or_else(unavailable)?;
         serde_json::from_str(&text.text).map_err(|_| unavailable())
+    }
+
+    pub(super) async fn projects(&self) -> Result<Vec<DatabaseProject>, TestEnvError> {
+        if self.tool("list_projects").is_err() {
+            return Err(TestEnvError::new(
+                "CatalogUnavailable",
+                "请升级数据库 MCP 服务以读取测试项目列表",
+            ));
+        }
+        let reply = self
+            .call_result("list_projects", JsonObject::new())
+            .await?
+            .ok_or_else(unavailable)?;
+        let mut payload = Self::payload(reply)?;
+        let mut rows: Vec<DatabaseProject> =
+            serde_json::from_value(payload["projects"].take()).map_err(|_| unavailable())?;
+        rows.retain(|p| p.environment == "测试");
+        let mut names = std::collections::HashSet::new();
+        for row in &mut rows {
+            row.name = row.name.trim().to_owned();
+            if row.name.is_empty()
+                || row.name.chars().any(char::is_control)
+                || !names.insert(row.name.to_lowercase())
+            {
+                return Err(TestEnvError::new(
+                    "AmbiguousProject",
+                    "数据库 MCP 返回空白或重名测试项目，请先核对项目名称",
+                ));
+            }
+        }
+        Ok(rows)
     }
 
     async fn query_once(
@@ -211,11 +261,7 @@ impl Session {
             .get("properties")
             .and_then(serde_json::Value::as_object)
             .ok_or_else(unavailable)?;
-        let sql = if count {
-            format!("{IDENTITY_SQL}{COUNT_SUFFIX}")
-        } else {
-            IDENTITY_SQL.into()
-        };
+        let sql = probe_sql(database_type, count)?;
         let mut args = JsonObject::from_iter([
             ("project".into(), project.into()),
             ("environment".into(), environment.into()),
@@ -228,7 +274,7 @@ impl Session {
         }
         self.call_result("query_sql", args)
             .await?
-            .map(|reply| DatabaseReading::parse(Self::payload(reply)?, count))
+            .map(|reply| DatabaseReading::parse_for(Self::payload(reply)?, count, database_type))
             .transpose()
     }
 
@@ -318,6 +364,7 @@ fn validate_arguments(schema: &JsonObject, args: &JsonObject) -> Result<(), Test
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DatabaseIdentity {
+    pub oracle_source_hash: Option<String>,
     pub instance: String,
     pub database: String,
     pub address: Option<std::net::IpAddr>,
@@ -330,7 +377,30 @@ pub(super) struct DatabaseReading {
 }
 
 impl DatabaseReading {
+    #[cfg(test)]
     fn parse(value: serde_json::Value, count: bool) -> Result<Self, TestEnvError> {
+        Self::parse_for(value, count, "SqlServer")
+    }
+    fn parse_for(
+        value: serde_json::Value,
+        count: bool,
+        database_type: &str,
+    ) -> Result<Self, TestEnvError> {
+        let oracle = database_type.eq_ignore_ascii_case("Oracle");
+        let oracle_source_hash = if oracle {
+            Some(
+                value["oracleSourceHash"]
+                    .as_str()
+                    .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(unavailable)?
+                    .to_ascii_uppercase(),
+            )
+        } else {
+            if !value["oracleSourceHash"].is_null() {
+                return Err(unavailable());
+            }
+            None
+        };
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Reply {
@@ -380,12 +450,23 @@ impl DatabaseReading {
             )
         };
         let count = if count {
-            Some(row[4].as_u64().ok_or_else(unavailable)?)
+            Some(
+                row[4]
+                    .as_u64()
+                    .or_else(|| {
+                        if !oracle {
+                            return None;
+                        }
+                        row[4].as_str()?.parse::<u64>().ok()
+                    })
+                    .ok_or_else(unavailable)?,
+            )
         } else {
             None
         };
         Ok(Self {
             identity: DatabaseIdentity {
+                oracle_source_hash,
                 instance,
                 database,
                 address,
@@ -404,6 +485,100 @@ fn unavailable() -> TestEnvError {
 mod phase3_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn oracle_probe_checks_identity_and_numeric_count() {
+        let sql = probe_sql("Oracle", true).unwrap();
+        assert!(
+            sql.contains("SYS_CONTEXT") && sql.contains("FROM DUAL") && sql.contains("SYS_APP_LNS")
+        );
+        assert!(!probe_sql("Oracle", false).unwrap().contains("SYS_APP_LNS"));
+        assert!(probe_sql("MySql", true).is_err());
+        let mut response = json!({"columns":["instance_name","database_name","local_net_address","local_tcp_port","unlicensed_count"],
+            "rows":[["db/inst/db1/demo","MES",null,null,"0"]],"rowCount":1,"truncated":false,
+            "oracleSourceHash":"21A4103411C650AE19E1E57DBAECA81369A25BC5A0D3EC9F6FDD9D2C5A930CFF"});
+        let read = |v: &serde_json::Value| DatabaseReading::parse_for(v.clone(), true, "Oracle");
+        assert_eq!(read(&response).unwrap().count, Some(0));
+        assert!(DatabaseReading::parse(response.clone(), true).is_err());
+        response["rows"][0][4] = json!(2);
+        assert_eq!(read(&response).unwrap().count, Some(2));
+        response["oracleSourceHash"] = json!(null);
+        assert!(read(&response).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an authorized local test connector; lists metadata only"]
+    async fn oracle_catalog_local_readonly() {
+        let db = Connection::open_with_flags(
+            std::env::var_os("SMOM_CATALOG_FIXTURE").unwrap(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let items = list(&db).unwrap();
+        let item = items
+            .iter()
+            .find(|item| item.endpoint.starts_with("http://127.0.0.1:15035/"))
+            .unwrap();
+        let (item, credential_ref) = get(&db, &item.id).unwrap();
+        let projects = list_projects(&super::super::run::SnapshotConnector {
+            item,
+            credential_ref,
+        })
+        .await
+        .unwrap();
+        assert!(projects.iter().all(|p| p.environment == "测试"));
+        println!(
+            "Test catalog: {} entries; SQL Server {}, Oracle {}, primary {}, alias {}",
+            projects.len(),
+            projects
+                .iter()
+                .filter(|p| p.database_type == "SqlServer")
+                .count(),
+            projects
+                .iter()
+                .filter(|p| p.database_type == "Oracle")
+                .count(),
+            projects.iter().any(|p| p.name == "中恒"),
+            projects.iter().any(|p| p.name == "中恒HF")
+        );
+    }
+
+    #[tokio::test]
+    async fn oracle_catalog_reads_only_test_projects() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let router = Router::new().route("/mcp",post(|Json(body):Json<serde_json::Value>| async move {
+            let result = match body["method"].as_str() {
+                Some("initialize")=>json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
+                Some("tools/list")=>json!({"tools":[{"name":"list_projects","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}),
+                Some("tools/call")=>{
+                    assert_eq!(body["params"]["name"], "list_projects");
+                    let data = json!({"projects":[{"name":"Demo","environment":"测试","databaseType":"Oracle"},{"name":"Prod","environment":"正式","databaseType":"SqlServer"}]});
+                    json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
+                }
+                _=>return StatusCode::ACCEPTED.into_response()
+            };
+            Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let snap = super::super::run::SnapshotConnector {
+            item: ConnectorItem {
+                id: Uuid::new_v4().to_string(),
+                version: 1,
+                kind: "database-mcp".into(),
+                transport: "http".into(),
+                endpoint,
+                has_credential: false,
+            },
+            credential_ref: None,
+        };
+        let rows = list_projects(&snap).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Demo");
+        assert_eq!(rows[0].database_type, "Oracle");
+        server.abort();
+    }
 
     #[tokio::test]
     async fn phase4_connector_http_and_rpc_failures_are_not_readings() {
@@ -426,7 +601,7 @@ mod phase3_tests {
                 let id=&body["id"];
                 let result=match body["method"].as_str(){
                     Some("initialize")=>json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
-                    Some("tools/list")=>json!({"tools":(["tfs_status","tfs_checkout","query_sql"].map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"environment":{"type":"string"},"sql":{"type":"string"}}}})))}),
+                    Some("tools/list")=>json!({"tools":(["query_sql"].map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"environment":{"type":"string"},"sql":{"type":"string"}}}})))}),
                     Some("tools/call")=>{
                         let n=counter.fetch_add(1,Ordering::SeqCst);
                         if n==0{return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":503,"message":"fixture"}})).into_response()}
@@ -457,27 +632,29 @@ mod phase3_tests {
         };
         assert!(Session::open(&snap).await.is_err());
         snap.item.endpoint = format!("{endpoint}/mcp");
-        let mut session = Session::open(&snap).await.unwrap();
+        let session = Session::open(&snap).await.unwrap();
         assert!(session
             .call_result("query_sql", JsonObject::new())
             .await
             .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(session
-            .call_tfs_text(&snap, "tfs_checkout", JsonObject::new())
-            .await
-            .is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let mut reader = Session::open(&snap).await.unwrap();
-        assert_eq!(
-            reader
-                .call_tfs_text(&snap, "tfs_status", JsonObject::new())
+        for _ in 0..2 {
+            let reader = Session::open(&snap).await.unwrap();
+            assert!(reader
+                .call_result("query_sql", JsonObject::new())
                 .await
-                .unwrap(),
-            "verified"
-        );
+                .unwrap()
+                .is_none());
+        }
+        let mut reader = Session::open(&snap).await.unwrap();
+        assert!(reader
+            .call_result("query_sql", JsonObject::new())
+            .await
+            .unwrap()
+            .is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         let expected = DatabaseIdentity {
+            oracle_source_hash: None,
             instance: "testhost".into(),
             database: "fixture".into(),
             address: Some("127.0.0.1".parse().unwrap()),
@@ -508,7 +685,7 @@ mod phase3_tests {
         }
     }
     #[test]
-    fn phase3_tfs_history_accepts_a_string_with_a_nullable_path_schema() {
+    fn phase3_connector_accepts_a_string_with_a_nullable_path_schema() {
         let schema = json!({
             "properties": {
                 "workingDirectory": { "type": "string" },
@@ -569,7 +746,7 @@ fn connector_row(row: &Row<'_>) -> rusqlite::Result<(ConnectorItem, Option<Strin
 }
 
 pub(super) fn list(db: &Connection) -> Result<Vec<ConnectorItem>, TestEnvError> {
-    let mut query = db.prepare("SELECT id,version,kind,transport,endpoint,credential_ref FROM t_test_env_connector ORDER BY kind,endpoint,id")?;
+    let mut query = db.prepare("SELECT id,version,kind,transport,endpoint,credential_ref FROM t_test_env_connector WHERE kind='database-mcp' ORDER BY kind,endpoint,id")?;
     let rows = query.query_map([], connector_row)?;
     let targets = credentials::active_business_targets();
     rows.map(|row| {

@@ -126,6 +126,7 @@ impl Drop for Registration {
 
 pub struct TestEnvironmentManager {
     initialization: Result<(), TestEnvError>,
+    drafts: Mutex<HashMap<String, mcp_handler::DraftDelivery>>,
     config_write: Mutex<()>,
     workers: Workers,
     held_files: csharp::HeldFiles,
@@ -160,6 +161,7 @@ impl TestEnvironmentManager {
             });
         Self {
             initialization,
+            drafts: Default::default(),
             config_write: Mutex::new(()),
             workers: Default::default(),
             jobs: Default::default(),

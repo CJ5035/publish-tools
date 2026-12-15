@@ -5,7 +5,8 @@ export type HostChoice = {
 	projectFile: string; launchProfile: string; expectedEnvironment?: string; workingDirectory?: string;
 	probe?: { path: string; status: number; marker?: string };
 };
-export type Account = { alias: string; username: string; expectedOrg: string; credentialRef?: string };
+export type LoginTarget = 'webLocal' | 'webRun' | 'webExisting' | 'pdaRun' | 'pdaExisting' | 'pdaShared';
+export type Account = { allowedTargets?: LoginTarget[]; alias: string; username: string; expectedOrg: string; credentialRef?: string };
 export type EvidenceSource = { kind: 'localConfig'; path: string } | { kind: 'identityEndpoint'; url: string };
 export type Backend = { source: 'runApi' | 'existingApi'; url?: string; identityEvidence?: string; evidenceSource?: EvidenceSource };
 
@@ -16,6 +17,10 @@ export type StartRequest = {
 	webClientMode?: NonNullable<ProfileConfig['web']>['mode'];
 	webAccountAlias?: string;
 	pdaAccountAlias?: string;
+	webAutoLogin?: boolean;
+	webBackendSource?: Backend['source'];
+	pdaBackendSource?: Backend['source'];
+	expectedRevision?: number;
 };
 
 export type RunStatus = 'Accepted' | 'Preflighting' | 'Starting' | 'Verifying' | 'Ready' | 'Stopping' | 'Stopped' | 'Failed' | 'NeedsAttention';
@@ -24,7 +29,7 @@ export type RunCheck = RunMessage & {
 	component: Component | null; status: 'Verified' | 'Unverified' | 'Failed';
 	checkedUtc: string; source: string; field?: string;
 };
-export type CheckRequest = Pick<StartRequest, 'profileId' | 'webClientMode' | 'webAccountAlias' | 'pdaAccountAlias'> & { components?: Component[] };
+export type CheckRequest = Pick<StartRequest, 'profileId' | 'webClientMode' | 'webAccountAlias' | 'pdaAccountAlias' | 'webAutoLogin' | 'webBackendSource' | 'pdaBackendSource'> & { components?: Component[] };
 export type CheckSummary = {
 	profileId: string; revision: number; components: Component[]; checks: RunCheck[]; canStart: boolean;
 };
@@ -71,17 +76,19 @@ export type WorkspaceHold = {
 	displayPath: string; access: string; ownerState: string; resolution: string | null; canConfirm: boolean;
 };
 
+export type DatabaseProject = { name: string; environment: string; databaseType: string };
 export interface ProfileConfig {
+	accounts?: Account[];
+	existingLocalApi?: { url: string; evidenceSource: { kind: 'localConfig'; path: string } };
 	components: Component[];
 	csharp?: { root: string; solution: string; buildConfig: string; platform?: string };
-	web?: HostChoice & { mode: 'Local' | 'Remote'; autoLogin: boolean; account?: Account; backend?: Backend; browser?: string };
+	web?: HostChoice & { mode: 'Local' | 'Remote'; autoLogin: boolean; account?: Account; backend?: Backend };
 	api?: HostChoice;
-	pda?: { root: string; script: string; loginFile: string; homeRoute: string; backend?: Backend; accounts: Account[]; browser?: string };
+	pda?: { root: string; script: string; loginFile: string; homeRoute: string; backend?: Backend; accounts: Account[] };
 	database?: {
 		connectorId: string; project: string; environment: '测试' | '正式'; databaseType: string;
-		aliasTargets?: { alias: string; project: string; connectorId?: string }[];
+		aliasTargets?: { alias: string; project: string; connectorId?: string; databaseType?: string }[];
 	};
-	tfsConnectorId?: string;
 }
 
 type TemplateAccount = Pick<Account, 'alias' | 'expectedOrg'>;
@@ -139,10 +146,19 @@ export interface ScannedHost {
 }
 
 export type ScanResult = { solutions: string[]; hosts: ScannedHost[]; scripts: string[]; diagnostics: string[] };
-export type SecretChange = { scope: 'web' | 'pda'; alias: string; password: string };
-export type SaveRequest = { draft: ProfileDraft; secrets: SecretChange[] };
+export type PublishCandidate = {
+	root: string; solution: string; buildConfig: string;
+	web: string | null; api: string | null; scan: ScanResult;
+};
+export type SecretChange = { scope: 'project'; alias: string; password: string };
+export type SaveRequest = {
+	draft: ProfileDraft;
+	secrets: SecretChange[];
+	rebindFromProjectId?: number;
+	consolidate?: { records: { profileId: string; revision: number }[]; archiveIds: string[] };
+};
 
-export type ConnectorKind = 'database-mcp' | 'tfs-mcp';
+export type ConnectorKind = 'database-mcp';
 export interface ConnectorItem {
 	id: string;
 	version: number;
@@ -165,3 +181,16 @@ export type McpEndpoint = {
 	message?: string;
 };
 export type McpEndpoints = { port: number; publish: McpEndpoint; test: McpEndpoint };
+
+export type DraftRoots = { csharp?: string; pda?: string };
+type DraftHost = { projectFile?: string; launchProfile?: string };
+type DraftSuggestions = {
+  components?: Component[]; solution?: string; buildConfig?: string; platform?: string;
+  api?: DraftHost; web?: DraftHost & { mode?: 'Local' | 'Remote' };
+  pda?: { script?: 'dev'; loginFile?: string; homeRoute?: string };
+};
+type PrepareProjectConfiguration = {
+  requestId: string; correlationId?: string; projectId?: number; projectName?: string;
+  profileId?: string; expectedRevision?: number; roots?: DraftRoots; suggestions: DraftSuggestions;
+};
+export type ProjectDraft = Omit<PrepareProjectConfiguration, 'projectName'> & { projectId: number; draftId: string };

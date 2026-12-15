@@ -81,7 +81,7 @@ const props = defineProps<{ modelValue: boolean; items: ConnectorItem[] }>();
 const emit = defineEmits<{ 'update:modelValue': [value: boolean]; saved: [item: ConnectorItem] }>();
 const { t } = useI18n();
 const label = (key: string) => t(`message.testEnvironment.${key}`);
-const kinds: ConnectorKind[] = ['database-mcp', 'tfs-mcp'];
+const kinds: ConnectorKind[] = ['database-mcp'];
 const draft = ref<ConnectorSaveRequest>();
 const authMode = ref<'keep' | 'replace' | 'clear'>('keep');
 const headers = ref([{ name: 'Authorization', value: '' }]);
