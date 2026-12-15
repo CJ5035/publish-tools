@@ -82,6 +82,49 @@ impl<'a> Cli<'a> {
     fn eval(&self, js: &str) -> Result<Value> {
         Ok(self.call(&["eval", "--stdin"], js)?["result"].take())
     }
+    fn verified_refresh(
+        &self,
+        base: &str,
+        login_id: &str,
+        org: u64,
+        issued: &str,
+    ) -> Result<String> {
+        let list = self.call(&["network", "requests", "--type", "xhr,fetch"], "")?;
+        let rows = list["requests"].as_array().ok_or_else(identity)?;
+        let position = rows
+            .iter()
+            .position(|r| r["request_id"] == login_id)
+            .ok_or_else(identity)?;
+        let url = format!("{base}api/dataportal/invoke");
+        if rows[position]["url"] != url {
+            return Err(identity());
+        }
+        let mut current = issued.to_owned();
+        for row in &rows[position + 1..] {
+            if row["url"] != url || row["method"] != "POST" {
+                continue;
+            }
+            let id = row["request_id"].as_str().ok_or_else(identity)?;
+            let item = self.call(&["network", "request", id], "")?;
+            if item["request_id"] != id
+                || item["url"] != url
+                || item["method"] != "POST"
+                || item["status"] != 200
+                || item["response_body_base64_encoded"] != false
+            {
+                return Err(identity());
+            }
+            let request: Value =
+                serde_json::from_str(item["post_data"].as_str().ok_or_else(identity)?)
+                    .map_err(|_| identity())?;
+            let reply: Value =
+                serde_json::from_str(item["response_body"].as_str().ok_or_else(identity)?)
+                    .map_err(|_| identity())?;
+            current = verified_successor(&request, &reply, org, &current)?.to_owned();
+        }
+        Ok(current)
+    }
+
     fn capture(&self, base: &str, login: bool, prior: &[Value]) -> Result<(Value, Value, String)> {
         let url = format!("{base}api/dataportal/invoke");
         let (api, method) = if login {
@@ -188,6 +231,13 @@ fn number(value: &Value) -> Result<u64> {
     value
         .as_u64()
         .or_else(|| {
+            // SMOM can serialize integral IDs as JSON decimals. Only accept
+            // whole values inside the browser's safe integer range.
+            let n = value.as_f64()?;
+            (value.is_f64() && n.fract() == 0.0 && n > 0.0 && n < 9_007_199_254_740_992.0)
+                .then_some(n as u64)
+        })
+        .or_else(|| {
             value
                 .as_str()
                 .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
@@ -223,6 +273,26 @@ fn verify(response: &Value, user: &str, org: &str) -> Result<(u64, u64)> {
     ticket(response)?;
     Ok((actual, number(&response["Result"]["EmployeeId"])?))
 }
+fn verified_successor<'a>(
+    req: &Value,
+    resp: &'a Value,
+    org: u64,
+    previous: &str,
+) -> Result<&'a str> {
+    let method = req["Method"].as_str().ok_or_else(identity)?;
+    if method.is_empty()
+        || method.eq_ignore_ascii_case("Login")
+        || method.eq_ignore_ascii_case("Logout")
+        || ticket(req)? != previous
+        || number(&req["Context"]["InvOrgId"])? != org
+        || resp["Success"] != true
+        || number(&resp["Context"]["InvOrgId"])? != org
+    {
+        return Err(identity());
+    }
+    ticket(resp)
+}
+
 fn business(req: &Value, resp: &Value, emp: u64, org: u64, issued: &str) -> Result<()> {
     if number(&req["Parameters"][0]["Value"]).ok() != Some(emp)
         || number(&req["Context"]["InvOrgId"]).ok() != Some(org)
@@ -320,6 +390,7 @@ pub(super) fn login(
     if cli.eval("location.origin+'/'")? != base {
         return Err(identity());
     }
+    let cli = Cli::new(&name, cancel);
     let (req, res, login_id) = cli.capture(base, true, &[])?;
     let (org, emp) = verify(&res, &account.username, &account.expected_org)?;
     if req["Parameters"][0]["Value"] != account.username {
@@ -334,22 +405,26 @@ pub(super) fn login(
     )?;
     run::authorize_mutation(db, id)?;
     let cli = Cli::new(&name, cancel);
+    let issued = cli.verified_refresh(base, &login_id, org, ticket(&res)?)?;
     cli.call(&["network", "requests", "--clear"], "")?;
     cli.call(
         &["navigate", &format!("{base}#/yunqiAssemblyCollection")],
         "",
     )?;
-    let (request, response, probe_id) = cli.capture(base, false, &[]).map_err(|e| {
-        if e.code == "Cancelled" {
-            e
-        } else {
-            error("BusinessProbeFailed")
-        }
-    })?;
+    let (request, response, probe_id) =
+        Cli::new(&name, cancel)
+            .capture(base, false, &[])
+            .map_err(|e| {
+                if e.code == "Cancelled" {
+                    e
+                } else {
+                    error("BusinessProbeFailed")
+                }
+            })?;
     if login_id == probe_id {
         return Err(identity());
     }
-    business(&request, &response, emp, org, ticket(&res)?)?;
+    business(&request, &response, emp, org, &issued)?;
     let now = run::now();
     let proof = json!({"userCode":res["Result"]["UserCode"],"invOrgId":org.to_string(),"probe":"GetEmpResourceInf","checkedUtc":now,"verified":true,"probeId":probe_id,"employeeId":emp.to_string()});
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -864,6 +939,21 @@ pub(super) fn stop(db: &Connection, id: &str) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase6_identity_requires_current_org_and_exact_user() {
+        let mut body = json!({"Success":true,"Result":{"Code":"001","InvOrgs":[1012]}});
+        assert_eq!(
+            web_identity(&body, "001", "1012").unwrap_err().code,
+            "IdentityUnverified"
+        );
+        body["Result"]["CurInvOrg"] = json!(1012);
+        assert_eq!(
+            web_identity(&body, "1", "1012").unwrap_err().code,
+            "IdentityMismatch"
+        );
+        assert_eq!(web_identity(&body, "001", "1012").unwrap(), 1012);
+    }
+
     use super::*;
     #[test]
     fn phase4_identity_web_login_and_menu_are_distinct() {
@@ -908,6 +998,19 @@ mod tests {
         assert!(menu_result(&json!({"Success":true,"Result":[{}]})));
     }
     #[test]
+    fn phase6_refresh_requires_continuity() {
+        let mut req = json!({"Method":"Read","Context":{"InvOrgId":9,"Ticket":"a"}});
+        let mut resp = json!({"Success":true,"Context":{"InvOrgId":9.0,"Ticket":"b"}});
+        assert_eq!(verified_successor(&req, &resp, 9, "a").unwrap(), "b");
+        assert!(verified_successor(&req, &resp, 9, "other").is_err());
+        resp["Context"]["InvOrgId"] = json!(10);
+        assert!(verified_successor(&req, &resp, 9, "a").is_err());
+        resp["Context"]["InvOrgId"] = json!(9);
+        req["Method"] = json!("Login");
+        assert!(verified_successor(&req, &resp, 9, "a").is_err());
+    }
+
+    #[test]
     fn phase4_identity_server_values() {
         let mut res = json!({"Success":true,"Result":{"UserCode":"001","EmployeeId":17},"Context":{"InvOrgId":"009","Ticket":"fixture"}});
         assert_eq!(verify(&res, "001", "9").unwrap(), (9, 17));
@@ -916,7 +1019,17 @@ mod tests {
             verify(&res, "001", "1").unwrap_err().code,
             "OrganizationMismatch"
         );
-        for v in [json!(0), json!(-1), json!(1.5), json!("+9"), json!(null)] {
+        res["Result"]["EmployeeId"] = json!(17.0);
+        res["Context"]["InvOrgId"] = json!(9.0);
+        assert_eq!(verify(&res, "001", "9").unwrap(), (9, 17));
+        for v in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("+9"),
+            json!(null),
+            json!(9007199254740992.0),
+        ] {
             res["Context"]["InvOrgId"] = v;
             assert_eq!(
                 verify(&res, "001", "9").unwrap_err().code,

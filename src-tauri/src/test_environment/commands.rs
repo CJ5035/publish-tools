@@ -181,7 +181,9 @@ pub async fn test_env_save_recovery_copy(
         let manager = app.state::<TestEnvironmentManager>();
         let db = manager.open(&app)?;
         let id = mutation::run_id(&db, &request.mutation_id)?;
-        manager.with_recovery(&id, |permit| mutation::save_copy(&app, &db, request, permit))
+        manager.with_recovery(&id, |permit| {
+            mutation::save_copy(&app, &db, request, permit)
+        })
     })
     .await
 }
@@ -365,4 +367,113 @@ pub async fn test_env_get_client_config(app: AppHandle) -> Result<Value, TestEnv
 #[tauri::command]
 pub async fn test_env_list_browsers() -> Result<Vec<super::browser::Browser>, TestEnvError> {
     background(super::browser::list).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "source",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum TemplateSource {
+    Profile { profile_id: String },
+    File { path: String },
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExportRequest {
+    profile_id: String,
+    expected_revision: i64,
+    path: String,
+}
+
+pub(super) fn read_template(path: &str) -> Result<config_profile::ProfileTemplate, TestEnvError> {
+    use config_profile::{ProfileTemplate, TEMPLATE_LIMIT};
+    use std::{fs, io::Read, os::windows::fs::MetadataExt};
+    let bad = || TestEnvError::new("InvalidInput", "请选择不超过 1 MiB 的普通模板文件");
+    let meta = fs::symlink_metadata(path).map_err(|_| bad())?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || meta.len() > TEMPLATE_LIMIT {
+        return Err(bad());
+    }
+    let file = fs::File::open(path).map_err(|_| bad())?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(bad());
+    }
+    let mut bytes = Vec::new();
+    file.take(TEMPLATE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| bad())?;
+    ProfileTemplate::parse(&bytes)
+}
+
+#[tauri::command]
+pub async fn test_env_preview_template(
+    app: AppHandle,
+    request: Value,
+) -> Result<Value, TestEnvError> {
+    let source = decode(request)?;
+    background(move || match source {
+        TemplateSource::Profile { profile_id } => {
+            let (template, revision) = app
+                .state::<TestEnvironmentManager>()
+                .get_profile(&app, &profile_id)?
+                .template(None)?;
+            Ok(serde_json::json!({"template":template,"revision":revision}))
+        }
+        TemplateSource::File { path } => Ok(serde_json::json!({"template":read_template(&path)?})),
+    })
+    .await
+}
+
+pub(super) fn write_template(path: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::{fs::OpenOptions, io::Write, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(FILE_GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .open(path)
+        .map_err(|_| "CreateFailed")?;
+    if file.write_all(bytes).and_then(|_| file.sync_all()).is_err() {
+        mutation::delete(&file).map_err(|_| "IncompleteFile")?;
+        return Err("WriteFailed".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn test_env_export_template(app: AppHandle, request: Value) -> Result<(), TestEnvError> {
+    use crate::cmd_module::workspace_commands::{run, write};
+    let ExportRequest {
+        profile_id,
+        expected_revision,
+        path,
+    } = decode(request)?;
+    let handle = app.clone();
+    let bytes = background(move || {
+        handle
+            .state::<TestEnvironmentManager>()
+            .get_profile(&handle, &profile_id)?
+            .template(Some(expected_revision))?
+            .0
+            .bytes()
+    })
+    .await?;
+    run(&app, None, vec![write(&path)], async move {
+        write_template(&path, &bytes)
+    })
+    .await
+    .map_err(|e| {
+        if e.starts_with("ShuttingDown") {
+            TestEnvError::new("ShuttingDown", "正在退出")
+        } else if e.starts_with("WorkspaceBusy") {
+            TestEnvError::new("WorkspaceBusy", "目标目录被占用")
+        } else if e == "IncompleteFile" {
+            TestEnvError::new("IncompleteFile", "写入失败，请检查并清理不完整文件")
+        } else {
+            TestEnvError::new("ExportFailed", "请检查目录权限并选择不存在的新文件")
+        }
+    })
 }

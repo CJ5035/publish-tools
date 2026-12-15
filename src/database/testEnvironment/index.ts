@@ -1,6 +1,6 @@
 import { cmdInvoke } from '@/utils/command';
 import type {
-	ConnectorItem, ConnectorKind, ConnectorPreview, ConnectorSaveRequest, ProfileDetail,
+	ConnectorItem, ConnectorKind, ConnectorPreview, ConnectorSaveRequest, ProfileDetail, ProfileTemplate,
 	McpEndpoints, ProfileFilter, ProfileItem, SaveRequest, ScanRequest, ScanResult,
 	CheckRequest, CheckSummary, FileEvidence, LogPage, RecoveryDetail, ResourceConfirmation, ResourceRecoveryDetail,
 	RunSummary, StartRequest, WorkspaceHold,
@@ -16,6 +16,9 @@ async function requestData<T>(command: string, request?: object): Promise<T> {
 }
 
 export const testEnvironmentDb = {
+	previewProfile: (profileId: string) => requestData<{ template: ProfileTemplate; revision: number }>('test_env_preview_template', { source: 'profile', profileId }),
+	previewFile: (path: string) => requestData<{ template: ProfileTemplate }>('test_env_preview_template', { source: 'file', path }),
+	exportTemplate: (profileId: string, expectedRevision: number, path: string) => requestData<void>('test_env_export_template', { profileId, expectedRevision, path }),
 	browsers: () => requestData<Array<{ id: string; name: string; type: string; busy: boolean }>>('test_env_list_browsers'),
 	list: (filter: ProfileFilter) => requestData<ProfileItem[]>('test_env_list_profiles', filter),
 	get: (profileId: string) => requestData<ProfileDetail>('test_env_get_profile', { profileId }),

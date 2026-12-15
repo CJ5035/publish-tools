@@ -104,7 +104,8 @@ pub(crate) async fn run<T: Send + 'static>(
 }
 
 macro_rules! protected {
-    ($name:ident($($arg:ident: $kind:ty),*) -> $ret:ty, $scopes:expr, $command:expr) => {
+    ($(#[$attr:meta])* $name:ident($($arg:ident: $kind:ty),*) -> $ret:ty, $scopes:expr, $command:expr) => {
+        $(#[$attr])*
         #[tauri::command]
         pub async fn $name(
             app: AppHandle, workspace_operation_id: Option<String>,
@@ -186,7 +187,8 @@ local_paths.iter().map(|path| write(path)).collect(), async {
     for path in &local_paths { check_tree(path, true)?; }
     file_module::download_server_files(local_paths, remote_paths, &username, &password, &server).await
 });
-protected!(upload_server_files(remote_paths: Vec<String>, local_paths: Vec<String>, username: String, password: String, server: String,
+protected!(#[allow(clippy::too_many_arguments, reason = "Keep existing Tauri IPC parameters")]
+upload_server_files(remote_paths: Vec<String>, local_paths: Vec<String>, username: String, password: String, server: String,
 retry_count: Option<u32>, retry_interval_secs: Option<u64>) -> bool,
 local_paths.iter().map(|path| read(path)).collect(), async {
     for path in &local_paths { check_tree(path, false)?; }
@@ -220,10 +222,12 @@ protected!(execute_local_command(command: String, args: Vec<String>, retry_count
 protected!(execute_local_command_with_working_dir(command: String, args: Vec<String>, working_dir: String, retry_count: Option<u32>) -> String,
     vec![working_dir_scope(&command, &args, &working_dir)],
     file_module::execute_local_command_with_working_dir(&command,args,&working_dir,retry_count));
-protected!(execute_remote_command(username: String, password: String, server: String, command: String,
+protected!(#[allow(clippy::too_many_arguments, reason = "Keep existing Tauri IPC parameters")]
+execute_remote_command(username: String, password: String, server: String, command: String,
     retry_count: Option<u32>, retry_interval_secs: Option<u64>) -> String,
     Vec::new(), file_module::execute_remote_command(&username,&password,&server,&command,retry_count,retry_interval_secs));
-protected!(wpf_archive_file(archive_root: String, project_name: String, environment: i64, server_id: i64,
+protected!(#[allow(clippy::too_many_arguments, reason = "Keep existing Tauri IPC parameters")]
+wpf_archive_file(archive_root: String, project_name: String, environment: i64, server_id: i64,
     remote_path: String, run_id: String, role: String, source_path: String, file_name: String) -> wpf_release_module::ArchivedFile,
     vec![read(&source_path), write(&archive_root)],
     wpf_release_module::wpf_archive_file(&archive_root,&project_name,environment,server_id,&remote_path,&run_id,&role,&source_path,&file_name));
@@ -302,6 +306,7 @@ fn working_dir_scope(command: &str, args: &[String], directory: &str) -> Scope {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "Keep existing Tauri IPC parameters")]
 pub async fn sync_dir_to_server(
     app: AppHandle,
     workspace_operation_id: Option<String>,

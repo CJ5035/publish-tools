@@ -84,6 +84,21 @@ export interface ProfileConfig {
 	tfsConnectorId?: string;
 }
 
+type TemplateAccount = Pick<Account, 'alias' | 'expectedOrg'>;
+type TemplateHost = Pick<HostChoice, 'projectFile' | 'launchProfile'>;
+export interface ProfileTemplate {
+	format: 'smom-test-environment';
+	version: 1;
+	name: string;
+	environment: Environment;
+	components: Component[];
+	csharp?: Omit<NonNullable<ProfileConfig['csharp']>, 'root'>;
+	api?: TemplateHost;
+	web?: TemplateHost & { mode: 'Local' | 'Remote'; autoLogin: boolean; backendSource?: Backend['source']; account?: TemplateAccount };
+	pda?: { script: string; loginFile: string; homeRoute: string; backendSource: Backend['source']; accounts: TemplateAccount[] };
+	databaseAliases: string[];
+}
+
 export interface ProfileDraft {
 	profileId?: string;
 	expectedRevision?: number;

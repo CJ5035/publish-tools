@@ -192,12 +192,13 @@ impl StartRequest {
         if self.components.is_empty() || self.components.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(invalid_input());
         }
-        for alias in [&mut self.web_account_alias, &mut self.pda_account_alias] {
-            if let Some(value) = alias {
-                *value = value.trim().to_owned();
-                if value.is_empty() {
-                    return Err(invalid_input());
-                }
+        for value in [&mut self.web_account_alias, &mut self.pda_account_alias]
+            .into_iter()
+            .flatten()
+        {
+            *value = value.trim().to_owned();
+            if value.is_empty() {
+                return Err(invalid_input());
             }
         }
         let bytes = serde_json::to_vec(self).map_err(|_| TestEnvError::unavailable())?;
@@ -846,11 +847,8 @@ pub(super) fn finish_cleanup(db: &mut Connection, id: &str) -> Result<(), TestEn
         params![id, remaining, now(), code],
     )?;
     if changed == 1 {
-        if !remaining {
-            if protected {
-                crate::workspace::release_test(&tx, id)
-                    .map_err(|_| error("RecoveryUnavailable"))?;
-            }
+        if !remaining && protected {
+            crate::workspace::release_test(&tx, id).map_err(|_| error("RecoveryUnavailable"))?;
         }
         append(&tx, id, "Cleanup", code, message)?;
     }
@@ -1414,6 +1412,60 @@ fetch('/api/DataPortal/Query',{method:'POST',body:JSON.stringify({type:'SIE.Web.
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn phase6_interrupted_fixture_restores_file_and_lease() {
+        use std::{
+            fs,
+            process::Command,
+            time::{Duration, Instant},
+        };
+        let root = std::env::temp_dir().join(format!("smom-phase2-desktop-{}", Uuid::new_v4()));
+        let app_id = format!("com.smompublish.phase5.fixture.{}", Uuid::new_v4().simple());
+        let app_dir = root.join(&app_id);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir(root.join("workspace")).unwrap();
+        let path = root.join("workspace/sample.txt");
+        fs::write(&path, b"phase2-original-config").unwrap();
+        let file = app_dir.join("smom.db");
+        prepare(&mut Connection::open(&file).unwrap());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["phase2_desktop_fixture", "--ignored"])
+            .env("APPDATA", &root)
+            .env("SMOM_PHASE5_APP_ID", app_id)
+            .env("SMOM_PHASE2_FIXTURE_DIR", &root)
+            .env("SMOM_PHASE2_FIXTURE_PROFILE", PROFILE)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !root.join("written").exists() && start.elapsed() < Duration::from_secs(60) {
+            if child.try_wait().unwrap().is_some() {
+                panic!("fixture exited before write")
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let id = fs::read_to_string(root.join("written")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"phase2-temporary-config");
+        let mut db = Connection::open(&file).unwrap();
+        let leases = |db: &Connection| {
+            db.query_row("SELECT COUNT(*) FROM t_workspace_lease", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert!(leases(&db) > 0);
+        assert_eq!(unfinished(&db).unwrap(), std::slice::from_ref(&id));
+        claim_cleanup(&mut db, &id, None, true).unwrap();
+        super::super::mutation::restore_run(&mut db, &id).unwrap();
+        finish_cleanup(&mut db, &id).unwrap();
+        assert_eq!(leases(&db), 0);
+        assert!(unfinished(&db).unwrap().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"phase2-original-config");
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

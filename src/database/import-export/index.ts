@@ -231,6 +231,11 @@ export function useImportExportDb() {
      * @returns ImportResult[] 每条结果
      */
     executeImport: async (items: ExportItem[]): Promise<ImportResult[]> => {
+      if (!Array.isArray(items) || items.some(item =>
+        !item?.project || !item.appconfig || !Array.isArray(item.servers)
+      )) {
+        throw new Error("发布配置格式无效");
+      }
       const results: ImportResult[] = [];
 
       for (let i = 0; i < items.length; i++) {
@@ -364,14 +369,7 @@ export function useImportExportDb() {
           // 4. 插入 servers，记录 oldId -> newId 映射
           const serverIdMap: Record<number, number> = {};
 
-          // 先从 configItemsJson 中提取原始 serverIds 作为 oldId
-          let configItems: ConfigItemsType | null = null;
-          try {
-            configItems = JSON.parse(item.appconfig.configItemsJson);
-          } catch {
-            configItems = null;
-          }
-
+          const configItems: ConfigItemsType | null = JSON.parse(item.appconfig.configItemsJson);
           if (configItems) {
             const oldServerIds = extractServerIds(configItems);
             for (let si = 0; si < item.servers.length; si++) {
@@ -390,25 +388,30 @@ export function useImportExportDb() {
                 ]
               );
               const newServerId = insertServerResult.lastInsertId ?? 0;
-              if (newServerId && newServerId > 0 && si < oldServerIds.length) {
-                serverIdMap[oldServerIds[si]] = newServerId;
+              const oldId = srv.oldServerId ?? oldServerIds[si];
+              if (!newServerId || !oldServerIds.includes(oldId) || serverIdMap[oldId]) {
+                throw new Error("服务器映射无效或重复");
               }
+              serverIdMap[oldId] = newServerId;
             }
 
-            // 5. serverId 重映射：更新 configItemsJson 中的 serverId 引用
-            if (Object.keys(serverIdMap).length > 0) {
-              let updatedJson = item.appconfig.configItemsJson;
-              for (const [oldIdStr, newId] of Object.entries(serverIdMap)) {
-                const oldId = Number(oldIdStr);
-                // 替换 JSON 中所有出现的数字 literal
-                // 匹配 "serverIds": [..., oldId, ...] 或 "serverId": oldId
-                // 使用正则精确替换：确保 oldId 前后是 JSON 边界符
-                const regex = new RegExp(
-                  `(?<=[^\\d])${oldId}(?=[^\\d])`,
-                  "g"
-                );
-                updatedJson = updatedJson.replace(regex, String(newId));
+            if (oldServerIds.some(id => !serverIdMap[id])) {
+              throw new Error("导入包缺少引用的服务器");
+            }
+            // 每个引用只映射一次，保留路径、压缩开关等无关字段。
+            if (oldServerIds.length > 0) {
+              for (const section of [configItems.webApiHost, configItems.scheduleServer,
+                configItems.webClient, configItems.wpfClient, configItems.spcMonitor]) {
+                if (Array.isArray(section?.serverIds)) {
+                  section.serverIds = section.serverIds.map(id => serverIdMap[id] ?? id);
+                }
+                for (const server of section?.serverArr ?? []) {
+                  if (server.id != null) server.id = serverIdMap[server.id] ?? server.id;
+                }
               }
+              const wpf = configItems.wpfClient;
+              if (wpf?.serverId != null) wpf.serverId = serverIdMap[wpf.serverId] ?? wpf.serverId;
+              const updatedJson = JSON.stringify(configItems);
               await database.execute(
                 "UPDATE t_app_config SET config_items_json = $1 WHERE id = $2",
                 [updatedJson, newAppconfigId]

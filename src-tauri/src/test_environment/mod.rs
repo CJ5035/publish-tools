@@ -13,7 +13,7 @@ mod scan;
 pub(crate) mod store;
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use tokio_util::sync::CancellationToken;
@@ -81,6 +81,41 @@ enum Worker {
 }
 type Workers = std::sync::Arc<Mutex<HashMap<String, Worker>>>;
 struct Registration(Workers, String);
+
+// A worker can unregister after its ID was collected but before its final row
+// is read. Keep it in this report and let the next scan verify its cleanup.
+fn active_during_scan(
+    initial: &BTreeSet<String>,
+    workers: &Workers,
+    id: &str,
+) -> Result<bool, TestEnvError> {
+    Ok(initial.contains(id)
+        || workers
+            .lock()
+            .map_err(|_| TestEnvError::unavailable())?
+            .contains_key(id))
+}
+
+#[test]
+fn phase6_shutdown_worker_removed_mid_scan_waits_one_scan() {
+    let workers = Workers::default();
+    workers
+        .lock()
+        .unwrap()
+        .insert("finishing".into(), Worker::Recovery);
+    let registration = Registration(workers.clone(), "finishing".into());
+    let initial = workers.lock().unwrap().keys().cloned().collect();
+    drop(registration);
+    assert!(active_during_scan(&initial, &workers, "finishing").unwrap());
+    assert!(!active_during_scan(&BTreeSet::new(), &workers, "finishing").unwrap());
+    assert!(!active_during_scan(&initial, &workers, "orphan").unwrap());
+    workers
+        .lock()
+        .unwrap()
+        .insert("new".into(), Worker::Recovery);
+    assert!(active_during_scan(&initial, &workers, "new").unwrap());
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Ok(mut workers) = self.0.lock() {
@@ -370,14 +405,14 @@ impl TestEnvironmentManager {
         app: &AppHandle,
         report: &mut crate::shutdown::ShutdownReport,
     ) -> Result<(), TestEnvError> {
-        use std::collections::BTreeSet;
-        let mut ids: BTreeSet<String> = self
+        let initial: BTreeSet<String> = self
             .workers
             .lock()
             .map_err(|_| TestEnvError::unavailable())?
             .keys()
             .cloned()
             .collect();
+        let mut ids = initial.clone();
         ids.extend(
             self.jobs
                 .lock()
@@ -406,11 +441,7 @@ impl TestEnvironmentManager {
                 report.block("RunUnknown", &id, "无法核对运行记录");
                 continue;
             };
-            let active = self
-                .workers
-                .lock()
-                .map_err(|_| TestEnvError::unavailable())?
-                .contains_key(&id);
+            let active = active_during_scan(&initial, &self.workers, &id)?;
             let starting = matches!(
                 run.status.as_str(),
                 "Accepted" | "Preflighting" | "Starting" | "Verifying" | "Ready"

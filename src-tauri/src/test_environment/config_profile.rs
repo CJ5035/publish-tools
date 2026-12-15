@@ -22,6 +22,10 @@ use uuid::Uuid;
 pub(super) enum Component {
     WebClient,
     WebApiHost,
+    #[allow(
+        clippy::upper_case_acronyms,
+        reason = "Stable wire and resource identity"
+    )]
     PDA,
 }
 
@@ -220,6 +224,236 @@ pub struct ProfileDetail {
     #[serde(flatten)]
     item: ProfileItem,
     config: ProfileConfig,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemplateAccount {
+    alias: String,
+    expected_org: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemplateHost {
+    project_file: String,
+    launch_profile: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemplateCsharp {
+    solution: String,
+    build_config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemplateWeb {
+    project_file: String,
+    launch_profile: String,
+    mode: WebMode,
+    auto_login: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_source: Option<BackendSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<TemplateAccount>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemplatePda {
+    script: String,
+    login_file: String,
+    home_route: String,
+    backend_source: BackendSource,
+    accounts: Vec<TemplateAccount>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProfileTemplate {
+    format: String,
+    version: u8,
+    name: String,
+    environment: u8,
+    components: Vec<Component>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    csharp: Option<TemplateCsharp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api: Option<TemplateHost>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web: Option<TemplateWeb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pda: Option<TemplatePda>,
+    database_aliases: Vec<String>,
+}
+pub(super) const TEMPLATE_LIMIT: u64 = 1024 * 1024;
+
+impl TemplateAccount {
+    fn project(a: &Account) -> Self {
+        Self {
+            alias: a.alias.clone(),
+            expected_org: a.expected_org.clone(),
+        }
+    }
+    fn valid(&self) -> bool {
+        filled(&self.alias) && filled(&self.expected_org)
+    }
+}
+
+impl ProfileTemplate {
+    fn validate(&self) -> Result<(), TestEnvError> {
+        use std::path::Path;
+        let relative = |s: &str, ext: &str| {
+            !s.contains([':', '\0'])
+                && s.split(['/', '\\'])
+                    .all(|part| filled(part) && !part.ends_with([' ', '.']))
+                && super::scan::normalized_relative(Path::new(""), Path::new(s))
+                    .is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+        };
+        let host = |p: &str, l: &str| relative(p, "csproj") && filled(l);
+        let has_api = self.components.contains(&Component::WebApiHost);
+        let has_web = self.components.contains(&Component::WebClient);
+        let backend = |source: BackendSource| source != BackendSource::RunApi || has_api;
+        let mut aliases = HashSet::new();
+        let mut db = HashSet::new();
+        validate_environment(self.environment)?;
+        if self.format != "smom-test-environment"
+            || self.version != 1
+            || !filled(&self.name)
+            || self.components.is_empty()
+            || self.components.iter().collect::<HashSet<_>>().len() != self.components.len()
+            || self.api.is_some() != has_api
+            || self.web.is_some() != has_web
+            || self.csharp.is_some() != (has_api || has_web)
+            || self.pda.is_some() != self.components.contains(&Component::PDA)
+            || self
+                .csharp
+                .as_ref()
+                .is_some_and(|c| !relative(&c.solution, "sln") || !filled(&c.build_config))
+            || self
+                .api
+                .as_ref()
+                .is_some_and(|a| !host(&a.project_file, &a.launch_profile))
+            || self.web.as_ref().is_some_and(|w| {
+                !host(&w.project_file, &w.launch_profile)
+                    || (w.mode == WebMode::Remote) != w.backend_source.is_some()
+                    || w.backend_source.is_some_and(|s| !backend(s))
+                    || w.auto_login != w.account.is_some()
+                    || w.account.as_ref().is_some_and(|a| !a.valid())
+            })
+            || self.pda.as_ref().is_some_and(|p| {
+                p.script != "dev"
+                    || !relative(&p.login_file, "js")
+                    || !p.home_route.starts_with('/')
+                    || p.home_route.starts_with("//")
+                    || p.home_route.contains([':', '?', '\\'])
+                    || !backend(p.backend_source)
+                    || p.accounts.is_empty()
+                    || p.accounts
+                        .iter()
+                        .any(|a| !a.valid() || !aliases.insert(a.alias.trim()))
+            })
+            || self.database_aliases.len() > 32
+            || self
+                .database_aliases
+                .iter()
+                .any(|a| !filled(a) || !db.insert(a.trim().to_ascii_lowercase()))
+        {
+            return Err(invalid_input());
+        }
+        Ok(())
+    }
+    pub(super) fn bytes(&self) -> Result<Vec<u8>, TestEnvError> {
+        self.validate()?;
+        serde_json::to_vec_pretty(self)
+            .ok()
+            .filter(|v| v.len() as u64 <= TEMPLATE_LIMIT)
+            .ok_or_else(invalid_input)
+    }
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, TestEnvError> {
+        if bytes.len() as u64 > TEMPLATE_LIMIT {
+            return Err(invalid_input());
+        }
+        let template: Self =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+                .map_err(|_| invalid_input())?;
+        template.bytes()?;
+        Ok(template)
+    }
+}
+impl ProfileDetail {
+    pub(super) fn template(
+        &self,
+        expected: Option<i64>,
+    ) -> Result<(ProfileTemplate, i64), TestEnvError> {
+        if expected.is_some_and(|r| r != self.item.revision) {
+            return Err(conflict());
+        }
+        let c = &self.config;
+        let api = c.components.contains(&Component::WebApiHost);
+        let web = c.components.contains(&Component::WebClient);
+        let template = ProfileTemplate {
+            format: "smom-test-environment".into(),
+            version: 1,
+            name: self.item.name.clone(),
+            environment: self.item.environment,
+            components: c.components.clone(),
+            csharp: c
+                .csharp
+                .as_ref()
+                .filter(|_| api || web)
+                .map(|v| TemplateCsharp {
+                    solution: v.solution.clone(),
+                    build_config: v.build_config.clone(),
+                    platform: v.platform.clone(),
+                }),
+            api: c.api.as_ref().filter(|_| api).map(|v| TemplateHost {
+                project_file: v.project_file.clone(),
+                launch_profile: v.launch_profile.clone(),
+            }),
+            web: c.web.as_ref().filter(|_| web).map(|v| TemplateWeb {
+                project_file: v.host.project_file.clone(),
+                launch_profile: v.host.launch_profile.clone(),
+                mode: v.mode,
+                auto_login: v.auto_login,
+                backend_source: v
+                    .backend
+                    .as_ref()
+                    .filter(|_| v.mode == WebMode::Remote)
+                    .map(|b| b.source),
+                account: v
+                    .account
+                    .as_ref()
+                    .filter(|_| v.auto_login)
+                    .map(TemplateAccount::project),
+            }),
+            pda: match c
+                .pda
+                .as_ref()
+                .filter(|_| c.components.contains(&Component::PDA))
+            {
+                Some(v) => Some(TemplatePda {
+                    script: v.script.clone(),
+                    login_file: v.login_file.clone(),
+                    home_route: v.home_route.clone(),
+                    backend_source: v.backend.as_ref().ok_or_else(invalid_input)?.source,
+                    accounts: v.accounts.iter().map(TemplateAccount::project).collect(),
+                }),
+                None => None,
+            },
+            database_aliases: c
+                .database
+                .iter()
+                .flat_map(|d| d.alias_targets.iter().map(|a| a.alias.clone()))
+                .collect(),
+        };
+        template.bytes()?;
+        Ok((template, self.item.revision))
+    }
 }
 
 impl From<rusqlite::Error> for TestEnvError {
@@ -702,6 +936,18 @@ fn resolve_snapshot(
     }
     if !has(Component::WebClient) && !has(Component::WebApiHost) {
         config.csharp = None;
+        if let Some(api) = config
+            .pda
+            .as_ref()
+            .and_then(|p| p.backend.as_ref())
+            .filter(|b| b.source == BackendSource::ExistingApi)
+            .and_then(|b| b.url.as_deref())
+            .and_then(|url| Url::parse(url).ok())
+        {
+            if super::preflight::shared_test_api(&api)? {
+                config.database = None;
+            }
+        }
         if config.pda.as_ref().is_some_and(|p| {
             std::path::Path::new(&p.root)
                 .ancestors()
@@ -1120,6 +1366,100 @@ pub(super) fn committed_references(db: &Connection) -> Result<HashSet<String>, T
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase6_transfer_roundtrip_and_rejections() {
+        let setup = |project: i64| {
+            let mut db = Connection::open_in_memory().unwrap();
+            super::super::store::migrate(&mut db).unwrap();
+            db.execute_batch("CREATE TABLE t_project(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            db.execute("INSERT INTO t_project VALUES(?)", [project])
+                .unwrap();
+            db
+        };
+        let mut source = setup(7);
+        let mut target = setup(8);
+        let expected = json!({"format":"smom-test-environment","version":1,"name":"Demo","environment":2,
+        "components":["WebApiHost"],"csharp":{"solution":"Demo.sln","buildConfig":"Debug"},
+        "api":{"projectFile":"Api/Host.csproj","launchProfile":"http"},"databaseAliases":[]});
+        let draft = |project: i64, root: &str, template: &serde_json::Value| {
+            let mut config = json!({"components":template["components"],"csharp":template["csharp"],"api":template["api"]});
+            config["csharp"]["root"] = json!(root);
+            serde_json::from_value(json!({"draft":{"projectId":project,"name":template["name"],"environment":template["environment"],"config":config},"secrets":[]})).unwrap()
+        };
+        let first = save(&mut source, &mut vec![], draft(7, "C:/source", &expected)).unwrap();
+        assert_eq!(
+            first.template(Some(2)).err().unwrap().code,
+            "RevisionConflict"
+        );
+        let bytes = first.template(Some(1)).unwrap().0.bytes().unwrap();
+        let parsed = ProfileTemplate::parse(&bytes).unwrap();
+        let portable = serde_json::to_value(parsed).unwrap();
+        assert_eq!(portable, expected);
+        let second = save(&mut target, &mut vec![], draft(8, "D:/target", &portable)).unwrap();
+        assert_ne!(first.item.profile_id, second.item.profile_id);
+        for (db, p) in [(&source, first), (&target, second)] {
+            let read = get(db, &p.item.profile_id).unwrap();
+            assert_eq!(read.template(Some(1)).unwrap().0.bytes().unwrap(), bytes);
+        }
+        let rejects = |v: &serde_json::Value| {
+            assert!(ProfileTemplate::parse(&serde_json::to_vec(v).unwrap()).is_err())
+        };
+        rejects(&json!({
+            "version": 1, "exportedAt": "2026-12-14T00:00:00Z",
+            "items": [{"project":{"code":"fixture"},"appconfig":{"environment":2},"servers":[]}]
+        }));
+        for (ptr, v) in [
+            ("/version", json!(2)),
+            ("/environment", json!(0)),
+            ("/api", json!(null)),
+            ("/components", json!(["WebApiHost", "WebApiHost"])),
+            ("/csharp/solution", json!("../Demo.sln")),
+            ("/api/projectFile", json!("C:/Api.csproj")),
+            ("/api/projectFile", json!("//host/share/a.csproj")),
+        ] {
+            let mut bad = expected.clone();
+            *bad.pointer_mut(ptr).unwrap() = v;
+            rejects(&bad);
+        }
+        let mut bad = expected.clone();
+        bad["api"]["probe"] = json!({"token":"synthetic"});
+        rejects(&bad);
+        let account = json!({"alias":"a","expectedOrg":"1012"});
+        let mut pda = json!({"format":"smom-test-environment","version":1,"name":"PDA","environment":2,
+        "components":["PDA"],"databaseAliases":[],"pda":{"script":"dev","loginFile":"login.js","homeRoute":"/home","backendSource":"existingApi","accounts":[account]}});
+        assert!(ProfileTemplate::parse(&serde_json::to_vec(&pda).unwrap()).is_ok());
+        pda["pda"]["backendSource"] = json!("runApi");
+        rejects(&pda);
+        pda["pda"]["backendSource"] = json!("existingApi");
+        pda["pda"]["accounts"] = json!([account, account]);
+        rejects(&pda);
+        let path = std::env::temp_dir().join(format!("{}.json", Uuid::new_v4()));
+        let name = path.to_str().unwrap();
+        super::super::commands::write_template(name, &bytes).unwrap();
+        assert!(super::super::commands::write_template(name, b"bad").is_err());
+        assert_eq!(
+            super::super::commands::read_template(name)
+                .unwrap()
+                .bytes()
+                .unwrap(),
+            bytes
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn phase6_transfer_account_is_portable() {
+        let value = json!({"alias":"web-a","expectedOrg":"1012"});
+        let account: TemplateAccount = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(account).unwrap(), value);
+        for key in ["username", "credentialRef", "password", "token"] {
+            let mut input = value.clone();
+            input[key] = json!("synthetic");
+            assert!(serde_json::from_value::<TemplateAccount>(input).is_err());
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -1231,7 +1571,7 @@ mod tests {
         let id = Uuid::nil().to_string();
         let mut config = json!({"components":["PDA"],"pda":{
             "root":"pda","script":"dev","loginFile":"login.js","homeRoute":"/","browser":"test",
-            "backend":{"source":"existingApi","url":"https://example.invalid/","evidenceSource":{"kind":"identityEndpoint","url":"https://example.invalid/id"}},
+            "backend":{"source":"existingApi","url":"http://10.2.200.50:8030/"},
             "accounts":[{"alias":"A","username":"a","expectedOrg":"org"},{"alias":"B","username":"b","expectedOrg":"org","credentialRef":"saved"}]}});
         db.execute(
             "INSERT INTO t_test_env_profile VALUES(?1,7,1,'test',1,?2,0)",
@@ -1270,6 +1610,7 @@ mod tests {
         assert_eq!(selected.config, start(Some("B")).unwrap().config);
         assert_eq!(selected.credential_refs, ["saved"]);
         assert!(selected.config["csharp"].is_null());
+        assert!(selected.config["database"].is_null());
         config["pda"]["backend"]["source"] = json!("runApi");
         let update = |cfg: &serde_json::Value| {
             db.execute(
@@ -1318,6 +1659,20 @@ mod tests {
                 &mut "",
             )
         };
+        let request = serde_json::from_value(json!({
+            "profileId":id,"components":["WebClient"]
+        }))
+        .unwrap();
+        let CheckedSnapshot::Failed(summary) = check_snapshot(&db, &request).unwrap() else {
+            panic!("Remote runApi requires WebApiHost")
+        };
+        assert!(!summary.can_start);
+        assert_eq!(summary.checks[0].code, "MissingDependency");
+        assert_eq!(summary.checks[0].field.as_deref(), Some("web.backend"));
+        let runs: i64 = db
+            .query_row("SELECT count(*) FROM t_test_env_run", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs, 0);
         let api = result("api", None).unwrap();
         assert!(
             api.credential_refs.is_empty()

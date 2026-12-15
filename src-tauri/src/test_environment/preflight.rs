@@ -167,7 +167,7 @@ struct SqlReply {
 
 pub(super) struct ExternalApi {
     endpoint: Url,
-    evidence: EvidenceSource,
+    evidence: Option<EvidenceSource>,
     listener: Option<Listener>,
     config_hash: Option<String>,
     debugger: Option<(u32, i64)>,
@@ -316,12 +316,7 @@ fn prepare(
         if !root.is_absolute() || !root.is_dir() {
             return Err(failure("InvalidScanPath", "C# 根目录不可读取"));
         }
-        check_read(db, &root.join(&csharp.solution), own_run)?;
-        let msbuild =
-            tauri::async_runtime::block_on(crate::cmd_module::file_module::find_msbuild_path())
-                .map_err(|_| failure("BuildToolUnavailable", "找不到 Visual Studio MSBuild"))?;
-        let mut first_failure = None;
-        for (component, choice, field) in [
+        let choices = [
             (
                 Component::WebApiHost,
                 config.api.as_ref(),
@@ -332,14 +327,30 @@ fn prepare(
                 config.web.as_ref().map(|web| &web.host),
                 "web.projectFile",
             ),
-        ] {
+        ];
+        // The shared solution is also write-protected. Report a duplicate host first.
+        for (component, choice, _) in choices {
+            if let Some(host) = choice.filter(|_| snapshot.components.contains(&component)) {
+                if let Some(rel) =
+                    scan::normalized_relative(Path::new(""), Path::new(&host.project_file))
+                {
+                    check_host_component(db, component, &root.join(rel), own_run)?;
+                }
+            }
+        }
+        check_read(db, &root.join(&csharp.solution), own_run)?;
+        let msbuild =
+            tauri::async_runtime::block_on(crate::cmd_module::file_module::find_msbuild_path())
+                .map_err(|_| failure("BuildToolUnavailable", "找不到 Visual Studio MSBuild"))?;
+        let mut first_failure = None;
+        for (component, choice, field) in choices {
             if !snapshot.components.contains(&component) {
                 continue;
             }
             let host = choice
                 .ok_or_else(|| failure("MissingHostConfig", "请保存项目路径和启动项"))
                 .and_then(|choice| {
-                    resolve_host(app, db, root, csharp, choice, component, &msbuild, own_run)
+                    resolve_host(app, db, csharp, choice, component, &msbuild, own_run)
                 });
             match host {
                 Ok(host) => {
@@ -563,10 +574,14 @@ fn prepare(
     };
     let web_login = login_for(Component::WebClient, "WebBrowser", "web.account")?;
     let pda_login = login_for(Component::PDA, "PdaBrowser", "pda.accounts")?;
-    if web_login.is_some() {
+    if web_login.is_some()
+        && backend_url
+            .as_ref()
+            .is_some_and(|url| !remote_login_allowed(url, external.as_ref()))
+    {
         let e = failure(
-            "IdentityUnverified",
-            "尚未核实 Web 服务端身份来源，无法自动登录",
+            "BackendRequestUnverified",
+            "Remote 自动登录需要本轮 API 或已核验的本机 API，未提交登录信息",
         );
         checks.push(result_check(
             Some(Component::WebClient),
@@ -652,7 +667,7 @@ fn prepare(
             pda_external.as_ref(),
         ),
     ];
-    let mut remote_aliases = Vec::new();
+
     for (component, name, _, api) in consumers {
         let Some(api) = api else { continue };
         let shared = component == Component::PDA && api.shares_endpoint(external.as_ref())?;
@@ -666,15 +681,13 @@ fn prepare(
                 external: true,
             });
         }
-        if let EvidenceSource::LocalConfig { path } = &api.evidence {
+        if let Some(EvidenceSource::LocalConfig { path }) = &api.evidence {
             check_read(db, Path::new(path), own_run)?;
             let bytes = read_file(Path::new(path))?;
             if Some(mutation::hash(&bytes)) != api.config_hash {
                 return Err(unverified());
             }
             collect_sql(&parse_config(&bytes)?, name, &mut sql)?;
-        } else {
-            remote_aliases.push(format!("{name}/master"));
         }
     }
     for resource in &resources {
@@ -719,17 +732,32 @@ fn prepare(
         };
         check_read(db, path, own_run)?;
     }
-    let mut databases = verify_databases(
-        app,
-        snapshot,
-        config.database.as_ref(),
-        &sql,
-        &remote_aliases,
-    )?;
+    let remote_only = hosts.is_empty()
+        && pda_external
+            .as_ref()
+            .is_some_and(|api| api.evidence.is_none());
+    let mut databases = if remote_only {
+        Vec::new()
+    } else {
+        verify_databases(app, snapshot, config.database.as_ref(), &sql)?
+    };
     for (component, name, field, api) in consumers {
         let Some(api) = api else { continue };
+        if api.evidence.is_none() {
+            api.verify(app)?;
+            checks.push(result_check(
+                Some(component),
+                "SharedTestApi",
+                Some(field),
+                Ok(format!(
+                    "{} · 共享测试 API 可达，未核验远程数据库",
+                    api.endpoint
+                )),
+            ));
+            continue;
+        }
         let database = backend_database(&databases, name)?;
-        api.verify(app, &database.identity).inspect_err(|e| {
+        api.verify(app).inspect_err(|e| {
             checks.push(result_check(
                 Some(component),
                 "BackendIdentity",
@@ -816,6 +844,27 @@ fn pda_port(
         .into_iter()
         .find(|port| !taken.contains(port))
         .ok_or_else(|| failure("PortOccupied", "未找到可用的 PDA 开发服务端口"))
+}
+
+fn check_host_component(
+    db: &Connection,
+    component: Component,
+    project: &Path,
+    own_run: Option<&str>,
+) -> Result<()> {
+    let key = workspace::physical_key(project, true)
+        .map_err(|_| run::error("WorkspaceScopeUnverified"))?;
+    let busy: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM t_workspace_lease
+         WHERE path_key=?1 AND owner_state<>'ReleasedConfirmed'
+           AND (?2 IS NULL OR operation_id<>?2))",
+        rusqlite::params![format!("component:{component:?}|{key}"), own_run],
+        |row| row.get(0),
+    )?;
+    if busy {
+        return Err(run::error("ResourceBusy"));
+    }
+    Ok(())
 }
 
 fn check_pda_scope(db: &Connection, root: &Path, own_run: Option<&str>) -> Result<()> {
@@ -1104,13 +1153,13 @@ pub(super) fn user_file(project: &Path) -> Result<PathBuf> {
 fn resolve_host(
     app: &AppHandle,
     db: &Connection,
-    root: &Path,
     common: &config_profile::Csharp,
     host: &HostChoice,
     component: Component,
     msbuild: &str,
     own_run: Option<&str>,
 ) -> Result<Host> {
+    let root = Path::new(&common.root);
     let base = Path::new("");
     let rel =
         scan::normalized_relative(base, Path::new(&host.project_file)).ok_or_else(bad_config)?;
@@ -1596,6 +1645,46 @@ fn object_member(json: &[u8], object: usize, key: &str) -> Result<Option<std::op
     Err(bad_config())
 }
 
+// A new VS instance may prefer a cached target over ActiveDebugProfile.
+// Only the leased, reversible launchSettings copy is narrowed.
+pub(super) fn isolate_launch_profile(mut armed: Vec<u8>, name: &str) -> Result<Vec<u8>> {
+    let clean = jsonc(&armed)?;
+    let object = clean
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .ok_or_else(bad_config)?;
+    let profiles = object_member(&clean, object, "profiles")?.ok_or_else(bad_config)?;
+    let selected = object_member(&clean, profiles.start, name)?.ok_or_else(bad_config)?;
+    let mut expected = parse_config(&armed)?;
+    let entries = expected["profiles"]
+        .as_object_mut()
+        .ok_or_else(bad_config)?;
+    if entries
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case(name))
+        .count()
+        != 1
+        || entries
+            .get(name)
+            .and_then(|v| v.get("commandName"))
+            .and_then(Value::as_str)
+            != Some("Project")
+    {
+        return Err(bad_config());
+    }
+    entries.retain(|key, _| key == name);
+    let mut only = vec![b'{'];
+    serde_json::to_writer(&mut only, name).map_err(|_| bad_config())?;
+    only.push(b':');
+    only.extend_from_slice(&armed[selected]);
+    only.push(b'}');
+    armed.splice(profiles, only);
+    if parse_config(&armed)? != expected {
+        return Err(bad_config());
+    }
+    Ok(armed)
+}
+
 pub(super) fn edit_launch_probe(
     original: &[u8],
     profile_name: &str,
@@ -1835,7 +1924,6 @@ fn verify_databases(
     snapshot: &Snapshot,
     database: Option<&Database>,
     bindings: &[(String, String)],
-    remote_aliases: &[String],
 ) -> Result<Vec<VerifiedDatabase>> {
     let target = database
         .filter(|db| db.environment == DatabaseEnvironment::Test)
@@ -1855,18 +1943,12 @@ fn verify_databases(
     } else {
         helper::call(app, "parseSql", &json!({"connections":strings}), SHORT)?
     };
-    if reply.bindings.len() != bindings.len() || (bindings.is_empty() && remote_aliases.is_empty())
-    {
+    if reply.bindings.len() != bindings.len() || bindings.is_empty() {
         return Err(unverified());
     }
     let mut groups = BTreeMap::<(&str, &str), Vec<(&str, Option<SqlBinding>)>>::new();
-    let parsed = bindings
-        .iter()
-        .zip(reply.bindings)
-        .map(|((alias, _), binding)| (alias, binding, false));
-    let remote = remote_aliases.iter().map(|alias| (alias, None, true));
-    for (alias, binding, is_remote) in parsed.chain(remote) {
-        if binding.is_none() && !is_remote {
+    for ((alias, _), binding) in bindings.iter().zip(reply.bindings) {
+        if binding.is_none() {
             return Err(failure(
                 "DatabaseIdentityUnverified",
                 &format!("无法解析数据库连接别名 {alias}"),
@@ -2186,8 +2268,52 @@ fn execute_endpoint(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
+pub(super) fn shared_test_api(endpoint: &Url) -> Result<bool> {
+    if local(endpoint) {
+        return Ok(false);
+    }
+    match endpoint.origin().ascii_serialization().as_str() {
+        "http://10.2.200.50:8030" => Ok(true),
+        "http://10.2.200.46:8035" => Err(failure(
+            "ProductionApi",
+            "该地址是中恒正式环境，不能启动测试",
+        )),
+        _ => Err(failure(
+            "UnknownApiEnvironment",
+            "远程 API 未确认环境，请选择共享测试地址",
+        )),
+    }
+}
+
+fn remote_login_allowed(target: &Url, external: Option<&ExternalApi>) -> bool {
+    if !local(target) || target.path() != EXECUTE_PATH {
+        return false;
+    }
+    // Only runApi derives its target from the selected host before it starts.
+    let Some(api) = external else {
+        return true;
+    };
+    api.endpoint == *target
+        && matches!(api.evidence, Some(EvidenceSource::LocalConfig { .. }))
+        && api.config_hash.is_some()
+        && api.debug_target().is_some()
+        && api
+            .listener
+            .as_ref()
+            .is_some_and(|l| Some(l.port) == target.port_or_known_default())
+}
+
 fn external_api(app: &AppHandle, backend: &Backend) -> Result<ExternalApi> {
     let endpoint = execute_endpoint(backend.url.as_deref().ok_or_else(unverified)?)?;
+    if shared_test_api(&endpoint)? {
+        return Ok(ExternalApi {
+            endpoint,
+            evidence: None,
+            listener: None,
+            config_hash: None,
+            debugger: None,
+        });
+    }
     let evidence = backend.evidence_source.clone().ok_or_else(unverified)?;
     let (listener, config_hash, debugger) = match &evidence {
         EvidenceSource::LocalConfig { path } if local(&endpoint) => {
@@ -2254,19 +2380,11 @@ fn external_api(app: &AppHandle, backend: &Backend) -> Result<ExternalApi> {
                 Some(debugger),
             )
         }
-        EvidenceSource::IdentityEndpoint { url } if !local(&endpoint) => {
-            let identity =
-                Url::parse(&config_profile::public_endpoint(url)?).map_err(|_| unverified())?;
-            if identity.origin() != endpoint.origin() || identity == endpoint {
-                return Err(unverified());
-            }
-            (None, None, None)
-        }
         _ => return Err(unverified()),
     };
     Ok(ExternalApi {
         endpoint,
-        evidence,
+        evidence: Some(evidence),
         listener,
         config_hash,
         debugger,
@@ -2296,7 +2414,7 @@ impl ExternalApi {
         })
     }
 
-    fn verify(&self, app: &AppHandle, database: &DatabaseIdentity) -> Result<()> {
+    fn verify(&self, app: &AppHandle) -> Result<()> {
         if let Some(previous) = &self.listener {
             let current = listeners(app, &[previous.port])?;
             if current.is_empty()
@@ -2310,7 +2428,7 @@ impl ExternalApi {
                 return Err(run::error("LocalApiVsUnverified"));
             }
         }
-        if let EvidenceSource::LocalConfig { path } = &self.evidence {
+        if let Some(EvidenceSource::LocalConfig { path }) = &self.evidence {
             let expected = self.config_hash.as_deref().ok_or_else(unverified)?;
             if mutation::hash(&read_file(Path::new(path)).map_err(|_| unverified())?) != expected {
                 return Err(unverified());
@@ -2323,28 +2441,6 @@ impl ExternalApi {
                 .no_proxy()
                 .build()
                 .map_err(|_| unverified())?;
-            if let EvidenceSource::IdentityEndpoint { url } = &self.evidence {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct RemoteIdentity {
-                    endpoint: Url,
-                    instance_name: String,
-                    database_name: String,
-                    local_net_address: IpAddr,
-                    local_tcp_port: u16,
-                }
-                let value: RemoteIdentity =
-                    serde_json::from_slice(&http_get(&http, url, 200, true).await?)
-                        .map_err(|_| unverified())?;
-                if execute_endpoint(value.endpoint.as_str())? != self.endpoint
-                    || value.instance_name != database.instance
-                    || value.database_name != database.database
-                    || Some(value.local_net_address) != database.address
-                    || Some(value.local_tcp_port) != database.port
-                {
-                    return Err(unverified());
-                }
-            }
             let status = http
                 .get(self.endpoint.clone())
                 .send()
@@ -2398,7 +2494,10 @@ impl Plan {
             ("PdaBackend", self.pda_external.as_ref()),
         ] {
             if let Some(api) = api {
-                api.verify(app, &backend_database(&self.databases, name)?.identity)?;
+                if api.evidence.is_some() {
+                    backend_database(&self.databases, name)?;
+                }
+                api.verify(app)?;
             }
         }
         Ok(())
@@ -2447,12 +2546,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase6_remote_run_api_before_listening() {
+        let target = execute_endpoint("http://localhost:1102").unwrap();
+        assert!(remote_login_allowed(&target, None));
+    }
+
+    #[test]
+    fn phase6_remote_existing_api_requires_matching_proof() {
+        let target = execute_endpoint("http://127.0.0.1:1102").unwrap();
+        let mut api = ExternalApi {
+            endpoint: target.clone(),
+            evidence: Some(EvidenceSource::LocalConfig {
+                path: "appsettings.json".into(),
+            }),
+            listener: Some(Listener {
+                port: 1102,
+                address: "127.0.0.1".parse().unwrap(),
+                pid: 7,
+                created: "1234".into(),
+                path: None,
+            }),
+            debugger: Some((8, 123)),
+            config_hash: Some("verified".into()),
+        };
+        assert!(remote_login_allowed(&target, Some(&api)));
+        let other = execute_endpoint("http://127.0.0.1:1103").unwrap();
+        assert!(!remote_login_allowed(&other, Some(&api)));
+        api.debugger = None;
+        assert!(!remote_login_allowed(&target, Some(&api)));
+        api.debugger = Some((8, 123));
+        api.evidence = None;
+        assert!(!remote_login_allowed(&target, Some(&api)));
+    }
+
+    #[test]
+    fn phase6_remote_rejects_nonlocal_and_wrong_path() {
+        for url in ["http://10.2.200.50:8030", "https://example.invalid"] {
+            assert!(!remote_login_allowed(&execute_endpoint(url).unwrap(), None));
+        }
+        assert!(!remote_login_allowed(
+            &Url::parse("http://localhost:1102/other").unwrap(),
+            None
+        ));
+    }
+
+    #[test]
+    fn phase6_shared_api_environment() {
+        let classify = |url: &str| shared_test_api(&execute_endpoint(url)?);
+        assert!(classify("http://10.2.200.50:8030").unwrap());
+        assert!(classify("http://10.2.200.50:8030/api/dataportal/Execute").unwrap());
+        assert!(!classify("http://localhost:1102/").unwrap());
+        assert_eq!(
+            classify("http://10.2.200.46:8035/").unwrap_err().code,
+            "ProductionApi"
+        );
+        for invalid in [
+            "http://10.2.200.50:8035",
+            "http://10.2.200.50.example.org:8030",
+            "https://10.2.200.50:8030",
+            "http://10.2.200.50:8030/other",
+        ] {
+            assert!(classify(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn phase4_preflight_shared_api_requires_equal_evidence_and_selects_each_database() {
         let api = |host: &str, proof: &str| ExternalApi {
             endpoint: execute_endpoint(&format!("https://{host}/")).unwrap(),
-            evidence: EvidenceSource::IdentityEndpoint {
-                url: format!("https://{host}/{proof}"),
-            },
+            evidence: Some(EvidenceSource::LocalConfig {
+                path: proof.to_owned(),
+            }),
             listener: None,
             debugger: None,
             config_hash: None,
@@ -2529,6 +2693,61 @@ mod tests {
     }
 
     #[test]
+    fn phase6_duplicate_host_precedes_shared_solution_conflict() {
+        let mut db = Connection::open_in_memory().unwrap();
+        workspace::initialize(&mut db).unwrap();
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let project = root.join("Api.csproj");
+        let solution = root.join("Demo.sln");
+        fs::write(&project, b"fixture").unwrap();
+        fs::write(&solution, b"fixture").unwrap();
+        let tx = db.transaction().unwrap();
+        workspace::acquire_test(
+            &tx,
+            "fixture",
+            "owner",
+            &[
+                Scope {
+                    path: format!("component:WebApiHost|{}", project.display()),
+                    access: "write".into(),
+                },
+                Scope {
+                    path: file_label(&solution).unwrap(),
+                    access: "write".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let check = |component, own| {
+            check_host_component(&tx, component, &project, own)?;
+            check_read(&tx, &solution, own)
+        };
+        assert_eq!(
+            check(Component::WebApiHost, None).unwrap_err().code,
+            "ResourceBusy"
+        );
+        assert_eq!(
+            check(Component::WebApiHost, Some("other"))
+                .unwrap_err()
+                .code,
+            "ResourceBusy"
+        );
+        assert_eq!(
+            check(Component::WebClient, None).unwrap_err().code,
+            "WorkspaceBusy"
+        );
+        check(Component::WebApiHost, Some("owner")).unwrap();
+        tx.execute_batch("UPDATE t_workspace_lease SET owner_state='ReleasedConfirmed'")
+            .unwrap();
+        check(Component::WebApiHost, None).unwrap();
+        tx.rollback().unwrap();
+        fs::remove_file(project).unwrap();
+        fs::remove_file(solution).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn phase4_preflight_pda_scope_blocks_readers_and_excludes_own_lease() {
         let mut db = Connection::open_in_memory().unwrap();
         workspace::initialize(&mut db).unwrap();
@@ -2597,6 +2816,27 @@ mod tests {
         ] {
             assert!(execute_endpoint(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn phase6_isolate_selected_profile_without_changing_other_settings() {
+        let source = br#"{"other":1,"profiles":{"First":{"commandName":"Project"},"Next":{"commandName":"Project","environmentVariables":{"slot":"b"}}}}"#;
+        let armed =
+            edit_launch_probe(source, "Next", "hook.dll", "host.dll", "spec", false).unwrap();
+        assert!(isolate_launch_profile(armed.clone(), "Missing").is_err());
+        let single = isolate_launch_profile(armed.clone(), "Next").unwrap();
+        let result = parse_config(&single).unwrap();
+        assert_eq!(result["profiles"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            result["profiles"]["Next"],
+            parse_config(&armed).unwrap()["profiles"]["Next"]
+        );
+        assert_eq!(result["other"], 1);
+        assert!(isolate_launch_profile(
+            br#"{"profiles":{"A":{"commandName":"Project"},"a":{}}}"#.to_vec(),
+            "A"
+        )
+        .is_err());
     }
 
     #[test]

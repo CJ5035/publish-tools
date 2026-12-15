@@ -182,6 +182,8 @@ fn main() {
             SmomPublish::test_environment::commands::test_env_retry_recovery,
             SmomPublish::test_environment::commands::test_env_keep_current,
             SmomPublish::test_environment::commands::test_env_save_recovery_copy,
+            SmomPublish::test_environment::commands::test_env_preview_template,
+            SmomPublish::test_environment::commands::test_env_export_template,
             SmomPublish::test_environment::commands::test_env_get_profile,
             SmomPublish::test_environment::commands::test_env_save_profile,
             SmomPublish::test_environment::commands::test_env_archive_profile,

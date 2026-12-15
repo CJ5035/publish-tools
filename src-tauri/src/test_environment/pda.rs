@@ -148,7 +148,9 @@ impl PdaPlan {
         let pkg: Value = serde_json::from_str(&sources[2]).map_err(|_| invalid())?;
         if pkg["scripts"].get("predev").is_some()
             || pkg["scripts"].get("postdev").is_some()
-            || !pkg["devDependencies"]["webpack-dev-server"].is_string()
+            || !["devDependencies", "dependencies"].iter().any(|group| {
+                pkg[*group]["webpack-dev-server"].as_str().is_some_and(|v| !v.trim().is_empty())
+            })
         {
             return Err(invalid());
         }
@@ -640,6 +642,13 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
             route: "/#/home/homepage".into(),
             port,
         };
+        let manifest = root.join("package.json");
+        let runtime = originals[2].replace("devDependencies", "dependencies");
+        fs::write(&manifest, &runtime).unwrap();
+        assert!(p.read().is_ok());
+        fs::write(&manifest, runtime.replace("webpack-dev-server\"","other\"")).unwrap();
+        assert!(p.read().is_err());
+        fs::write(&manifest, originals[2]).unwrap();
         let (hashes, input) = p.read().unwrap();
         p.hashes = hashes;
         let token = CancellationToken::new();

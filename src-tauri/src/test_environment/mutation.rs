@@ -364,9 +364,11 @@ fn metadata(f: &File, r: &Record) -> Result<bool> {
     Ok(Some(ticks(i.ftLastWriteTime)) == r.mtime && Some(i.dwFileAttributes) == r.attrs)
 }
 fn restore_metadata(f: &File, r: &Record) -> Result<()> {
-    let mut basic = FILE_BASIC_INFO::default();
-    basic.LastWriteTime = r.mtime.ok_or_else(attention)?;
-    basic.FileAttributes = r.attrs.ok_or_else(attention)?;
+    let basic = FILE_BASIC_INFO {
+        LastWriteTime: r.mtime.ok_or_else(attention)?,
+        FileAttributes: r.attrs.ok_or_else(attention)?,
+        ..Default::default()
+    };
     set_basic_info(f, &basic)?;
     if !metadata(f, r)? {
         return Err(attention());
@@ -387,7 +389,7 @@ fn set_basic_info(f: &File, basic: &FILE_BASIC_INFO) -> Result<()> {
     }
     Ok(())
 }
-fn delete(f: &File) -> Result<()> {
+pub(super) fn delete(f: &File) -> Result<()> {
     let d = FILE_DISPOSITION_INFO { DeleteFile: true };
     if unsafe {
         SetFileInformationByHandle(
@@ -1000,7 +1002,15 @@ mod tests {
     #[test]
     fn phase5_recovery_file_crash_windows() {
         const ENV: &str = "SMOM_MUTATION_CHILD_DIR";
-        let points = ["prepared", "written", "restored_bytes", "restored_metadata"];
+        let points = [
+            "prepared",
+            "written",
+            "restored_bytes",
+            "restored_metadata",
+            "pda_first",
+            "pda_second",
+        ];
+        let pda = ["build/webpack.dev.conf.js", "src/assets/js/devLogin.js"];
         if let Some(dir) = std::env::var_os(ENV) {
             let mut f = Fixture::at(dir.into());
             let index = std::env::var("SMOM_PHASE5_WINDOW")
@@ -1009,6 +1019,15 @@ mod tests {
                 .unwrap();
             let path = f.root.join("config");
             let point = points[index];
+            if point.starts_with("pda_") {
+                for (n, name) in pda.iter().enumerate() {
+                    if n == usize::from(point == "pda_second") {
+                        INJECT.set(Some("written"));
+                    }
+                    f.apply(&f.root.join(name), Some(b"original"), b"patched");
+                }
+                panic!("missed PDA crash window");
+            }
             INJECT.set(Some(point));
             let id = f.apply(&path, Some(b"original"), b"patched");
             restore_file(&mut f.db, &id).unwrap();
@@ -1020,6 +1039,14 @@ mod tests {
             let file = dir.join("config");
             fs::write(&file, b"original").unwrap();
             let baseline = snapshot_file(&file).unwrap();
+            let pda_files = pda.map(|name| {
+                let path = dir.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"original").unwrap();
+                let before = snapshot_file(&path).unwrap();
+                let attrs = info(&File::open(&path).unwrap()).unwrap().dwFileAttributes;
+                (path, before, attrs)
+            });
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .arg("phase5_recovery_file_crash_windows")
                 .env(ENV, &dir)
@@ -1031,6 +1058,24 @@ mod tests {
                 db: Connection::open(dir.join("store.sqlite")).unwrap(),
                 root: dir,
             };
+            let leases = |db: &Connection| {
+                db.query_row("SELECT COUNT(*) FROM t_workspace_lease", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+            };
+            assert!(leases(&f.db) > 0);
+            if point.starts_with("pda_") {
+                assert_eq!(fs::read(&pda_files[0].0).unwrap(), b"patched");
+                assert_eq!(
+                    fs::read(&pda_files[1].0).unwrap(),
+                    if point == "pda_second" {
+                        &b"patched"[..]
+                    } else {
+                        &b"original"[..]
+                    }
+                );
+            }
             // This fixture uses a synthetic non-UUID owner; the run tests cover claim_cleanup.
             f.db.execute(
                 "UPDATE t_test_env_run SET status='Stopping' WHERE id='test-run'",
@@ -1040,6 +1085,14 @@ mod tests {
             restore_run(&mut f.db, "test-run").unwrap();
             run::finish_cleanup(&mut f.db, "test-run").unwrap();
             assert_eq!(baseline, snapshot_file(&file).unwrap(), "{point}");
+            assert_eq!(leases(&f.db), 0);
+            for (path, before, attrs) in pda_files {
+                assert_eq!(snapshot_file(&path).unwrap(), before);
+                assert_eq!(
+                    info(&File::open(&path).unwrap()).unwrap().dwFileAttributes,
+                    attrs
+                );
+            }
             assert!(run::unfinished(&f.db).unwrap().is_empty());
         }
     }

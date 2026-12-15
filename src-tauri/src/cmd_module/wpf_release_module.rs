@@ -1535,10 +1535,7 @@ mod tests {
         fs::write(&source, b"identical package").unwrap();
 
         let used_hard_link = hard_link_or_copy_with(&source, &destination, |_, _| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "forced hard-link failure",
-            ))
+            Err(std::io::Error::other("forced hard-link failure"))
         })
         .unwrap();
 

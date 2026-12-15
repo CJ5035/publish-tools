@@ -20,6 +20,7 @@
 				@change="refreshProfiles()">
 				<el-option v-for="environment in environments" :key="environment" :value="environment" :label="displayEnvironment(environment)" />
 			</el-select>
+			<el-button :disabled="busy" @click="transferTemplate()">{{ label('importTemplate') }}</el-button>
 			<el-button type="primary" :disabled="busy" @click="newProfile">{{ label('newProfile') }}</el-button>
 		</div>
 		<el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
@@ -181,9 +182,11 @@
 		<el-card v-if="editor" class="test-environment-editor" shadow="never">
 			<template #header>
 				<div class="test-environment-toolbar">
+					<el-alert v-if="imported" :closable="false" type="warning" :title="label('rebindTemplate') + ' · ' + (imported.databaseAliases.join(', ') || '—')" />
 					<strong>{{ editor.profileId ? editor.name : label('newProfile') }}</strong>
 					<el-tag v-if="editor.expectedRevision" size="small" type="info">{{ label('revision') }} {{ editor.expectedRevision }}</el-tag>
 					<div class="test-environment-actions">
+						<el-button v-if="editor.profileId" :disabled="busy" @click="transferTemplate(editor.profileId)">{{ label('exportTemplate') }}</el-button>
 						<el-button v-if="editor.profileId" :disabled="busy" @click="copyProfile">{{ label('copyProfile') }}</el-button>
 						<el-button v-if="editor.profileId" :disabled="busy" @click="archiveProfile">{{ label('archive') }}</el-button>
 						<el-button :disabled="busy" @click="clearEditor()">{{ label('cancel') }}</el-button>
@@ -352,7 +355,8 @@ import { useAppconfigDb } from '@/database/appconfig';
 import { useProjectDb } from '@/database/project';
 import { testEnvironmentDb } from '@/database/testEnvironment';
 import { cmdInvoke } from '@/utils/command';
-import type { McpEndpoint } from '@/types/testEnvironment';
+import { h } from 'vue';
+import type { McpEndpoint, ProfileTemplate } from '@/types/testEnvironment';
 import { displayEnvironment } from '@/utils/other';
 import type {
 	Account, Component, ConnectorItem, Environment, HostChoice, ProfileConfig, ProfileDetail, ProfileDraft, ProfileFilter,
@@ -702,7 +706,64 @@ function clearSecrets() {
 	pdaPasswords.value = [];
 }
 
+const imported = ref<ProfileTemplate>();
+
+async function transferTemplate(profileId?: string) {
+	if (busy.value) return;
+	const generation = editorRequest;
+	busy.value = true;
+	const filters = [{ name: 'JSON', extensions: ['json'] }];
+	try {
+		const path = profileId ? undefined : await open({ multiple: false, filters });
+		if (!profileId && !path) return;
+		while (generation === editorRequest) {
+			const preview = profileId ? await testEnvironmentDb.previewProfile(profileId) : await testEnvironmentDb.previewFile(path!);
+			if (generation !== editorRequest) return;
+			const { template } = preview;
+			await ElMessageBox.confirm(h('div', [
+				h('p', label('reviewTemplate')),
+				h('pre', { style: 'max-height:50vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere' }, JSON.stringify(template, null, 2)),
+			]), label(profileId ? 'exportTemplate' : 'importTemplate'));
+			if (generation !== editorRequest) return;
+			if (!profileId) {
+				const { components, csharp, web, pda, name, environment } = template;
+				const config = toEditorConfig({ components: [...components] });
+				if (csharp) Object.assign(config.csharp, { buildConfig: csharp.buildConfig, platform: csharp.platform });
+				if (web) {
+					config.web.mode = web.mode;
+					config.web.autoLogin = web.autoLogin;
+					if (web.account) config.web.account = { ...web.account, username: '' };
+					if (web.backendSource) config.web.backend = { source: web.backendSource };
+				}
+				if (pda) config.pda = {
+					root: '', script: '', loginFile: pda.loginFile, homeRoute: pda.homeRoute,
+					backend: { source: pda.backendSource }, accounts: pda.accounts.map(a => ({ ...a, username: '' })),
+				};
+				clearEditor();
+				imported.value = template;
+				editor.value = { name, environment, config };
+				return;
+			}
+			const target = await save({ filters });
+			if (!target || generation !== editorRequest || !('revision' in preview) || typeof preview.revision !== 'number') return;
+			try {
+				await testEnvironmentDb.exportTemplate(profileId, preview.revision, target);
+				ElMessage.success(label('saved'));
+				return;
+			} catch (error) {
+				if (!(error instanceof Error && error.message.startsWith('RevisionConflict'))) throw error;
+				ElMessage.warning(label('changedTemplate'));
+			}
+		}
+	} catch (error) {
+		if (error !== 'cancel' && error !== 'close') showError(error);
+	} finally {
+		busy.value = false;
+	}
+}
+
 function clearEditor() {
+	imported.value = undefined;
 	editorRequest++;
 	csharpRequest++;
 	pdaRequest++;
@@ -716,6 +777,7 @@ function clearEditor() {
 }
 
 function showProfile(profile: ProfileDetail) {
+	imported.value = undefined;
 	editor.value = {
 		profileId: profile.profileId, expectedRevision: profile.revision, projectId: profile.projectId,
 		environment: profile.environment, name: profile.name, config: toEditorConfig(profile.config),
@@ -863,6 +925,7 @@ function resetCsharp() {
 }
 
 function resetPda() {
+	if (imported.value && editor.value) editor.value.config.pda.script = '';
 	pdaRequest++;
 	scanningPda.value = false;
 	pdaScan.value = undefined;
@@ -884,6 +947,23 @@ function applyHostCandidate(choice: HostChoice, hosts: ScannedHost[]) {
 	if (!choice.launchProfile && launches.length === 1) choice.launchProfile = launches[0].name;
 }
 
+function matchPath(a: string, b: string) {
+	return a.replaceAll('\\', '/').toLowerCase() === b.replaceAll('\\', '/').toLowerCase();
+}
+
+function matchTemplateHost(choice: HostChoice, hosts: ScannedHost[], target?: ProfileTemplate['api']) {
+	if (!target || choice.projectFile) return;
+	const matches = hosts.filter(host => matchPath(host.projectFile, target.projectFile));
+	if (matches.length === 1) {
+		choice.projectFile = matches[0].projectFile;
+		if (matches[0].launch.filter(item => item.name === target.launchProfile).length === 1) {
+			choice.launchProfile = target.launchProfile;
+			return;
+		}
+	}
+	ElMessage.warning(label('unmatchedTemplate'));
+}
+
 async function scanCsharp(probePowerShell = false) {
 	const current = editor.value;
 	if (!current?.config.csharp.root) return;
@@ -894,6 +974,21 @@ async function scanCsharp(probePowerShell = false) {
 		const result = await testEnvironmentDb.scan({ csharpRoot: root, solution: solution || undefined, buildConfig, platform: platform || undefined, probePowerShell });
 		if (request !== csharpRequest || current !== editor.value || current.config.csharp.root !== root) return;
 		csharpScan.value = result;
+		const template = imported.value;
+		if (template?.csharp) {
+			if (!solution) {
+				const matches = result.solutions.filter(s => matchPath(s, template.csharp!.solution));
+				if (matches.length !== 1) {
+					ElMessage.warning(label('unmatchedTemplate'));
+					return;
+				}
+				current.config.csharp.solution = matches[0];
+				if (result.solutions.length > 1) return await scanCsharp(probePowerShell);
+			}
+			matchTemplateHost(current.config.web, webHosts.value, template.web);
+			matchTemplateHost(current.config.api, apiHosts.value, template.api);
+			return;
+		}
 		if (!solution && result.solutions.length === 1) current.config.csharp.solution = result.solutions[0];
 		if (current.config.components.includes('WebClient')) applyHostCandidate(current.config.web, webHosts.value);
 		if (current.config.components.includes('WebApiHost')) applyHostCandidate(current.config.api, apiHosts.value);
@@ -914,6 +1009,13 @@ async function scanPda() {
 		const result = await testEnvironmentDb.scan({ pdaRoot: root });
 		if (request !== pdaRequest || current !== editor.value || current.config.pda.root !== root) return;
 		pdaScan.value = result;
+		if (imported.value?.pda) {
+			const wanted = current.config.pda.script || imported.value.pda.script;
+			pdaScriptSelected.value = result.scripts.filter(s => s === wanted).length === 1;
+			current.config.pda.script = pdaScriptSelected.value ? wanted : '';
+			if (!pdaScriptSelected.value) ElMessage.warning(label('unmatchedTemplate'));
+			return;
+		}
 		if (result.scripts.length === 1) {
 			current.config.pda.script = result.scripts[0];
 			pdaScriptSelected.value = true;

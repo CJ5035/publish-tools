@@ -706,6 +706,21 @@ impl CsharpDriver<'_> {
             probe.spec.to_str().ok_or_else(runtime_unverified)?,
             resource.external_peer()?.is_some(),
         )?;
+        let user_file = preflight::user_file(&host.project)?;
+        let original = mutation::snapshot_file(&user_file)?;
+        let next = profile_xml(
+            original.as_ref().map(|(bytes, _)| bytes.as_slice()),
+            &host.launch_profile,
+        )?;
+        let unchanged_profile = next.is_none();
+        let armed = if !unchanged_profile
+            && !host.single_launch_profile
+            && resource.external_peer()?.is_none()
+        {
+            preflight::isolate_launch_profile(armed, &host.launch_profile)?
+        } else {
+            armed
+        };
         db.execute(
             "UPDATE t_test_env_resource SET intent_json=json_set(intent_json,
               '$.startupProbeMode','launchProfile','$.startupLaunchSettings',?2) WHERE id=?1",
@@ -721,13 +736,6 @@ impl CsharpDriver<'_> {
         self.frozen
             .insert(host.settings.clone(), (mutation::hash(&armed), applied));
 
-        let user_file = preflight::user_file(&host.project)?;
-        let original = mutation::snapshot_file(&user_file)?;
-        let next = profile_xml(
-            original.as_ref().map(|(bytes, _)| bytes.as_slice()),
-            &host.launch_profile,
-        )?;
-        let unchanged_profile = next.is_none();
         if let Some(bytes) = next {
             if let Some(tfs) = tfs {
                 tfs.checkout(db, id, &user_file)?;
@@ -2128,6 +2136,14 @@ struct RecoveryActivity {
 }
 
 impl RecoveryActivity {
+    fn opened_vs_gone(&self) -> bool {
+        self.verified
+            && !self.vs_alive
+            && !self.host_alive
+            && self.builders.is_empty()
+            && self.helpers.is_empty()
+    }
+
     fn can_recheck(&self, operation: Option<&str>, state: Option<&VsState>) -> bool {
         if !self.verified
             || self.host_alive
@@ -2548,17 +2564,20 @@ fn stop_resource(app: &AppHandle, db: &mut Connection, resource: &Resource) -> R
         return release(db, resource, "Released");
     };
     if !process_alive(app, vs)? {
-        let build_finished = if pending.as_ref().is_some_and(|step| step.op == "build") {
-            let observed = recovery_activity(app, db, resource, pending.as_ref())?;
-            observed.can_recheck(Some("build"), None)
-        } else {
-            false
+        let settled = match pending.as_ref().map(|step| step.op.as_str()) {
+            None | Some("stopDebug" | "closeOwnedVs") => true,
+            Some("build") => recovery_activity(app, db, resource, pending.as_ref())?
+                .can_recheck(Some("build"), None),
+            Some("openSolution")
+                if resource.vs_owner == "created"
+                    && resource.host.is_none()
+                    && resource.fields.is_none() =>
+            {
+                recovery_activity(app, db, resource, pending.as_ref())?.opened_vs_gone()
+            }
+            _ => false,
         };
-        if live
-            || pending.as_ref().is_some_and(|step| {
-                !build_finished && !matches!(step.op.as_str(), "stopDebug" | "closeOwnedVs")
-            })
-        {
+        if live || !settled {
             return Err(unknown());
         }
         return release(db, resource, "Released");
@@ -2992,6 +3011,25 @@ mod tests {
             .is_err());
         reply.process.as_mut().unwrap().path = Some(PathBuf::from(r"C:\Fixture\dotnet.exe"));
         assert!(reply.confirm_debug_start(vs, "first").is_err());
+    }
+
+    #[test]
+    fn phase6_open_solution_recovery_requires_verified_quiet_exit() {
+        let mut facts = RecoveryActivity::default();
+        assert!(!facts.opened_vs_gone());
+        facts.verified = true;
+        assert!(facts.opened_vs_gone());
+        facts.vs_alive = true;
+        assert!(!facts.opened_vs_gone());
+        facts.vs_alive = false;
+        facts.host_alive = true;
+        assert!(!facts.opened_vs_gone());
+        facts.host_alive = false;
+        facts.helpers.push((7, 42));
+        assert!(!facts.opened_vs_gone());
+        facts.helpers.clear();
+        facts.builders.push((8, 43));
+        assert!(!facts.opened_vs_gone());
     }
 
     #[test]
