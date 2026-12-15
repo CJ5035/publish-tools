@@ -1721,7 +1721,7 @@ pub(super) fn edit_launch_probe(
         members[1..members.len() - 1]
             .iter()
             .copied()
-            .chain([b','])
+            .chain(*b",")
             .collect::<Vec<_>>(),
     ));
     env.extend(additions);

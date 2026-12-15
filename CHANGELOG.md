@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.1.1-3
+
+### 功能
+
+- 无
+
+### 修复
+
+- 修复 Rust 1.100 Clippy `byte_char_slices` 检查导致的 CI/CD 构建失败。
+
 ## v1.1.1-2
 
 ### 功能
