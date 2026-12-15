@@ -1,15 +1,15 @@
 {
-    "version": "1.1.1-1",
-    "notes": "<b>功能</b><br>• 无<br><b>修复</b><br>• 修复同服务器多服务实例在发布前备份门禁被误判缺失路径的问题，并聚合目标收集与首页摘要展示<br>• 修复配置向导保存时未按服务器 ID 聚合 `serverArr` 与未去重 `serverIds` 的问题<br>• 修复应用配置弹窗加载归一化、多选取消漏删以及生成发布弹窗重复服务器条目问题<br>• 聚合备份项同服务器路径，并新增单次加载作用域内的 TFS/Git 与服务级 DLL 懒缓存以消除重复命令行调用<br>• 修复 CI/CD 发布流水线在切换至最新 `master` 前未重置工作区 `update.json` 导致 `checkout` 中止的问题<br><b>注：版本 ≤ 0.0.28 <a style='color:green' target='_blank' href='https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-1/SmomPublish_1.1.1-1_x64-setup.exe'>点击此处</a> 下载。</b>",
-    "pub_date": "2026-12-03T10:29:11Z",
+    "version": "1.1.1-6",
+    "notes": "<b>功能</b><br>• 无<br><b>修复</b><br>• 修复 PDA 后端测试依赖本机 `target` 目录下构建资源、在干净 CI runner 上失败的问题；测试改用临时目录中的源码脚本和已安装 Babel 解析器。<br>• CI 测试失败时输出具体断言到 Step Summary，并上传完整测试日志，便于公开排查。<br><b>注：版本 ≤ 0.0.28 <a style='color:green' target='_blank' href='https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-6/SmomPublish_1.1.1-6_x64-setup.exe'>点击此处</a> 下载。</b>",
+    "pub_date": "2026-12-15T11:24:27Z",
     "platforms": {
         "windows-x86_64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTVhV0JzZHVtN0k4aVNkMjd0cXRndTZiSGd2T2F1SnFxclcxYkdSSURmdnBVeEY3M2FrMzN5UmFOaTFKYXdpcmRINzJjU3RZN2VDa0oxeEN4cWFxUndBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjkzNzMyCWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtMV94NjQtc2V0dXAuZXhlCm4rd2NRdDY1azhzUktiV1lrV1ZtVEE4SDFTVHg4c1pLV0x3VDZJMS9KR1lKNEZYQUx2MFp3MTVydTBSNXB1V3RPQmpwNWxoTTQ0bVpPUisyK3lldEN3PT0K",
-            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-1/SmomPublish_1.1.1-1_x64-setup.exe"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTNCOFdXSklvUXhkdG9zaElQS2NOcS9mUlZndEhXeGZybmtrWExzQllES1F0cHJoVmxaZjdleS94K2RDUjFNZDMwcGJ5YllyaVc3MmVhb2J1bklQbFE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzMzODMzCWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtNl94NjQtc2V0dXAuZXhlClJsZVY3Y25DK253VjRCVnI5cys3d3VCNGhpVDJBdVNReS9KdzMvandIYmE4RXEwUlZMVDk0Qm1sWTdoY1A0am50YUtOQjYvQVk0bDVpemFHc0t0QkN3PT0K",
+            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-6/SmomPublish_1.1.1-6_x64-setup.exe"
         },
         "windows-msi": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTl4SW9zZnh0cHpXUCt6MzY1UzE4ZXlWVmdjdDFvZHV0Q0J3QUlWbkJ5NC9kblVEdUhnbWJBRDNnOUpUWWxnUllGbHBBMkUrRmcxZW1KaFdQV1Vrd2dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjkzNzMyCWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtMV94NjRfemgtQ04ubXNpCmVwNWQ5eGZBVVhUY2xzckRYVlVhVzEzQVBHclhpNm9iSFA0dUVsQVcyRU1jbmNlbUVmRXB0RXl2dWdRZFNRbXBWTzJ4YUJhR1JXSllXZTNKTm1BckRRPT0K",
-            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-1/SmomPublish_1.1.1-1_x64_zh-CN.msi"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTlvL1pkRXVqaXVUeDFBTGtTM3U3czRCdFk3ejlDVktVYzdBNkJ0dUZYSCtGWDRJd2ZGNGxwRmY0NlRacFVHVWNIQlFvenBYbm5ieUVIQzAxTnBVV1E4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzMzODMzCWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtNl94NjRfemgtQ04ubXNpClp5cElNSC9IQWtPY3RHYW5sQk9Qd2JkSllOWnJlVzRrM2huelIrekVmS3ZqV1U4SksybXJsTWpONGZWTnFFT3JrUytCczFZdWx2VmRWNEZRMlQ0aENRPT0K",
+            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-6/SmomPublish_1.1.1-6_x64_zh-CN.msi"
         }
     }
 }
