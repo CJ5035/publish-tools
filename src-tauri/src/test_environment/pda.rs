@@ -601,6 +601,29 @@ pub(super) fn stop(db: &Connection, id: &str, jobs: &Jobs) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn test_helper() -> &'static Path {
+        static HELPER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        HELPER
+            .get_or_init(|| {
+                let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let directory = std::env::temp_dir()
+                    .join(format!("SmomPublish-pda-test-{}", std::process::id()));
+                fs::create_dir_all(&directory).unwrap();
+                let helper = directory.join("pda.cjs");
+                fs::copy(manifest.join("resources/test_environment/pda.cjs"), &helper).unwrap();
+                fs::copy(
+                    manifest
+                        .parent()
+                        .unwrap()
+                        .join("node_modules/@babel/parser/lib/index.js"),
+                    directory.join("babel-parser.cjs"),
+                )
+                .unwrap();
+                helper
+            })
+            .as_path()
+    }
+
     #[test]
     fn phase4_job_mutations_port_drift_stop_and_restore() {
         use super::super::config_profile::Login;
@@ -633,8 +656,7 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
             root: root.clone(),
             node: executable("node.exe").unwrap(),
             npm: cli,
-            helper: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target/debug/test_environment/pda.cjs"),
+            helper: test_helper().to_path_buf(),
             hashes: vec![],
             api: "http://localhost:1102/".into(),
             route: "/#/home/homepage".into(),
@@ -753,10 +775,7 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
             let dispatch = uuid::Uuid::new_v4().to_string();
             let job = create_job(&dispatch).unwrap();
             let mut child = Command::new(executable("node.exe").unwrap())
-                .arg(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("target/debug/test_environment/pda.cjs"),
-                )
+                .arg(test_helper())
                 .arg("launch")
                 .arg(root.join("fixture.cjs"))
                 .arg(&root)
@@ -825,8 +844,7 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
     #[test]
     fn phase4_job_child_listener_requires_go_and_dies_with_job() {
         let node = executable("node.exe").unwrap();
-        let helper =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/test_environment/pda.cjs");
+        let helper = test_helper();
         let root = std::env::temp_dir().join(format!("SMOM 合成 {}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let script = root.join("fixture.cjs");
@@ -901,8 +919,7 @@ require('http').createServer((req,res)=>{res.setHeader('cache-control','no-store
     #[test]
     fn phase4_pda_files_closed_routes() {
         assert_eq!(INPUTS[1], "src/assets/js/devLogin.js");
-        let helper =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/test_environment/pda.cjs");
+        let helper = test_helper();
         assert!(Command::new(executable("node.exe").unwrap())
             .arg(helper)
             .arg("--self-test")
