@@ -80,7 +80,7 @@ jobs:
 
       - name: Cargo test (backend)
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --locked -- --test-threads=1
 
   # ═══════════════════════════════════════════════════
   # 2. Windows 打包（发布/手动触发时执行）
