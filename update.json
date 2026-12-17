@@ -1,15 +1,15 @@
 {
-    "version": "1.1.1-6",
-    "notes": "<b>功能</b><br>• 无<br><b>修复</b><br>• 修复 PDA 后端测试依赖本机 `target` 目录下构建资源、在干净 CI runner 上失败的问题；测试改用临时目录中的源码脚本和已安装 Babel 解析器。<br>• CI 测试失败时输出具体断言到 Step Summary，并上传完整测试日志，便于公开排查。<br><b>注：版本 ≤ 0.0.28 <a style='color:green' target='_blank' href='https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-6/SmomPublish_1.1.1-6_x64-setup.exe'>点击此处</a> 下载。</b>",
-    "pub_date": "2026-12-15T11:24:27Z",
+    "version": "1.1.1-7",
+    "notes": "<b>功能</b><br>• 测试环境 MCP 新增 `call_apihost_api`，可按项目配置复用或单独启动本机 WebApiHost，无需启动 WebClient 或 PDA。<br>• 依据宿主接口目录识别匿名和鉴权方法。鉴权时使用已保存的登录账号，按账号隔离会话，密码和票据保留在后端。<br>• 业务请求只发送一次。遇到超时或断线，请先核实业务执行状态，避免重复提交。<br><b>注：版本 ≤ 0.0.28 <a style='color:green' target='_blank' href='https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-7/SmomPublish_1.1.1-7_x64-setup.exe'>点击此处</a> 下载。</b>",
+    "pub_date": "2026-12-17T02:22:39Z",
     "platforms": {
         "windows-x86_64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTNCOFdXSklvUXhkdG9zaElQS2NOcS9mUlZndEhXeGZybmtrWExzQllES1F0cHJoVmxaZjdleS94K2RDUjFNZDMwcGJ5YllyaVc3MmVhb2J1bklQbFE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzMzODMzCWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtNl94NjQtc2V0dXAuZXhlClJsZVY3Y25DK253VjRCVnI5cys3d3VCNGhpVDJBdVNReS9KdzMvandIYmE4RXEwUlZMVDk0Qm1sWTdoY1A0am50YUtOQjYvQVk0bDVpemFHc0t0QkN3PT0K",
-            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-6/SmomPublish_1.1.1-6_x64-setup.exe"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTd5aFlnL0w5SFNvbFhWZ2hWRVRCMklxSEpJMUpVMlc3NEFicldZWlhwaE9RSEZ2LzJjblpIQUVyZ2Z4VFR6RnFRSXluOGdLRWwzYW1TUEYzS0tpWncwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDc0MTM2CWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtN194NjQtc2V0dXAuZXhlCnIxMWs3OUpyb1RVZThGRmxQSGlTWlg1WnVCN0ZSMDlVbFFFUXQ1SDh2c1VFVGZJZGxOVHhyWHRaU29xMi9JK2xYVlcxVmNKcnlFU2NLSWZDUzNCekFnPT0K",
+            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-7/SmomPublish_1.1.1-7_x64-setup.exe"
         },
         "windows-msi": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTlvL1pkRXVqaXVUeDFBTGtTM3U3czRCdFk3ejlDVktVYzdBNkJ0dUZYSCtGWDRJd2ZGNGxwRmY0NlRacFVHVWNIQlFvenBYbm5ieUVIQzAxTnBVV1E4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzMzODMzCWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtNl94NjRfemgtQ04ubXNpClp5cElNSC9IQWtPY3RHYW5sQk9Qd2JkSllOWnJlVzRrM2huelIrekVmS3ZqV1U4SksybXJsTWpONGZWTnFFT3JrUytCczFZdWx2VmRWNEZRMlQ0aENRPT0K",
-            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-6/SmomPublish_1.1.1-6_x64_zh-CN.msi"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTeVN6RzhTZFhsTTFQTWVsNTJaZWVlUmtkQ2poREJmUXVqTllNdFF5Umt2WlNzVjB0Q0pXNkJHalFPNmh5b2lKR2N3OWVEWjhqUFZTa1RqL3hTK3VzUXdCcy9NVDBhMkFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDc0MTM2CWZpbGU6U21vbVB1Ymxpc2hfMS4xLjEtN194NjRfemgtQ04ubXNpCmlPOWl1L1dsaE5LMmpsMmVkWk54S3NDdU1NV3pxSHNxd0xOV3FTZ1JoSytiSUpub2J5amY4dHdtZHRpQWJHS0RRdlRiVmYxendNcUVGWFFoYzQvbENRPT0K",
+            "url": "https://github.com/CJ5035/publish-tools/releases/download/v1.1.1-7/SmomPublish_1.1.1-7_x64_zh-CN.msi"
         }
     }
 }
