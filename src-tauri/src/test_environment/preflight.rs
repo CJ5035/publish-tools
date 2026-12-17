@@ -686,7 +686,7 @@ fn prepare(
     let mut databases = if remote_only {
         Vec::new()
     } else {
-        verify_databases(app, snapshot, config.database.as_ref(), &sql)?
+        verify_databases(app, &snapshot.connectors, config.database.as_ref(), &sql)?
     };
     for (component, name, field, api) in consumers {
         let Some(api) = api else { continue };
@@ -1170,6 +1170,12 @@ fn resolve_host(
         .ok_or_else(bad_config)?;
     for (name, value) in vars {
         let name = name.to_ascii_uppercase();
+        if name.starts_with("SMOM_TEST_STARTUP_") && own_run.is_some() && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM t_test_env_mutation WHERE run_id=?1 AND display_path=?2 AND expected_sha256=?3 AND phase='Applied'
+              AND EXISTS(SELECT 1 FROM t_test_env_run WHERE id=?1 AND status='Ready' AND cancel_requested=0))",
+            rusqlite::params![own_run,file_label(&settings)?,mutation::hash(&settings_docs)],|row|row.get::<_,bool>(0))? {
+            continue;
+        }
         if name.starts_with("SMOM_TEST_STARTUP_")
             || name == "DOTNET_SYSTEM_STARTUPHOOKPROVIDER_ISSUPPORTED"
             || (name == "DOTNET_STARTUP_HOOKS" && !value.is_string())
@@ -1919,7 +1925,7 @@ fn collect_sql(
 
 fn verify_databases(
     app: &AppHandle,
-    snapshot: &Snapshot,
+    connectors: &[run::SnapshotConnector],
     database: Option<&Database>,
     bindings: &[(String, String, bool)],
 ) -> Result<Vec<VerifiedDatabase>> {
@@ -1983,8 +1989,7 @@ fn verify_databases(
     let mut databases = Vec::new();
     let mut unconfirmed = Vec::new();
     for ((id, project), group) in groups {
-        let connector = snapshot
-            .connectors
+        let connector = connectors
             .iter()
             .find(|c| c.item.id == id)
             .ok_or_else(|| run::error("ConnectorUnavailable"))?;
@@ -2349,6 +2354,57 @@ fn remote_login_allowed(target: &Url, external: Option<&ExternalApi>) -> bool {
             .is_some_and(|l| Some(l.port) == target.port_or_known_default())
 }
 
+fn api_config_hash(first: &Listener, path: &str) -> Result<String> {
+    let install = first
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+        .ok_or_else(unverified)?;
+    let directory = Path::new(path).parent().ok_or_else(unverified)?;
+    if workspace::physical_key(install, false).map_err(|_| unverified())?
+        != workspace::physical_key(directory, false).map_err(|_| unverified())?
+    {
+        return Err(unverified());
+    }
+    let path = Path::new(path);
+    let (_, log_time) = mutation::snapshot_file(&install.join("logs/Host.log"))
+        .map_err(|_| unverified())?
+        .ok_or_else(unverified)?;
+    let (config, config_time) = mutation::snapshot_file(path)
+        .map_err(|_| unverified())?
+        .ok_or_else(unverified)?;
+    let created = filetime(&first.created).ok_or_else(unverified)?;
+    if log_time < created || config_time > created {
+        return Err(unverified());
+    }
+    let log = read_file(&install.join("logs/Host.log")).map_err(|_| unverified())?;
+    let environment = String::from_utf8_lossy(&log)
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let (_, declaration) = line.split_once("宿主环境:")?;
+            declaration
+                .split_once(" urls:")
+                .map(|(environment, _)| environment.to_owned())
+        })
+        .ok_or_else(unverified)?;
+    let chosen = if environment == "Production" {
+        "appsettings.json".into()
+    } else {
+        format!(
+            "appsettings.{}.json",
+            scan::single_path_segment(&environment).ok_or_else(unverified)?
+        )
+    };
+    if !path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(&chosen))
+    {
+        return Err(unverified());
+    }
+    Ok(mutation::hash(&config))
+}
+
 fn external_api(app: &AppHandle, backend: &Backend) -> Result<ExternalApi> {
     let endpoint = execute_endpoint(backend.url.as_deref().ok_or_else(unverified)?)?;
     if shared_test_api(&endpoint)? {
@@ -2373,58 +2429,8 @@ fn external_api(app: &AppHandle, backend: &Backend) -> Result<ExternalApi> {
                 return Err(unverified());
             }
             let debugger = inspect_local_debugger(app, first)?;
-            let install = first
-                .path
-                .as_deref()
-                .and_then(Path::parent)
-                .ok_or_else(unverified)?;
-            let directory = Path::new(path).parent().ok_or_else(unverified)?;
-            if workspace::physical_key(install, false).map_err(|_| unverified())?
-                != workspace::physical_key(directory, false).map_err(|_| unverified())?
-            {
-                return Err(unverified());
-            }
-            let path = Path::new(path);
-            let (_, log_time) = mutation::snapshot_file(&install.join("logs/Host.log"))
-                .map_err(|_| unverified())?
-                .ok_or_else(unverified)?;
-            let (config, config_time) = mutation::snapshot_file(path)
-                .map_err(|_| unverified())?
-                .ok_or_else(unverified)?;
-            let created = filetime(&first.created).ok_or_else(unverified)?;
-            if log_time < created || config_time > created {
-                return Err(unverified());
-            }
-            let log = read_file(&install.join("logs/Host.log")).map_err(|_| unverified())?;
-            let environment = String::from_utf8_lossy(&log)
-                .lines()
-                .rev()
-                .find_map(|line| {
-                    let (_, declaration) = line.split_once("宿主环境:")?;
-                    declaration
-                        .split_once(" urls:")
-                        .map(|(environment, _)| environment.to_owned())
-                })
-                .ok_or_else(unverified)?;
-            let chosen = if environment == "Production" {
-                "appsettings.json".into()
-            } else {
-                format!(
-                    "appsettings.{}.json",
-                    scan::single_path_segment(&environment).ok_or_else(unverified)?
-                )
-            };
-            if !path
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&chosen))
-            {
-                return Err(unverified());
-            }
-            (
-                Some(first.clone()),
-                Some(mutation::hash(&config)),
-                Some(debugger),
-            )
+            let hash = api_config_hash(first, path)?;
+            (Some(first.clone()), Some(hash), Some(debugger))
         }
         _ => return Err(unverified()),
     };
@@ -2608,6 +2614,217 @@ pub(super) async fn http_get(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+pub(super) struct ApiSite {
+    pub base: Url,
+    pub existing: Option<Backend>,
+    host: Option<Host>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct ApiOwner {
+    pub ip: IpAddr,
+    pub run_id: Option<String>,
+    pid: u32,
+    created: String,
+    hash: String,
+}
+
+// One project launch profile has one ordered set of listening endpoints.
+// Serialize before reading launchSettings, which is temporarily armed during startup.
+pub(super) fn api_key(location: &config_profile::ApiLocation) -> Result<String> {
+    use config_profile::ApiLocation;
+    match location {
+        ApiLocation::Project(common, choice) => {
+            let rel = scan::normalized_relative(Path::new(""), Path::new(&choice.project_file))
+                .ok_or_else(bad_config)?;
+            let project = workspace::physical_key(&Path::new(&common.root).join(rel), false)
+                .map_err(|_| unverified())?;
+            Ok(format!("{project}|{}", choice.launch_profile))
+        }
+        ApiLocation::Existing(backend) => backend.url.clone().ok_or_else(unverified),
+    }
+}
+
+pub(super) fn api_site(
+    app: &AppHandle,
+    db: &Connection,
+    location: config_profile::ApiLocation,
+    active: &run::ApiRun,
+) -> Result<ApiSite> {
+    use config_profile::ApiLocation;
+    match location {
+        ApiLocation::Project(common, choice) => {
+            let own = match active {
+                run::ApiRun::Ready(id, ..) | run::ApiRun::Starting(id) => Some(id.as_str()),
+                _ => None,
+            };
+            let msbuild =
+                tauri::async_runtime::block_on(crate::cmd_module::file_module::find_msbuild_path())
+                    .map_err(|_| bad_build())?;
+            let host = resolve_host(
+                app,
+                db,
+                &common,
+                &choice,
+                Component::WebApiHost,
+                &msbuild,
+                own,
+            )?;
+            let base = host.endpoints[0].clone();
+            Ok(ApiSite {
+                base,
+                existing: None,
+                host: Some(host),
+            })
+        }
+        ApiLocation::Existing(backend) => {
+            let mut base = execute_endpoint(backend.url.as_deref().ok_or_else(unverified)?)?;
+            if !local(&base) {
+                return Err(unverified());
+            }
+            base.set_path("/");
+            Ok(ApiSite {
+                base,
+                existing: Some(backend),
+                host: None,
+            })
+        }
+    }
+}
+
+impl ApiSite {
+    // Unmanaged processes have no Ready run proving the test database identity.
+    pub fn verify_database(
+        &self,
+        app: &AppHandle,
+        owner: &ApiOwner,
+        database: &Database,
+        connectors: &[run::SnapshotConnector],
+    ) -> Result<()> {
+        let path = match (
+            &self.host,
+            self.existing
+                .as_ref()
+                .and_then(|b| b.evidence_source.as_ref()),
+        ) {
+            (Some(host), _) => host.selected.as_path(),
+            (None, Some(EvidenceSource::LocalConfig { path })) => Path::new(path),
+            _ => return Err(unverified()),
+        };
+        let bytes = read_file(path)?;
+        if mutation::hash(&bytes) != owner.hash {
+            return Err(unverified());
+        }
+        let mut bindings = Vec::new();
+        collect_sql(&parse_config(&bytes)?, "WebApiHost", &mut bindings)?;
+        verify_databases(app, connectors, Some(database), &bindings)?;
+        Ok(())
+    }
+
+    pub fn owner(&self, app: &AppHandle, active: &run::ApiRun) -> Result<Option<ApiOwner>> {
+        let conflict = super::apihost::host_conflict;
+        let port = self.base.port_or_known_default().ok_or_else(conflict)?;
+        let ports = self
+            .host
+            .as_ref()
+            .map(|h| {
+                h.endpoints
+                    .iter()
+                    .filter_map(Url::port_or_known_default)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| vec![port]);
+        let found = listeners(app, &ports)?;
+        if found.is_empty() && self.host.is_some() && matches!(active, run::ApiRun::Idle) {
+            return Ok(None);
+        }
+        let (first, ip) = found
+            .iter()
+            .filter(|l| l.port == port)
+            .find_map(|l| {
+                let ip = match l.address {
+                    IpAddr::V4(v) if v.is_unspecified() => {
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    }
+                    IpAddr::V6(v) if v.is_unspecified() => {
+                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                    }
+                    ip => ip,
+                };
+                let name = self.base.host_str()?.trim_matches(['[', ']']);
+                (ip.is_loopback() && (name == "localhost" || name.parse::<IpAddr>() == Ok(ip)))
+                    .then_some((l, ip))
+            })
+            .ok_or_else(conflict)?;
+        if found
+            .iter()
+            .any(|l| l.pid != first.pid || l.created != first.created)
+        {
+            return Err(conflict());
+        }
+        let (run_id, hash) = match (&self.host, active) {
+            (Some(host), state) => {
+                for (path, hash) in &host.input_hashes {
+                    if mutation::hash(&read_file(path)?) != *hash {
+                        return Err(conflict());
+                    }
+                }
+                let hash = mutation::hash(&read_file(&host.selected)?);
+                if hash != host.source_hash {
+                    return Err(conflict());
+                }
+                let id = match state {
+                    run::ApiRun::Ready(id, pid, created, project, endpoint)
+                        if *pid == first.pid
+                            && *created == first.created
+                            && endpoint == self.base.as_str()
+                            && workspace::physical_key(Path::new(project), false)
+                                .map_err(|_| conflict())?
+                                == workspace::physical_key(&host.project, false)
+                                    .map_err(|_| conflict())? =>
+                    {
+                        Some(id.clone())
+                    }
+                    run::ApiRun::Idle => {
+                        let exe = first.path.as_deref().ok_or_else(conflict)?;
+                        if workspace::physical_key(exe, false).map_err(|_| conflict())?
+                            != workspace::physical_key(&host.target.with_extension("exe"), false)
+                                .map_err(|_| conflict())?
+                            || api_config_hash(first, &file_label(&host.selected)?)
+                                .map_err(|_| conflict())?
+                                != hash
+                        {
+                            return Err(conflict());
+                        }
+                        None
+                    }
+                    _ => return Err(conflict()),
+                };
+                (id, hash)
+            }
+            (None, run::ApiRun::Idle) => {
+                let api = external_api(app, self.existing.as_ref().ok_or_else(conflict)?)
+                    .map_err(|_| conflict())?;
+                if !api
+                    .listener
+                    .is_some_and(|l| l.pid == first.pid && l.created == first.created)
+                {
+                    return Err(conflict());
+                }
+                (None, api.config_hash.ok_or_else(conflict)?)
+            }
+            _ => return Err(conflict()),
+        };
+        Ok(Some(ApiOwner {
+            ip,
+            run_id,
+            pid: first.pid,
+            created: first.created.clone(),
+            hash,
+        }))
+    }
 }
 
 #[cfg(test)]

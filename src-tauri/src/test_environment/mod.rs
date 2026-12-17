@@ -1,3 +1,4 @@
+mod apihost;
 mod browser;
 mod config_profile;
 mod connector;
@@ -127,6 +128,7 @@ impl Drop for Registration {
 pub struct TestEnvironmentManager {
     initialization: Result<(), TestEnvError>,
     drafts: Mutex<HashMap<String, mcp_handler::DraftDelivery>>,
+    api: apihost::State,
     config_write: Mutex<()>,
     workers: Workers,
     held_files: csharp::HeldFiles,
@@ -162,6 +164,7 @@ impl TestEnvironmentManager {
         Self {
             initialization,
             drafts: Default::default(),
+            api: Default::default(),
             config_write: Mutex::new(()),
             workers: Default::default(),
             jobs: Default::default(),
@@ -236,6 +239,7 @@ impl TestEnvironmentManager {
     fn stop(&self, app: &AppHandle, id: &str) -> Result<run::RunSummary, TestEnvError> {
         let _permit = crate::shutdown::finishing().map_err(closing)?;
         let stopped = run::stop(&mut self.open(app)?, id)?;
+        self.api.clear(Some(&stopped.run_id));
         if let Some(Worker::Execution(token)) = self
             .workers
             .lock()
@@ -295,6 +299,7 @@ impl TestEnvironmentManager {
         } else {
             confirmation
         };
+        self.api.clear(Some(id));
         let browser_result = browser::stop(db, id);
         let pda_result = pda::stop(db, id, &self.jobs);
         let host_result = csharp::stop_resources(app, db, id, confirmation);
@@ -405,6 +410,7 @@ impl TestEnvironmentManager {
         app: &AppHandle,
         report: &mut crate::shutdown::ShutdownReport,
     ) {
+        self.api.clear(None);
         if let Err(e) = self.drain_runs(app, report) {
             report.block(&e.code, "", "测试运行或资源记录不可核对");
         }

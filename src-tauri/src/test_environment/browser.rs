@@ -369,13 +369,13 @@ fn number(value: &Value) -> Result<u64> {
         .filter(|n| *n > 0)
         .ok_or_else(identity)
 }
-fn ticket(body: &Value) -> Result<&str> {
+pub(super) fn ticket(body: &Value) -> Result<&str> {
     body["Context"]["Ticket"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(identity)
 }
-fn verify(response: &Value, user: &str, org: &str) -> Result<(u64, u64)> {
+pub(super) fn verify(response: &Value, user: &str, org: &str) -> Result<(u64, u64)> {
     if response["Success"] == false {
         return Err(error("AuthenticationFailed"));
     }
@@ -396,7 +396,7 @@ fn verify(response: &Value, user: &str, org: &str) -> Result<(u64, u64)> {
     ticket(response)?;
     Ok((actual, number(&response["Result"]["EmployeeId"])?))
 }
-fn verified_successor<'a>(
+pub(super) fn verified_successor<'a>(
     req: &Value,
     resp: &'a Value,
     org: u64,

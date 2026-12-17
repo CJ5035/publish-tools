@@ -962,6 +962,66 @@ pub(super) fn finish_cleanup(db: &mut Connection, id: &str) -> Result<(), TestEn
     Ok(())
 }
 
+pub(super) fn api_request(profile_id: String, revision: i64) -> StartRequest {
+    StartRequest {
+        profile_id,
+        request_id: Uuid::new_v4().to_string(),
+        components: vec![Component::WebApiHost],
+        expected_revision: Some(revision),
+        web_client_mode: None,
+        web_account_alias: None,
+        pda_account_alias: None,
+        web_auto_login: None,
+        web_backend_source: None,
+        pda_backend_source: None,
+    }
+}
+
+pub(super) enum ApiRun {
+    Idle,
+    Starting(String),
+    Ready(String, u32, String, String, String),
+}
+
+pub(super) fn api_run(db: &Connection, id: &str, revision: i64) -> Result<ApiRun, TestEnvError> {
+    let conflict = super::apihost::host_conflict;
+    let mut query = db.prepare(
+        "SELECT id,revision,status,cancel_requested FROM t_test_env_run
+        WHERE profile_id=?1 AND cleanup!='Complete' AND EXISTS(
+        SELECT 1 FROM json_each(snapshot_json,'$.components') WHERE value='WebApiHost')",
+    )?;
+    let mut rows = query.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(ApiRun::Idle);
+    };
+    let run_id: String = row.get(0)?;
+    let state: String = row.get(2)?;
+    if row.get::<_, i64>(1)? != revision || row.get::<_, bool>(3)? || rows.next()?.is_some() {
+        return Err(conflict());
+    }
+    match state.as_str() {
+        "Accepted" | "Preflighting" | "Starting" | "Verifying" => Ok(ApiRun::Starting(run_id)),
+        "Ready" => {
+            let summary = status(db, &run_id)?;
+            let res = summary
+                .resources
+                .into_iter()
+                .find(|s| {
+                    s.component == "WebApiHost" && s.resource_key == "host" && s.phase == "Running"
+                })
+                .ok_or_else(conflict)?;
+            Ok(ApiRun::Ready(
+                run_id,
+                res.host_pid.ok_or_else(conflict)?,
+                res.host_created.ok_or_else(conflict)?,
+                res.project_path.ok_or_else(conflict)?,
+                res.endpoint.ok_or_else(conflict)?,
+            ))
+        }
+        _ => Err(conflict()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,6 +1043,77 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "profileId": PROFILE, "requestId": REQUEST, "components": components, "webAccountAlias": alias,
         })).unwrap()
+    }
+
+    #[test]
+    fn apihost_accounts() {
+        let mut db = Connection::open_in_memory().unwrap();
+        prepare(&mut db);
+        let mut cfg = serde_json::json!({
+            "components":["WebClient","WebApiHost"],
+            "web":{"projectFile":"Web.csproj","launchProfile":"Web","mode":"Local","autoLogin":false},
+            "api":{"projectFile":"Api.csproj","launchProfile":"Api"},
+            "accounts":[{"alias":"demo","username":"001","expectedOrg":"9","allowedTargets":["webLocal"]}]
+        });
+        let check = |cfg: &serde_json::Value, name: &str| {
+            db.execute(
+                "UPDATE t_test_env_profile SET config_json=?1",
+                [cfg.to_string()],
+            )
+            .unwrap();
+            config_profile::api_login(&db, PROFILE, 7, None, name)
+                .err()
+                .unwrap()
+                .code
+        };
+        assert_eq!(check(&cfg, "001"), "InvalidAccount");
+        cfg["accounts"][0]["allowedTargets"] = serde_json::json!(["webRun"]);
+        assert_eq!(check(&cfg, "demo"), "InvalidAccount");
+        assert_eq!(check(&cfg, "1"), "InvalidAccount");
+        assert_eq!(check(&cfg, "001"), "CredentialUnavailable");
+        let second = cfg["accounts"][0].clone();
+        cfg["accounts"].as_array_mut().unwrap().push(second);
+        assert_eq!(check(&cfg, "001"), "InvalidAccount");
+    }
+
+    #[test]
+    fn apihost_runs() {
+        for components in [
+            vec!["WebApiHost"],
+            vec!["WebApiHost", "WebClient"],
+            vec!["WebClient"],
+        ] {
+            let mut db = Connection::open_in_memory().unwrap();
+            prepare(&mut db);
+            let req = if components == ["WebApiHost"] {
+                api_request(PROFILE.into(), 7)
+            } else {
+                request(&components, None)
+            };
+            let summary = accept(&mut db, req).unwrap().0;
+            assert_eq!(summary.components.len(), components.len());
+            if components == ["WebClient"] {
+                assert!(matches!(api_run(&db, PROFILE, 7).unwrap(), ApiRun::Idle));
+                continue;
+            }
+            assert!(matches!(
+                api_run(&db, PROFILE, 7).unwrap(),
+                ApiRun::Starting(_)
+            ));
+            assert!(api_run(&db, PROFILE, 8).is_err());
+            db.execute_batch("UPDATE t_test_env_run SET status='Ready'")
+                .unwrap();
+            assert!(api_run(&db, PROFILE, 7).is_err());
+            db.execute("INSERT INTO t_test_env_resource(id,run_id,component,resource_key,phase,vs_owner,host_owner,project_path,endpoint,host_pid,host_created,intent_json,updated_utc)
+            VALUES('test',?1,'WebApiHost','host','Running','created','created','p','http://localhost/',42,123,'{}','now')",[&summary.run_id]).unwrap();
+            assert!(matches!(
+                api_run(&db, PROFILE, 7).unwrap(),
+                ApiRun::Ready(_, 42, _, _, _)
+            ));
+            db.execute_batch("UPDATE t_test_env_run SET cancel_requested=1")
+                .unwrap();
+            assert!(api_run(&db, PROFILE, 7).is_err());
+        }
     }
 
     #[test]

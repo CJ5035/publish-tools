@@ -70,6 +70,16 @@ fn structured(
 
 #[tool_router]
 impl TestEnvHandler {
+    #[tool(
+        description = "按项目配置复用或启动 WebApiHost，调用带 ApiService 特性的业务方法。AllowAnonymous 可省略账号，其他方法必须提供 accountName。可能修改数据，勿自动重发。parameters 按顺序传 Value 对象"
+    )]
+    async fn call_apihost_api(
+        &self,
+        Parameters(request): Parameters<super::apihost::Call>,
+    ) -> Result<CallToolResult, ErrorData> {
+        structured(super::apihost::invoke(self.app.clone(), request).await)
+    }
+
     #[tool(description = "只读检查已保存配置、所选组件、端口和测试数据库，返回是否可启动")]
     async fn check_environment(
         &self,
@@ -833,7 +843,7 @@ mod tests {
 #[test]
 fn project_draft_tool_contract() {
     let tools = TestEnvHandler::tool_router().list_all();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     let tool = tools
         .iter()
         .find(|tool| tool.name == "prepare_project_configuration")
@@ -851,6 +861,7 @@ fn test_environment_tool_contract() {
     assert_eq!(
         names,
         [
+            "call_apihost_api",
             "check_environment",
             "get_logs",
             "get_status",
@@ -864,6 +875,25 @@ fn test_environment_tool_contract() {
     );
     for tool in tools {
         let fields = tool.input_schema["properties"].as_object().unwrap();
+        if tool.name == "call_apihost_api" {
+            assert_eq!(fields.len(), 5);
+            for name in [
+                "profileId",
+                "accountName",
+                "apiType",
+                "method",
+                "parameters",
+            ] {
+                assert!(fields.contains_key(name));
+            }
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+            assert!(!tool.input_schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "accountName"));
+        }
+
         let start = tool.name == "start_environment";
         assert_eq!(
             fields.contains_key("expectedRevision"),

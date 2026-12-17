@@ -1439,27 +1439,8 @@ fn resolve_snapshot(
         .filter_map(|account| account.credential_ref.clone())
         .collect();
     credential_refs.dedup();
-    let mut connectors = Vec::new();
-    for id in config.database.iter().map(|db| &db.connector_id).chain(
-        config
-            .database
-            .iter()
-            .flat_map(|db| &db.alias_targets)
-            .filter_map(|alias| alias.connector_id.as_ref()),
-    ) {
-        if !id.is_empty()
-            && !connectors
-                .iter()
-                .any(|entry: &super::run::SnapshotConnector| &entry.item.id == id)
-        {
-            let (connector, credential) = super::connector::get(db, id)?;
-            credential_refs.extend(credential.iter().cloned());
-            connectors.push(super::run::SnapshotConnector {
-                item: connector,
-                credential_ref: credential,
-            });
-        }
-    }
+    let connectors = profile_connectors(db, &config)?;
+    credential_refs.extend(connectors.iter().filter_map(|c| c.credential_ref.clone()));
     credential_refs.sort_unstable();
     credential_refs.dedup();
     Ok(super::run::Snapshot {
@@ -2023,6 +2004,118 @@ pub(super) fn committed_references(db: &Connection) -> Result<HashSet<String>, T
         references.extend(snapshot.credential_refs);
     }
     Ok(references)
+}
+
+fn profile_connectors(
+    db: &Connection,
+    config: &ProfileConfig,
+) -> Result<Vec<super::run::SnapshotConnector>, TestEnvError> {
+    let mut connectors = Vec::new();
+    for id in config.database.iter().map(|db| &db.connector_id).chain(
+        config
+            .database
+            .iter()
+            .flat_map(|db| &db.alias_targets)
+            .filter_map(|alias| alias.connector_id.as_ref()),
+    ) {
+        if !id.is_empty()
+            && !connectors
+                .iter()
+                .any(|entry: &super::run::SnapshotConnector| &entry.item.id == id)
+        {
+            let (connector, credential) = super::connector::get(db, id)?;
+            connectors.push(super::run::SnapshotConnector {
+                item: connector,
+                credential_ref: credential,
+            });
+        }
+    }
+    Ok(connectors)
+}
+
+pub(super) fn api_database(
+    db: &Connection,
+    id: &str,
+) -> Result<(Database, Vec<super::run::SnapshotConnector>), TestEnvError> {
+    let config = get(db, id)?.config;
+    let connectors = profile_connectors(db, &config)?;
+    Ok((config.database.ok_or_else(invalid_input)?, connectors))
+}
+
+pub(super) enum ApiLocation {
+    Project(Csharp, HostChoice),
+    Existing(Backend),
+}
+
+pub(super) fn api_location(db: &Connection, id: &str) -> Result<(i64, ApiLocation), TestEnvError> {
+    use LoginTarget::*;
+    let ProfileDetail { item, config } = get(db, id)?;
+    let location = if config.components.contains(&Component::WebApiHost) {
+        ApiLocation::Project(
+            config.csharp.ok_or_else(invalid_input)?,
+            config.api.ok_or_else(invalid_input)?,
+        )
+    } else {
+        let mut candidates = [WebExisting, PdaExisting]
+            .into_iter()
+            .filter(|&t| config.valid_target(t))
+            .filter_map(|t| config.target_backend(t));
+        let first = candidates.next().ok_or_else(invalid_input)?;
+        if candidates.any(|b| b.url != first.url || b.evidence_source != first.evidence_source) {
+            return Err(invalid_input());
+        }
+        ApiLocation::Existing(first)
+    };
+    Ok((item.revision, location))
+}
+
+pub(super) fn api_login(
+    db: &Connection,
+    id: &str,
+    revision: i64,
+    existing: Option<&Backend>,
+    name: &str,
+) -> Result<Login, TestEnvError> {
+    use LoginTarget::*;
+    let invalid = || TestEnvError::new("InvalidAccount", "请指定唯一且获目标授权的项目登录名");
+    let ProfileDetail { item, config } = get(db, id)?;
+    if item.revision != revision {
+        return Err(conflict());
+    }
+    let accounts = config.project_accounts();
+    let mut hits = accounts.iter().filter(|a| a.username.trim() == name.trim());
+    let a = hits
+        .next()
+        .filter(|a| hits.next().is_none() && a.identity_ready())
+        .ok_or_else(invalid)?;
+    let targets = if existing.is_some() {
+        [WebExisting, PdaExisting]
+    } else {
+        [WebRun, PdaRun]
+    };
+    if !targets.into_iter().any(|t| {
+        config.valid_target(t)
+            && a.grants(&config, t.component()).contains(&t)
+            && existing.is_none_or(|b| {
+                config
+                    .target_backend(t)
+                    .is_some_and(|v| v.url == b.url && v.evidence_source == b.evidence_source)
+            })
+    }) {
+        return Err(invalid());
+    }
+    let credential_ref = a
+        .credential_ref
+        .clone()
+        .filter(|r| credentials::active_business_targets().contains(r))
+        .ok_or_else(|| TestEnvError::new("CredentialUnavailable", "请重新保存测试凭据"))?;
+    Ok(Login {
+        alias: a.alias.clone(),
+        username: a.username.trim().into(),
+        expected_org: a.expected_org.trim().into(),
+        credential_ref,
+        browser: String::new(),
+    })
 }
 
 #[cfg(test)]
