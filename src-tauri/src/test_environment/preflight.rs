@@ -189,6 +189,7 @@ pub(super) struct VerifiedDatabase {
     session: Option<Session>,
     identity: DatabaseIdentity,
     aliases: BTreeSet<String>,
+    oracle_job_candidate: bool,
 }
 
 fn failure(code: &str, message: &str) -> TestEnvError {
@@ -277,7 +278,8 @@ pub(super) fn inspect(
                     "DatabaseIdentityUnverified"
                     | "UnsupportedDatabaseType"
                     | "ConnectorUnavailable"
-                    | "LicenseBaselineNotClean" => Some("database"),
+                    | "LicenseBaselineNotClean"
+                    | "LicenseMetadataUnverified" => Some("database"),
                     "MissingDependency" | "LocalApiVsUnverified" => Some("web.backend"),
                     _ => None,
                 };
@@ -2043,6 +2045,7 @@ fn verify_databases(
             session: Some(session),
             identity,
             aliases,
+            oracle_job_candidate: false,
         });
     }
     if !unconfirmed.is_empty() {
@@ -2051,6 +2054,7 @@ fn verify_databases(
             &format!("尚未核实数据库别名 {}", unconfirmed.join("、")),
         ));
     }
+    mark_oracle_jobs(target, &mut databases);
     Ok(databases)
 }
 
@@ -2145,16 +2149,56 @@ fn is_hangfire_store(database: &str, aliases: &BTreeSet<String>) -> bool {
         })
 }
 
+fn job_aliases(aliases: &BTreeSet<String>) -> bool {
+    !aliases.is_empty()
+        && aliases.iter().all(|a| {
+            a.split_once('/').is_some_and(|(component, name)| {
+                !component.is_empty() && name.eq_ignore_ascii_case("hangfire")
+            })
+        })
+}
+
+fn mark_oracle_jobs(target: &Database, groups: &mut [VerifiedDatabase]) {
+    let primary = |d: &VerifiedDatabase| {
+        d.target.connector_id == target.connector_id
+            && d.target
+                .project
+                .trim()
+                .eq_ignore_ascii_case(target.project.trim())
+    };
+    let has_primary = groups.iter().any(primary);
+    for i in 0..groups.len() {
+        let d = &groups[i];
+        let eligible = has_primary
+            && d.identity.oracle_source_hash.is_some()
+            && job_aliases(&d.aliases)
+            && !groups.iter().any(|other| {
+                (primary(other) || !job_aliases(&other.aliases))
+                    && other
+                        .identity
+                        .database
+                        .eq_ignore_ascii_case(&d.identity.database)
+            });
+        groups[i].oracle_job_candidate = eligible;
+    }
+}
+
 impl VerifiedDatabase {
     fn hangfire_identity_check(&self) -> RunCheck {
+        let reason = if self.oracle_job_candidate {
+            "独立调度库身份已核验，未发现许可对象"
+        } else {
+            "调度库身份已核验 · 授权计数不适用"
+        };
         result_check(
             None,
             "HangfireDatabaseIdentity",
             Some("database"),
             Ok(format!(
-                "{} / {} · 调度库身份已核验 · 授权计数不适用 · 别名 {}",
+                "{} / {} · {} · 别名 {}",
                 self.identity.instance,
                 self.identity.database,
+                reason,
                 self.aliases
                     .iter()
                     .map(String::as_str)
@@ -2190,6 +2234,13 @@ impl VerifiedDatabase {
                 self.session = Some(session);
             }
             let session = self.session.as_mut().ok_or_else(unverified)?;
+            if self.oracle_job_candidate
+                && !session
+                    .license_present(&mut retry, &self.target.project, &self.identity)
+                    .await?
+            {
+                return Ok(None);
+            }
             session
                 .query(
                     &mut retry,
@@ -2200,9 +2251,11 @@ impl VerifiedDatabase {
                     Some(&self.identity),
                 )
                 .await
+                .map(Some)
         });
         let reading = match checked {
-            Ok(reading) => reading,
+            Ok(Some(reading)) => reading,
+            Ok(None) => return Ok(self.hangfire_identity_check()),
             Err(error) => {
                 self.session = None;
                 return Err(error);
@@ -2897,6 +2950,473 @@ mod tests {
         }
     }
 
+    fn fixture_database(name: &str, alias: &str) -> VerifiedDatabase {
+        VerifiedDatabase {
+            target: serde_json::from_value(json!({"connectorId":name,"project":name,"environment":"测试","databaseType":"SqlServer"})).unwrap(),
+            connector: serde_json::from_value(json!({"id":name,"version":1,"kind":"database","transport":"http","endpoint":"https://example.invalid","hasCredential":false})).unwrap(),
+            session: None,
+            identity: DatabaseIdentity { oracle_source_hash: None, instance: "fixture".into(), database: name.into(), address: None, port: None },
+            aliases: BTreeSet::from([alias.to_string()]),
+            oracle_job_candidate: false,
+        }
+    }
+
+    #[test]
+    fn dedicated_oracle_job_uses_verified_groups() {
+        let db = |name: &str, alias: &str| {
+            let mut d = fixture_database(name, alias);
+            d.target.database_type = "Oracle".into();
+            d.identity.oracle_source_hash = Some("A".repeat(64));
+            d
+        };
+        let mut groups = vec![db("MAIN", "WebClient/MES"), db("HF", "WebClient/hangfire")];
+        let target = groups[0].target.clone();
+        let check = |rows: &mut [VerifiedDatabase]| {
+            mark_oracle_jobs(&target, rows);
+            rows.last().unwrap().oracle_job_candidate
+        };
+        assert!(check(&mut groups));
+        assert!(!groups[0].oracle_job_candidate);
+        assert!(!check(&mut groups[1..]));
+        groups[1].identity.database = "main".into();
+        assert!(!check(&mut groups));
+        groups[1].identity.database = "HF".into();
+        groups[1].aliases.insert("WebApiHost/Hangfire".into());
+        assert!(check(&mut groups));
+        groups[1].aliases.insert("WebApiHost/MES".into());
+        assert!(!check(&mut groups));
+        groups[1].aliases = BTreeSet::from(["WebClient/MES/hangfire".into()]);
+        assert!(!check(&mut groups));
+        groups[1].aliases.clear();
+        assert!(!check(&mut groups));
+        groups[1].aliases.insert("WebClient/hangfire".into());
+        let mut with_aux = vec![db("MAIN", "WebClient/MES"), db("HF", "WebClient/MGREBS"), db("HF", "WebClient/hangfire")];
+        assert!(!check(&mut with_aux));
+        let mut primary_job = vec![db("MAIN", "WebClient/hangfire")];
+        let primary_target = primary_job[0].target.clone();
+        mark_oracle_jobs(&primary_target, &mut primary_job);
+        assert!(!primary_job[0].oracle_job_candidate);
+        groups[1].identity.oracle_source_hash = None;
+        assert!(!check(&mut groups));
+    }
+
+    #[derive(Clone)]
+    enum OracleMockReply {
+        Identity,
+        State(&'static str),
+        Count(u64),
+        Disconnect,
+        StateMismatch(&'static str),
+        SqlError,
+        MalformedPayload,
+    }
+
+    struct OracleMockState {
+        inits: usize,
+        requests: Vec<&'static str>,
+        fail_open: bool,
+        state: &'static str,
+        count: u64,
+        schema: &'static str,
+        oracle_hash: String,
+        identity_queue: std::collections::VecDeque<OracleMockReply>,
+        metadata_queue: std::collections::VecDeque<OracleMockReply>,
+        count_queue: std::collections::VecDeque<OracleMockReply>,
+    }
+
+    impl OracleMockState {
+        fn new() -> Self {
+            Self {
+                inits: 0,
+                requests: Vec::new(),
+                fail_open: false,
+                state: "ABSENT",
+                count: 0,
+                schema: "HF",
+                oracle_hash: "A".repeat(64),
+                identity_queue: std::collections::VecDeque::new(),
+                metadata_queue: std::collections::VecDeque::new(),
+                count_queue: std::collections::VecDeque::new(),
+            }
+        }
+    }
+
+    fn spawn_oracle_mock(
+        state: std::sync::Arc<std::sync::Mutex<OracleMockState>>,
+    ) -> (String, tauri::async_runtime::JoinHandle<()>) {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        let listener = tauri::async_runtime::block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| {
+                let state = state.clone();
+                async move {
+                    let id = body["id"].clone();
+                    let result = match body["method"].as_str() {
+                        Some("initialize") => {
+                            let fail = {
+                                let mut s = state.lock().unwrap();
+                                s.inits += 1;
+                                s.fail_open
+                            };
+                            if fail {
+                                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            json!({
+                                "protocolVersion": body["params"]["protocolVersion"],
+                                "serverInfo": { "name": "fixture", "version": "1" },
+                                "capabilities": { "tools": {} }
+                            })
+                        }
+                        Some("tools/list") => json!({
+                            "tools": [{
+                                "name": "query_sql",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "project": { "type": "string" },
+                                        "environment": { "type": "string" },
+                                        "sql": { "type": "string" }
+                                    }
+                                }
+                            }]
+                        }),
+                        Some("tools/call") => {
+                            let args = &body["params"]["arguments"];
+                            assert_eq!(args["project"], "HF");
+                            assert_eq!(args["environment"], "测试");
+                            let sql = args["sql"].as_str().unwrap();
+                            let (reply, schema, oracle_hash) = {
+                                let mut s = state.lock().unwrap();
+                                let (kind, queued, default_reply) = if sql.contains("license_state")
+                                {
+                                    (
+                                        "metadata",
+                                        s.metadata_queue.pop_front(),
+                                        OracleMockReply::State(s.state),
+                                    )
+                                } else if sql.contains("unlicensed_count") {
+                                    (
+                                        "count",
+                                        s.count_queue.pop_front(),
+                                        OracleMockReply::Count(s.count),
+                                    )
+                                } else {
+                                    (
+                                        "identity",
+                                        s.identity_queue.pop_front(),
+                                        OracleMockReply::Identity,
+                                    )
+                                };
+                                s.requests.push(kind);
+                                (queued.unwrap_or(default_reply), s.schema, s.oracle_hash.clone())
+                            };
+                            let make_result = |extra_col: Option<(&str, Value)>,
+                                               row_schema: &str,
+                                               row_hash: &str| {
+                                let mut columns = vec![
+                                    "instance_name",
+                                    "database_name",
+                                    "local_net_address",
+                                    "local_tcp_port",
+                                ];
+                                let mut row = vec![
+                                    json!("db/inst/db1/demo"),
+                                    json!(row_schema),
+                                    json!(null),
+                                    json!(null),
+                                ];
+                                if let Some((col, val)) = extra_col {
+                                    columns.push(col);
+                                    row.push(val);
+                                }
+                                json!({
+                                    "content": [],
+                                    "structuredContent": {
+                                        "columns": columns,
+                                        "rows": [row],
+                                        "rowCount": 1,
+                                        "truncated": false,
+                                        "oracleSourceHash": row_hash
+                                    }
+                                })
+                            };
+                            match reply {
+                                OracleMockReply::Identity => make_result(None, schema, &oracle_hash),
+                                OracleMockReply::State(st) => {
+                                    make_result(Some(("license_state", json!(st))), schema, &oracle_hash)
+                                }
+                                OracleMockReply::StateMismatch(st) => {
+                                    make_result(Some(("license_state", json!(st))), "DRIFT", &oracle_hash)
+                                }
+                                OracleMockReply::Count(n) => {
+                                    make_result(Some(("unlicensed_count", json!(n))), schema, &oracle_hash)
+                                }
+                                OracleMockReply::Disconnect => {
+                                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                                }
+                                OracleMockReply::SqlError => json!({
+                                    "content": [{ "type": "text", "text": "ORA-00942" }],
+                                    "isError": true
+                                }),
+                                OracleMockReply::MalformedPayload => json!({ "content": [] }),
+                            }
+                        }
+                        _ => return StatusCode::ACCEPTED.into_response(),
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (endpoint, server)
+    }
+
+    fn oracle_job_fixture(endpoint: &str) -> VerifiedDatabase {
+        let hash = "A".repeat(64);
+        let instance = "db/inst/db1/demo";
+        let make_db = |project: &str, alias: &str| {
+            let mut d = fixture_database(project, alias);
+            d.target.connector_id = "mock-oracle".into();
+            d.target.database_type = "Oracle".into();
+            d.connector = serde_json::from_value(json!({
+                "id":"mock-oracle", "version":1, "kind":"database-mcp",
+                "transport":"http", "endpoint":endpoint, "hasCredential":false
+            }))
+            .unwrap();
+            d.identity = DatabaseIdentity {
+                oracle_source_hash: Some(hash.clone()),
+                instance: instance.into(),
+                database: project.into(),
+                address: None,
+                port: None,
+            };
+            d
+        };
+        let mut groups = [
+            make_db("MAIN", "WebClient/MES"),
+            make_db("HF", "WebClient/hangfire"),
+        ];
+        let target = groups[0].target.clone();
+        mark_oracle_jobs(&target, &mut groups);
+        assert!(!groups[0].oracle_job_candidate);
+        assert!(groups[1].oracle_job_candidate);
+        groups.into_iter().nth(1).unwrap()
+    }
+
+    #[test]
+    fn dedicated_oracle_job_sample() {
+        let mock = std::sync::Arc::new(std::sync::Mutex::new(OracleMockState::new()));
+        let (endpoint, server) = spawn_oracle_mock(mock.clone());
+        let mut hf = oracle_job_fixture(&endpoint);
+
+        let take_log = || {
+            let mut s = mock.lock().unwrap();
+            (s.inits, std::mem::take(&mut s.requests))
+        };
+
+        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(take_log(), (1, vec!["identity", "metadata"]));
+
+        {
+            let mut s = mock.lock().unwrap();
+            s.state = "PRESENT";
+            s.count = 0;
+        }
+        assert_eq!(hf.sample(true).unwrap().code, "LicenseBaseline");
+        assert_eq!(take_log(), (1, vec!["metadata", "count"]));
+        assert_eq!(hf.sample(false).unwrap().code, "LicenseObservation");
+        assert_eq!(take_log(), (1, vec!["metadata", "count"]));
+
+        mock.lock().unwrap().count = 1;
+        assert_eq!(hf.sample(true).unwrap_err().code, "LicenseBaselineNotClean");
+        assert_eq!(take_log(), (1, vec!["metadata", "count"]));
+        assert_eq!(hf.sample(false).unwrap_err().code, "LicenseChanged");
+        assert_eq!(take_log(), (1, vec!["metadata", "count"]));
+
+        {
+            let mut s = mock.lock().unwrap();
+            s.state = "ABSENT";
+            s.count = 0;
+        }
+        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(take_log(), (1, vec!["metadata"]));
+
+        mock.lock().unwrap().state = "UNKNOWN";
+        assert_eq!(
+            hf.sample(false).unwrap_err().code,
+            "LicenseMetadataUnverified"
+        );
+        assert_eq!(take_log(), (1, vec!["metadata"]));
+
+        {
+            let mut s = mock.lock().unwrap();
+            s.state = "ABSENT";
+            s.schema = "OTHER";
+        }
+        assert_eq!(
+            hf.sample(false).unwrap_err().code,
+            "DatabaseIdentityUnverified"
+        );
+        assert_eq!(take_log(), (2, vec!["identity"]));
+
+        mock.lock().unwrap().schema = "HF";
+        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        let _ = take_log();
+        mock.lock().unwrap().oracle_hash = "B".repeat(64);
+        assert_eq!(
+            hf.sample(false).unwrap_err().code,
+            "DatabaseIdentityUnverified"
+        );
+        assert_eq!(take_log(), (3, vec!["metadata"]));
+
+        server.abort();
+    }
+
+    #[test]
+    fn dedicated_oracle_job_retry() {
+        // HTTP 503 without JSON mapping to Ok(None) is also asserted directly in
+        // connector::phase3_tests::phase4_connector_http_and_rpc_failures_are_not_readings.
+        // 429 and ConnectorTimeout rows are deferred to Task 3.
+        let run_case = |setup: &dyn Fn(&mut OracleMockState)| {
+            let mock = std::sync::Arc::new(std::sync::Mutex::new(OracleMockState::new()));
+            setup(&mut mock.lock().unwrap());
+            let (endpoint, server) = spawn_oracle_mock(mock.clone());
+            let mut hf = oracle_job_fixture(&endpoint);
+            let result = hf.sample(true).map(|c| c.code).map_err(|e| e.code);
+            let s = mock.lock().unwrap();
+            let snapshot = (result, s.inits, s.requests.clone());
+            drop(s);
+            server.abort();
+            snapshot
+        };
+
+        // 1. Identity first disconnect, rebuild succeeds, metadata disconnects again
+        let (res, inits, reqs) = run_case(&|s| {
+            s.identity_queue.push_back(OracleMockReply::Disconnect);
+            s.identity_queue.push_back(OracleMockReply::Identity);
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+        });
+        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        assert_eq!(inits, 2);
+        assert_eq!(reqs, vec!["identity", "identity", "metadata"]);
+
+        // 2. Metadata first disconnect, replay returns PRESENT, count disconnects
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::State("PRESENT"));
+            s.count_queue.push_back(OracleMockReply::Disconnect);
+        });
+        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        assert_eq!(inits, 2);
+        assert_eq!(reqs, vec!["identity", "metadata", "metadata", "count"]);
+
+        // 4. Metadata first disconnect, replay returns ABSENT (verified identity)
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
+        });
+        assert_eq!(res, Ok("HangfireDatabaseIdentity".into()));
+        assert_eq!(inits, 2);
+        assert_eq!(reqs, vec!["identity", "metadata", "metadata"]);
+
+        // 5. Metadata first disconnect, replay returns changed identity
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue
+                .push_back(OracleMockReply::StateMismatch("ABSENT"));
+        });
+        assert_eq!(res, Err("DatabaseIdentityUnverified".into()));
+        assert_eq!(inits, 2);
+        assert_eq!(reqs, vec!["identity", "metadata", "metadata"]);
+
+        // 6. Metadata returns PRESENT, only count first disconnects -> rebuild checks identity then replays count once
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::State("PRESENT"));
+            s.count_queue.push_back(OracleMockReply::Disconnect);
+            s.count_queue.push_back(OracleMockReply::Count(0));
+        });
+        assert_eq!(res, Ok("LicenseBaseline".into()));
+        assert_eq!(inits, 2);
+        assert_eq!(
+            reqs,
+            vec!["identity", "metadata", "count", "identity", "count"]
+        );
+
+        // 7. Metadata disconnects twice consecutively -> no 3rd probe
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+        });
+        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        assert_eq!(inits, 2);
+        assert_eq!(reqs, vec!["identity", "metadata", "metadata"]);
+
+        // 8a. First open failure -> 1 initialize, no reconnect
+        let (res, inits, reqs) = run_case(&|s| {
+            s.fail_open = true;
+        });
+        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        assert_eq!(inits, 1);
+        assert!(reqs.is_empty());
+
+        // 8b. SQL error (isError: true) -> 1 initialize, no reconnect
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::SqlError);
+        });
+        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        assert_eq!(inits, 1);
+        assert_eq!(reqs, vec!["identity", "metadata"]);
+
+        // 8c. Malformed payload -> 1 initialize, no reconnect
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::MalformedPayload);
+        });
+        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        assert_eq!(inits, 1);
+        assert_eq!(reqs, vec!["identity", "metadata"]);
+
+        // 8d. UNKNOWN state -> 1 initialize, no reconnect
+        let (res, inits, reqs) = run_case(&|s| {
+            s.metadata_queue.push_back(OracleMockReply::State("UNKNOWN"));
+        });
+        assert_eq!(res, Err("LicenseMetadataUnverified".into()));
+        assert_eq!(inits, 1);
+        assert_eq!(reqs, vec!["identity", "metadata"]);
+
+        // Budget resets per sample(): two consecutive successful samples with first metadata disconnect each
+        let mock = std::sync::Arc::new(std::sync::Mutex::new(OracleMockState::new()));
+        {
+            let mut s = mock.lock().unwrap();
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
+        }
+        let (endpoint, server) = spawn_oracle_mock(mock.clone());
+        let mut hf = oracle_job_fixture(&endpoint);
+        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        {
+            let s = mock.lock().unwrap();
+            assert_eq!(s.inits, 2);
+            assert_eq!(s.requests, vec!["identity", "metadata", "metadata"]);
+        }
+        assert_eq!(hf.sample(false).unwrap().code, "HangfireDatabaseIdentity");
+        {
+            let s = mock.lock().unwrap();
+            assert_eq!(s.inits, 3);
+            assert_eq!(
+                s.requests,
+                vec!["identity", "metadata", "metadata", "metadata", "metadata"]
+            );
+        }
+        server.abort();
+    }
+
     #[test]
     fn phase4_preflight_shared_api_requires_equal_evidence_and_selects_each_database() {
         let api = |host: &str, proof: &str| ExternalApi {
@@ -2918,18 +3438,9 @@ mod tests {
                 .code,
             "DatabaseIdentityUnverified"
         );
-        let database = |name: &str, alias: &str| {
-            VerifiedDatabase{
-            target:serde_json::from_value(json!({"connectorId":name,"project":name,"environment":"测试","databaseType":"SqlServer"})).unwrap(),
-            connector:serde_json::from_value(json!({"id":name,"version":1,"kind":"database","transport":"http","endpoint":"https://example.invalid","hasCredential":false})).unwrap(),
-            session:None,
-            identity:DatabaseIdentity{oracle_source_hash:None,instance:"fixture".into(),database:name.into(),address:None,port:None},
-            aliases:BTreeSet::from([alias.to_string()]),
-        }
-        };
         let dbs = [
-            database("web", "WebClientBackend/master"),
-            database("pda", "PdaBackend/Master"),
+            fixture_database("web", "WebClientBackend/master"),
+            fixture_database("pda", "PdaBackend/Master"),
         ];
         assert_eq!(
             backend_database(&dbs, "PdaBackend")

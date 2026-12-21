@@ -81,7 +81,6 @@ const COUNT_SUFFIX: &str =
     ", COUNT(*) AS unlicensed_count FROM SYS_APP_LNS WHERE ID LIKE 'Unlicensed%'";
 const ORACLE_IDENTITY: &str = r#"SELECT SYS_CONTEXT('USERENV','SERVER_HOST') || '/' || SYS_CONTEXT('USERENV','INSTANCE_NAME') || '/' || SYS_CONTEXT('USERENV','DB_UNIQUE_NAME') || '/' || SYS_CONTEXT('USERENV','SERVICE_NAME') AS "instance_name",
  SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS "database_name", NULL AS "local_net_address", NULL AS "local_tcp_port""#;
-#[allow(dead_code)]
 const ORACLE_PRESENCE: &str = r#", CASE
  WHEN SYS_CONTEXT('USERENV','SESSION_USER') = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')
  THEN CASE WHEN EXISTS (SELECT 1 FROM SYS.USER_OBJECTS WHERE OBJECT_NAME = 'SYS_APP_LNS')
@@ -338,7 +337,6 @@ impl Session {
         Ok(reading)
     }
 
-    #[allow(dead_code)]
     pub(super) async fn license_present(
         &mut self,
         retry: &mut Option<&super::run::SnapshotConnector>,
