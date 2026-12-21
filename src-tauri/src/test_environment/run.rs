@@ -235,6 +235,10 @@ pub(super) fn error(code: &str) -> TestEnvError {
         "MissingDependency" => "使用本轮 API 时必须同时选择 WebApiHost",
         "Cancelled" => "本轮已请求停止",
         "ConnectorUnavailable" => "连接器未返回符合协议的只读结果",
+        "DatabaseQueryFailed" => "数据库只读查询失败",
+        "ConnectorRateLimited" => "数据库连接器限流",
+        "ConnectorTimeout" => "数据库连接超时",
+        "ConnectorProtocolError" => "数据库返回格式异常",
         "LicenseMetadataUnverified" => "无法核验许可对象",
         "UnsupportedDatabaseType" => {
             "测试预检仅支持 SQL Server 和 Oracle，请核对 MCP 项目与本机数据库驱动"

@@ -3,17 +3,30 @@ use super::{credentials, TestEnvError};
 use axum::http::{HeaderName, HeaderValue};
 use hmac::{Hmac, Mac};
 use rmcp::{
-    model::{CallToolRequestParams, CallToolResult, JsonObject, Tool},
+    model::{
+        CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, JsonObject,
+        ServerJsonRpcMessage, Tool,
+    },
     service::{RoleClient, RunningService},
     transport::{
         streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
+        Transport,
     },
     ServiceExt,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
-use std::{collections::BTreeMap, fs::File, io::Read, sync::OnceLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -75,6 +88,43 @@ pub struct ConnectorItem {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+static TEST_REQUEST_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_TIMEOUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(super) struct TimeoutGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TimeoutGuard {
+    pub(super) fn set_ms(ms: u64) -> Self {
+        let lock = TEST_TIMEOUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_REQUEST_TIMEOUT_MS.store(ms, Ordering::Release);
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+        TEST_REQUEST_TIMEOUT_MS.store(0, Ordering::Release);
+    }
+}
+
+fn request_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_REQUEST_TIMEOUT_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    REQUEST_TIMEOUT
+}
 const IDENTITY_SQL: &str = "SELECT SERVERPROPERTY('ServerName') AS instance_name, DB_NAME() AS database_name,
  CONNECTIONPROPERTY('local_net_address') AS local_net_address, CONNECTIONPROPERTY('local_tcp_port') AS local_tcp_port";
 const COUNT_SUFFIX: &str =
@@ -134,9 +184,32 @@ const IDENTITY_COLUMNS: &[&str] = &[
     "local_tcp_port",
 ];
 
+struct RateAware<T>(T, Arc<AtomicBool>);
+impl<T: Transport<RoleClient>> Transport<RoleClient> for RateAware<T> {
+    type Error = T::Error;
+    fn send(
+        &mut self,
+        m: ClientJsonRpcMessage,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.0.send(m)
+    }
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        let m = self.0.receive().await?;
+        if matches!(&m, ServerJsonRpcMessage::Error(e) if e.error.code.0 == 429) {
+            self.1.store(true, Ordering::Release);
+            return None;
+        }
+        Some(m)
+    }
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.0.close().await
+    }
+}
+
 pub(super) struct Session {
     client: RunningService<RoleClient, ()>,
     tools: Vec<Tool>,
+    limited: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -173,14 +246,28 @@ impl Session {
                 config.custom_headers.insert(name, value);
             }
         }
-        tokio::time::timeout(REQUEST_TIMEOUT, async move {
+        let limited = Arc::new(AtomicBool::new(false));
+        let result = tokio::time::timeout(request_timeout(), async {
             let transport = StreamableHttpClientTransport::from_config(config);
-            let client = ().serve(transport).await.map_err(|_| unavailable())?;
+            let client = ()
+                .serve(RateAware(transport, limited.clone()))
+                .await
+                .map_err(|_| unavailable())?;
             let tools = client.list_all_tools().await.map_err(|_| unavailable())?;
-            Ok(Self { client, tools })
+            Ok(Self {
+                client,
+                tools,
+                limited: limited.clone(),
+            })
         })
-        .await
-        .map_err(|_| unavailable())?
+        .await;
+        if limited.load(Ordering::Acquire) {
+            return Err(safe_database_error(429, ""));
+        }
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Err(super::run::error("ConnectorTimeout")),
+        }
     }
 
     pub fn tool(&self, name: &str) -> Result<&Tool, TestEnvError> {
@@ -198,16 +285,29 @@ impl Session {
         let tool = self.tool(name)?;
         validate_arguments(&tool.input_schema, &arguments)?;
         let request = CallToolRequestParams::new(name).with_arguments(arguments);
-        let reply =
-            match tokio::time::timeout(REQUEST_TIMEOUT, self.client.call_tool(request)).await {
-                Ok(Err(
-                    rmcp::service::ServiceError::TransportClosed
-                    | rmcp::service::ServiceError::TransportSend(_),
-                )) => return Ok(None),
-                Ok(reply) => reply.map_err(|_| unavailable())?,
-                Err(_) => return Ok(None),
-            };
+        let timed = tokio::time::timeout(request_timeout(), self.client.call_tool(request)).await;
+        if self.limited.load(Ordering::Acquire) {
+            return Err(safe_database_error(429, ""));
+        }
+        let reply = match timed {
+            Ok(Err(rmcp::service::ServiceError::McpError(e)))
+                if name == "query_sql" || e.code.0 == 429 =>
+            {
+                return Err(safe_database_error(e.code.0, e.message.as_ref()))
+            }
+            Ok(Err(
+                rmcp::service::ServiceError::TransportClosed
+                | rmcp::service::ServiceError::TransportSend(_),
+            )) => return Ok(None),
+            Ok(reply) => reply.map_err(|_| unavailable())?,
+            Err(_) => return Err(super::run::error("ConnectorTimeout")),
+        };
         if reply.is_error == Some(true) {
+            if let ("query_sql", [block]) = (name, reply.content.as_slice()) {
+                if let Some(t) = block.as_text() {
+                    return Err(safe_database_error(0, &t.text));
+                }
+            }
             return Err(unavailable());
         }
         Ok(Some(reply))
@@ -217,11 +317,12 @@ impl Session {
         if let Some(value) = reply.structured_content {
             return Ok(value);
         }
+        let protocol = || super::run::error("ConnectorProtocolError");
         let [block] = reply.content.as_slice() else {
-            return Err(unavailable());
+            return Err(protocol());
         };
-        let text = block.as_text().ok_or_else(unavailable)?;
-        serde_json::from_str(&text.text).map_err(|_| unavailable())
+        let text = block.as_text().ok_or_else(protocol)?;
+        serde_json::from_str(&text.text).map_err(|_| protocol())
     }
 
     pub(super) async fn projects(&self) -> Result<Vec<DatabaseProject>, TestEnvError> {
@@ -236,8 +337,8 @@ impl Session {
             .await?
             .ok_or_else(unavailable)?;
         let mut payload = Self::payload(reply)?;
-        let mut rows: Vec<DatabaseProject> =
-            serde_json::from_value(payload["projects"].take()).map_err(|_| unavailable())?;
+        let mut rows: Vec<DatabaseProject> = serde_json::from_value(payload["projects"].take())
+            .map_err(|_| super::run::error("ConnectorProtocolError"))?;
         rows.retain(|p| p.environment == "测试");
         let mut names = std::collections::HashSet::new();
         for row in &mut rows {
@@ -309,11 +410,14 @@ impl Session {
         count: bool,
         expected: Option<&DatabaseIdentity>,
     ) -> Result<DatabaseReading, TestEnvError> {
-        if let Some(reading) = self
+        let first = self
             .query_once(project, environment, database_type, count)
-            .await?
-        {
-            return Ok(reading);
+            .await;
+        match first {
+            Ok(Some(reading)) => return Ok(reading),
+            Ok(None) => {}
+            Err(e) if e.code == "ConnectorTimeout" && retry.is_some() => {}
+            Err(e) => return Err(e),
         }
         let next = Self::open(retry.take().ok_or_else(unavailable)?).await?;
         let identity = next
@@ -344,11 +448,14 @@ impl Session {
         expected: &DatabaseIdentity,
     ) -> Result<bool, TestEnvError> {
         let sql = format!("{ORACLE_IDENTITY}{ORACLE_PRESENCE}");
-        if let Some(payload) = self
+        match self
             .query_payload(project, "测试", "Oracle", sql.clone())
-            .await?
+            .await
         {
-            return parse_presence(payload, expected);
+            Ok(Some(payload)) => return parse_presence(payload, expected),
+            Ok(None) => {}
+            Err(e) if e.code == "ConnectorTimeout" && retry.is_some() => {}
+            Err(e) => return Err(e),
         }
         let next = Self::open(retry.take().ok_or_else(unavailable)?).await?;
         let payload = next
@@ -429,18 +536,19 @@ impl DatabaseReading {
         count: bool,
         database_type: &str,
     ) -> Result<Self, TestEnvError> {
+        let protocol = || super::run::error("ConnectorProtocolError");
         let oracle = database_type.eq_ignore_ascii_case("Oracle");
         let oracle_source_hash = if oracle {
             Some(
                 value["oracleSourceHash"]
                     .as_str()
                     .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .ok_or_else(unavailable)?
+                    .ok_or_else(protocol)?
                     .to_ascii_uppercase(),
             )
         } else {
             if !value["oracleSourceHash"].is_null() {
-                return Err(unavailable());
+                return Err(protocol());
             }
             None
         };
@@ -452,34 +560,34 @@ impl DatabaseReading {
             row_count: u64,
             truncated: bool,
         }
-        let reply: Reply = serde_json::from_value(value).map_err(|_| unavailable())?;
+        let reply: Reply = serde_json::from_value(value).map_err(|_| protocol())?;
         let mut expected = IDENTITY_COLUMNS.to_vec();
         if count {
             expected.push("unlicensed_count");
         }
         let [row] = reply.rows.as_slice() else {
-            return Err(unavailable());
+            return Err(protocol());
         };
         if reply.truncated
             || reply.row_count != 1
             || row.len() != expected.len()
             || reply.columns.iter().map(String::as_str).ne(expected)
         {
-            return Err(unavailable());
+            return Err(protocol());
         }
         let text = |col: usize| {
             row[col]
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
                 .map(str::to_owned)
-                .ok_or_else(unavailable)
+                .ok_or_else(protocol)
         };
         let instance = text(0)?;
         let database = text(1)?;
         let address = if row[2].is_null() {
             None
         } else {
-            Some(text(2)?.parse().map_err(|_| unavailable())?)
+            Some(text(2)?.parse().map_err(|_| protocol())?)
         };
         let port = if row[3].is_null() {
             None
@@ -489,7 +597,7 @@ impl DatabaseReading {
                     .as_u64()
                     .and_then(|n| u16::try_from(n).ok())
                     .filter(|port| *port != 0)
-                    .ok_or_else(unavailable)?,
+                    .ok_or_else(protocol)?,
             )
         };
         let count = if count {
@@ -502,7 +610,7 @@ impl DatabaseReading {
                         }
                         row[4].as_str()?.parse::<u64>().ok()
                     })
-                    .ok_or_else(unavailable)?,
+                    .ok_or_else(protocol)?,
             )
         } else {
             None
@@ -555,6 +663,22 @@ fn parse_presence(
 
 fn unavailable() -> TestEnvError {
     TestEnvError::new("ConnectorUnavailable", "连接器未返回符合协议的只读结果")
+}
+
+fn safe_database_error(code: i32, msg: &str) -> TestEnvError {
+    static ORA_CODE: OnceLock<regex::Regex> = OnceLock::new();
+    if code == 429 {
+        return TestEnvError::new("ConnectorRateLimited", "数据库连接器限流，请稍后重试");
+    }
+    if msg.starts_with("SQL 执行失败") {
+        let re = ORA_CODE.get_or_init(|| regex::Regex::new(r"ORA-[0-9]{5}\b").unwrap());
+        let detail = re
+            .find(msg)
+            .map(|m| m.as_str())
+            .unwrap_or("未提供安全错误码");
+        return TestEnvError::new("DatabaseQueryFailed", &format!("只读查询失败 · {detail}"));
+    }
+    unavailable()
 }
 
 #[cfg(test)]
@@ -704,31 +828,86 @@ mod phase3_tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let router=Router::new()
-            .route("/denied",post(||async{StatusCode::UNAUTHORIZED}))
-            .route("/mcp",post(move|Json(body):Json<serde_json::Value>|{
-                let counter=counter.clone();
-                async move{
-                let id=&body["id"];
-                let result=match body["method"].as_str(){
-                    Some("initialize")=>json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
-                    Some("tools/list")=>json!({"tools":(["query_sql"].map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"environment":{"type":"string"},"sql":{"type":"string"}}}})))}),
-                    Some("tools/call")=>{
-                        let n=counter.fetch_add(1,Ordering::SeqCst);
-                        if n==0{return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":503,"message":"fixture"}})).into_response()}
-                        if matches!(n,1|2|4|7){return StatusCode::SERVICE_UNAVAILABLE.into_response()}
-                        if n>=5{
-                            let mut cols=IDENTITY_COLUMNS.to_vec();
-                            let mut row=vec![json!("testhost"),json!(if n==8{"changed"}else{"fixture"}),json!("127.0.0.1"),json!(1433)];
-                            if body["params"]["arguments"]["sql"].as_str().unwrap().contains("unlicensed_count"){cols.push("unlicensed_count");row.push(json!(0))}
-                            return Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[],"structuredContent":{"columns":cols,"rows":[row],"truncated":false,"rowCount":1}}})).into_response()
+        let router = Router::new()
+            .route("/denied", post(|| async { StatusCode::UNAUTHORIZED }))
+            .route(
+                "/mcp/{stage}/{mode}",
+                post(
+                    move |axum::extract::Path((stage, mode)): axum::extract::Path<(String, String)>,
+                          Json(body): Json<serde_json::Value>| {
+                        let counter = counter.clone();
+                        async move {
+                            let id = &body["id"];
+                            let limited_method = match stage.as_str() {
+                                "init" => "initialize",
+                                "list" => "tools/list",
+                                "call" => "tools/call",
+                                _ => "",
+                            };
+                            if !limited_method.is_empty()
+                                && body["method"].as_str() == Some(limited_method)
+                            {
+                                let response_id =
+                                    if mode == "null" { json!(null) } else { id.clone() };
+                                return (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": response_id,
+                                        "error": { "code": 429, "message": "limit" }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            let result = match body["method"].as_str() {
+                                Some("initialize") => json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
+                                Some("tools/list") => json!({"tools":(["query_sql"].map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"environment":{"type":"string"},"sql":{"type":"string"}}}})))}),
+                                Some("tools/call") => {
+                                    if body["params"]["arguments"]["sql"] == "fixture-error" {
+                                        return Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "isError": true,
+                                                "content": [{ "type": "text", "text": "SQL 执行失败：ORA-00942 secret=abc" }]
+                                            }
+                                        }))
+                                        .into_response();
+                                    }
+                                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                                    if n == 0 {
+                                        return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":503,"message":"fixture"}})).into_response();
+                                    }
+                                    if matches!(n, 1 | 2 | 4 | 7) {
+                                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                                    }
+                                    if n >= 5 {
+                                        let mut cols = IDENTITY_COLUMNS.to_vec();
+                                        let mut row = vec![
+                                            json!("testhost"),
+                                            json!(if n == 8 { "changed" } else { "fixture" }),
+                                            json!("127.0.0.1"),
+                                            json!(1433),
+                                        ];
+                                        if body["params"]["arguments"]["sql"]
+                                            .as_str()
+                                            .unwrap()
+                                            .contains("unlicensed_count")
+                                        {
+                                            cols.push("unlicensed_count");
+                                            row.push(json!(0));
+                                        }
+                                        return Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[],"structuredContent":{"columns":cols,"rows":[row],"truncated":false,"rowCount":1}}})).into_response();
+                                    }
+                                    json!({"content":[{"type":"text","text":"verified"}]})
+                                }
+                                _ => return StatusCode::ACCEPTED.into_response(),
+                            };
+                            Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
                         }
-                        json!({"content":[{"type":"text","text":"verified"}]})
-                    }
-                    _=>return StatusCode::ACCEPTED.into_response()
-                };
-                Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
-            }}));
+                    },
+                ),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let mut snap = super::super::run::SnapshotConnector {
             item: ConnectorItem {
@@ -742,7 +921,30 @@ mod phase3_tests {
             credential_ref: None,
         };
         assert!(Session::open(&snap).await.is_err());
-        snap.item.endpoint = format!("{endpoint}/mcp");
+        for stage in ["init", "list", "call"] {
+            for mode in ["id", "null"] {
+                snap.item.endpoint = format!("{endpoint}/mcp/{stage}/{mode}");
+                let err = if stage == "call" {
+                    let session = Session::open(&snap).await.unwrap();
+                    session
+                        .call_result("query_sql", JsonObject::new())
+                        .await
+                        .err()
+                        .unwrap()
+                } else {
+                    Session::open(&snap).await.err().unwrap()
+                };
+                assert_eq!(err.code, "ConnectorRateLimited", "{stage} {mode}");
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        snap.item.endpoint = format!("{endpoint}/mcp/normal/id");
+        let probe = Session::open(&snap).await.unwrap();
+        let args = JsonObject::from_iter([("sql".to_owned(), json!("fixture-error"))]);
+        let err = probe.call_result("query_sql", args).await.err().unwrap();
+        assert_eq!(err.code, "DatabaseQueryFailed");
+        assert!(err.message.contains("ORA-00942") && !err.message.contains("abc"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let session = Session::open(&snap).await.unwrap();
         assert!(session
             .call_result("query_sql", JsonObject::new())
@@ -792,7 +994,10 @@ mod phase3_tests {
             serde_json::json!({"status":401}),
             serde_json::json!({"columns":[],"rows":[],"rowCount":0,"truncated":true}),
         ] {
-            assert!(DatabaseReading::parse(result, true).is_err());
+            assert_eq!(
+                DatabaseReading::parse(result, true).err().unwrap().code,
+                "ConnectorProtocolError"
+            );
         }
     }
     #[test]
@@ -838,6 +1043,19 @@ mod phase3_tests {
         let mut empty = fixture;
         empty["rows"] = json!([]);
         assert!(DatabaseReading::parse(empty, true).is_err());
+    }
+
+    #[test]
+    fn safe_database_error_cases() {
+        let e = safe_database_error(500, "SQL 执行失败：ORA-00942 secret=abc");
+        assert_eq!(e.code, "DatabaseQueryFailed");
+        assert!(e.message.contains("ORA-00942"));
+        assert!(!e.message.contains("abc"));
+        assert_eq!(safe_database_error(429, "").code, "ConnectorRateLimited");
+        assert_eq!(
+            safe_database_error(503, "private").code,
+            "ConnectorUnavailable"
+        );
     }
 }
 

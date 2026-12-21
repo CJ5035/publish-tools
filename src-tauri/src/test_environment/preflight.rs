@@ -203,6 +203,21 @@ fn unverified() -> TestEnvError {
     )
 }
 
+fn database_context(
+    mut e: TestEnvError,
+    project: &str,
+    aliases: &BTreeSet<String>,
+    stage: &str,
+) -> TestEnvError {
+    let names = aliases
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("、");
+    e.message = format!("{stage} · {project} · {names} · {}", e.message);
+    e
+}
+
 fn bad_config() -> TestEnvError {
     failure(
         "InvalidHostConfig",
@@ -279,7 +294,11 @@ pub(super) fn inspect(
                     | "UnsupportedDatabaseType"
                     | "ConnectorUnavailable"
                     | "LicenseBaselineNotClean"
-                    | "LicenseMetadataUnverified" => Some("database"),
+                    | "LicenseMetadataUnverified"
+                    | "DatabaseQueryFailed"
+                    | "ConnectorRateLimited"
+                    | "ConnectorTimeout"
+                    | "ConnectorProtocolError" => Some("database"),
                     "MissingDependency" | "LocalApiVsUnverified" => Some("web.backend"),
                     _ => None,
                 };
@@ -1995,9 +2014,18 @@ fn verify_databases(
             .iter()
             .find(|c| c.item.id == id)
             .ok_or_else(|| run::error("ConnectorUnavailable"))?;
+        let group_aliases: BTreeSet<String> = group
+            .iter()
+            .map(|(alias, ..)| (*alias).to_owned())
+            .collect();
         let (session, identity, database_type) = tauri::async_runtime::block_on(async {
-            let mut session = Session::open(connector).await?;
-            let projects = session.projects().await?;
+            let mut session = Session::open(connector)
+                .await
+                .map_err(|e| database_context(e, project, &group_aliases, "身份核验"))?;
+            let projects = session
+                .projects()
+                .await
+                .map_err(|e| database_context(e, project, &group_aliases, "身份核验"))?;
             let actual = projects
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(project))
@@ -2019,7 +2047,8 @@ fn verify_databases(
                     false,
                     None,
                 )
-                .await?
+                .await
+                .map_err(|e| database_context(e, &actual.name, &group_aliases, "身份核验"))?
                 .identity;
             Ok::<_, TestEnvError>((session, identity, actual.database_type.clone()))
         })?;
@@ -2214,10 +2243,17 @@ impl VerifiedDatabase {
         if baseline && !count_license {
             return Ok(self.hangfire_identity_check());
         }
+        let stage = if count_license {
+            "许可检查"
+        } else {
+            "身份核验"
+        };
         let checked = tauri::async_runtime::block_on(async {
             let mut retry = Some(&self.connector);
             if self.session.is_none() {
-                let mut session = Session::open(&self.connector).await?;
+                let mut session = Session::open(&self.connector).await.map_err(|e| {
+                    database_context(e, &self.target.project, &self.aliases, "身份核验")
+                })?;
                 let current = session
                     .query(
                         &mut retry,
@@ -2227,9 +2263,17 @@ impl VerifiedDatabase {
                         false,
                         Some(&self.identity),
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| {
+                        database_context(e, &self.target.project, &self.aliases, "身份核验")
+                    })?;
                 if current.identity != self.identity {
-                    return Err(unverified());
+                    return Err(database_context(
+                        unverified(),
+                        &self.target.project,
+                        &self.aliases,
+                        "身份核验",
+                    ));
                 }
                 self.session = Some(session);
             }
@@ -2237,7 +2281,10 @@ impl VerifiedDatabase {
             if self.oracle_job_candidate
                 && !session
                     .license_present(&mut retry, &self.target.project, &self.identity)
-                    .await?
+                    .await
+                    .map_err(|e| {
+                        database_context(e, &self.target.project, &self.aliases, "许可对象探测")
+                    })?
             {
                 return Ok(None);
             }
@@ -2251,6 +2298,7 @@ impl VerifiedDatabase {
                     Some(&self.identity),
                 )
                 .await
+                .map_err(|e| database_context(e, &self.target.project, &self.aliases, stage))
                 .map(Some)
         });
         let reading = match checked {
@@ -2262,7 +2310,12 @@ impl VerifiedDatabase {
             }
         };
         if reading.identity != self.identity {
-            return Err(unverified());
+            return Err(database_context(
+                unverified(),
+                &self.target.project,
+                &self.aliases,
+                stage,
+            ));
         }
         if !count_license {
             return Ok(self.hangfire_identity_check());
@@ -3009,12 +3062,16 @@ mod tests {
         StateMismatch(&'static str),
         SqlError,
         MalformedPayload,
+        RateLimit(bool),
+        SleepTimeout(u64),
     }
 
     struct OracleMockState {
         inits: usize,
         requests: Vec<&'static str>,
         fail_open: bool,
+        open_rate_limit: Option<bool>,
+        list_rate_limit: Option<bool>,
         state: &'static str,
         count: u64,
         schema: &'static str,
@@ -3030,6 +3087,8 @@ mod tests {
                 inits: 0,
                 requests: Vec::new(),
                 fail_open: false,
+                open_rate_limit: None,
+                list_rate_limit: None,
                 state: "ABSENT",
                 count: 0,
                 schema: "HF",
@@ -3056,11 +3115,23 @@ mod tests {
                     let id = body["id"].clone();
                     let result = match body["method"].as_str() {
                         Some("initialize") => {
-                            let fail = {
+                            let (fail, rate_limit) = {
                                 let mut s = state.lock().unwrap();
                                 s.inits += 1;
-                                s.fail_open
+                                (s.fail_open, s.open_rate_limit)
                             };
+                            if let Some(null_id) = rate_limit {
+                                let response_id = if null_id { json!(null) } else { id };
+                                return (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": response_id,
+                                        "error": { "code": 429, "message": "limit" }
+                                    })),
+                                )
+                                    .into_response();
+                            }
                             if fail {
                                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
                             }
@@ -3070,19 +3141,34 @@ mod tests {
                                 "capabilities": { "tools": {} }
                             })
                         }
-                        Some("tools/list") => json!({
-                            "tools": [{
-                                "name": "query_sql",
-                                "inputSchema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "project": { "type": "string" },
-                                        "environment": { "type": "string" },
-                                        "sql": { "type": "string" }
+                        Some("tools/list") => {
+                            let rate_limit = state.lock().unwrap().list_rate_limit;
+                            if let Some(null_id) = rate_limit {
+                                let response_id = if null_id { json!(null) } else { id };
+                                return (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": response_id,
+                                        "error": { "code": 429, "message": "limit" }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            json!({
+                                "tools": [{
+                                    "name": "query_sql",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "project": { "type": "string" },
+                                            "environment": { "type": "string" },
+                                            "sql": { "type": "string" }
+                                        }
                                     }
-                                }
-                            }]
-                        }),
+                                }]
+                            })
+                        }
                         Some("tools/call") => {
                             let args = &body["params"]["arguments"];
                             assert_eq!(args["project"], "HF");
@@ -3158,10 +3244,26 @@ mod tests {
                                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                                 }
                                 OracleMockReply::SqlError => json!({
-                                    "content": [{ "type": "text", "text": "ORA-00942" }],
+                                    "content": [{ "type": "text", "text": "SQL 执行失败：ORA-00942 secret=abc" }],
                                     "isError": true
                                 }),
                                 OracleMockReply::MalformedPayload => json!({ "content": [] }),
+                                OracleMockReply::RateLimit(null_id) => {
+                                    let response_id = if null_id { json!(null) } else { id };
+                                    return (
+                                        StatusCode::TOO_MANY_REQUESTS,
+                                        Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": response_id,
+                                            "error": { "code": 429, "message": "limit" }
+                                        })),
+                                    )
+                                        .into_response();
+                                }
+                                OracleMockReply::SleepTimeout(ms) => {
+                                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                                }
                             }
                         }
                         _ => return StatusCode::ACCEPTED.into_response(),
@@ -3281,18 +3383,21 @@ mod tests {
     fn dedicated_oracle_job_retry() {
         // HTTP 503 without JSON mapping to Ok(None) is also asserted directly in
         // connector::phase3_tests::phase4_connector_http_and_rpc_failures_are_not_readings.
-        // 429 and ConnectorTimeout rows are deferred to Task 3.
-        let run_case = |setup: &dyn Fn(&mut OracleMockState)| {
+        let run_case_full = |setup: &dyn Fn(&mut OracleMockState)| {
             let mock = std::sync::Arc::new(std::sync::Mutex::new(OracleMockState::new()));
             setup(&mut mock.lock().unwrap());
             let (endpoint, server) = spawn_oracle_mock(mock.clone());
             let mut hf = oracle_job_fixture(&endpoint);
-            let result = hf.sample(true).map(|c| c.code).map_err(|e| e.code);
+            let result = hf.sample(true).map(|c| c.code);
             let s = mock.lock().unwrap();
             let snapshot = (result, s.inits, s.requests.clone());
             drop(s);
             server.abort();
             snapshot
+        };
+        let run_case = |setup: &dyn Fn(&mut OracleMockState)| {
+            let (result, inits, reqs) = run_case_full(setup);
+            (result.map_err(|e| e.code), inits, reqs)
         };
 
         // 1. Identity first disconnect, rebuild succeeds, metadata disconnects again
@@ -3364,19 +3469,30 @@ mod tests {
         assert_eq!(inits, 1);
         assert!(reqs.is_empty());
 
-        // 8b. SQL error (isError: true) -> 1 initialize, no reconnect
-        let (res, inits, reqs) = run_case(&|s| {
+        // 8b. SQL error (isError: true) -> 1 initialize, no reconnect, safe message with context
+        let (res, inits, reqs) = run_case_full(&|s| {
             s.metadata_queue.push_back(OracleMockReply::SqlError);
         });
-        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        let err = res.unwrap_err();
+        assert_eq!(err.code, "DatabaseQueryFailed");
+        assert!(err.message.contains("许可对象探测"));
+        assert!(err.message.contains("HF"));
+        assert!(err.message.contains("WebClient/hangfire"));
+        assert!(err.message.contains("ORA-00942"));
+        assert!(!err.message.contains("abc"));
         assert_eq!(inits, 1);
         assert_eq!(reqs, vec!["identity", "metadata"]);
 
-        // 8c. Malformed payload -> 1 initialize, no reconnect
-        let (res, inits, reqs) = run_case(&|s| {
-            s.metadata_queue.push_back(OracleMockReply::MalformedPayload);
+        // 8c. Malformed payload -> 1 initialize, no reconnect, ConnectorProtocolError with context
+        let (res, inits, reqs) = run_case_full(&|s| {
+            s.metadata_queue
+                .push_back(OracleMockReply::MalformedPayload);
         });
-        assert_eq!(res, Err("ConnectorUnavailable".into()));
+        let err = res.unwrap_err();
+        assert_eq!(err.code, "ConnectorProtocolError");
+        assert!(err.message.contains("许可对象探测"));
+        assert!(err.message.contains("HF"));
+        assert!(err.message.contains("WebClient/hangfire"));
         assert_eq!(inits, 1);
         assert_eq!(reqs, vec!["identity", "metadata"]);
 
@@ -3387,6 +3503,70 @@ mod tests {
         assert_eq!(res, Err("LicenseMetadataUnverified".into()));
         assert_eq!(inits, 1);
         assert_eq!(reqs, vec!["identity", "metadata"]);
+
+        // 8e. 429 rate-limit at open / tools/list / tools/call (id and null) -> 1 initialize, no reconnect
+        for null_id in [false, true] {
+            let (res, inits, reqs) = run_case_full(&|s| {
+                s.open_rate_limit = Some(null_id);
+            });
+            let err = res.unwrap_err();
+            assert_eq!(err.code, "ConnectorRateLimited", "open null_id={null_id}");
+            assert!(err.message.contains("身份核验"));
+            assert!(err.message.contains("HF"));
+            assert!(err.message.contains("WebClient/hangfire"));
+            assert_eq!(inits, 1);
+            assert!(reqs.is_empty());
+
+            let (res, inits, reqs) = run_case_full(&|s| {
+                s.list_rate_limit = Some(null_id);
+            });
+            let err = res.unwrap_err();
+            assert_eq!(err.code, "ConnectorRateLimited", "list null_id={null_id}");
+            assert!(err.message.contains("身份核验"));
+            assert!(err.message.contains("HF"));
+            assert!(err.message.contains("WebClient/hangfire"));
+            assert_eq!(inits, 1);
+            assert!(reqs.is_empty());
+
+            let (res, inits, reqs) = run_case_full(&|s| {
+                s.metadata_queue
+                    .push_back(OracleMockReply::RateLimit(null_id));
+            });
+            let err = res.unwrap_err();
+            assert_eq!(err.code, "ConnectorRateLimited", "call null_id={null_id}");
+            assert!(err.message.contains("许可对象探测"));
+            assert!(err.message.contains("HF"));
+            assert!(err.message.contains("WebClient/hangfire"));
+            assert_eq!(inits, 1);
+            assert_eq!(reqs, vec!["identity", "metadata"]);
+        }
+
+        // 3. Controllable timeout: metadata times out once, replay returns PRESENT, count times out -> no 3rd reconnect
+        {
+            let _guard = super::super::connector::TimeoutGuard::set_ms(250);
+            let (res, inits, reqs) = run_case_full(&|s| {
+                s.metadata_queue
+                    .push_back(OracleMockReply::SleepTimeout(600));
+                s.metadata_queue.push_back(OracleMockReply::State("PRESENT"));
+                s.count_queue.push_back(OracleMockReply::SleepTimeout(600));
+            });
+            let err = res.unwrap_err();
+            assert_eq!(err.code, "ConnectorTimeout");
+            assert!(err.message.contains("许可检查"));
+            assert!(err.message.contains("HF"));
+            assert!(err.message.contains("WebClient/hangfire"));
+            assert_eq!(inits, 2);
+            assert_eq!(reqs, vec!["identity", "metadata", "metadata", "count"]);
+
+            let (res, inits, reqs) = run_case(&|s| {
+                s.metadata_queue
+                    .push_back(OracleMockReply::SleepTimeout(600));
+                s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
+            });
+            assert_eq!(res, Ok("HangfireDatabaseIdentity".into()));
+            assert_eq!(inits, 2);
+            assert_eq!(reqs, vec!["identity", "metadata", "metadata"]);
+        }
 
         // Budget resets per sample(): two consecutive successful samples with first metadata disconnect each
         let mock = std::sync::Arc::new(std::sync::Mutex::new(OracleMockState::new()));
