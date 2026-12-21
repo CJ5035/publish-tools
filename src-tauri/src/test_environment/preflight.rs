@@ -2010,7 +2010,7 @@ fn verify_databases(
             }
             let identity = session
                 .query(
-                    connector,
+                    &mut Some(connector),
                     project,
                     "测试",
                     &actual.database_type,
@@ -2171,11 +2171,12 @@ impl VerifiedDatabase {
             return Ok(self.hangfire_identity_check());
         }
         let checked = tauri::async_runtime::block_on(async {
+            let mut retry = Some(&self.connector);
             if self.session.is_none() {
                 let mut session = Session::open(&self.connector).await?;
                 let current = session
                     .query(
-                        &self.connector,
+                        &mut retry,
                         &self.target.project,
                         "测试",
                         &self.target.database_type,
@@ -2191,7 +2192,7 @@ impl VerifiedDatabase {
             let session = self.session.as_mut().ok_or_else(unverified)?;
             session
                 .query(
-                    &self.connector,
+                    &mut retry,
                     &self.target.project,
                     "测试",
                     &self.target.database_type,

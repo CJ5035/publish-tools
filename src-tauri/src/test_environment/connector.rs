@@ -81,6 +81,14 @@ const COUNT_SUFFIX: &str =
     ", COUNT(*) AS unlicensed_count FROM SYS_APP_LNS WHERE ID LIKE 'Unlicensed%'";
 const ORACLE_IDENTITY: &str = r#"SELECT SYS_CONTEXT('USERENV','SERVER_HOST') || '/' || SYS_CONTEXT('USERENV','INSTANCE_NAME') || '/' || SYS_CONTEXT('USERENV','DB_UNIQUE_NAME') || '/' || SYS_CONTEXT('USERENV','SERVICE_NAME') AS "instance_name",
  SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS "database_name", NULL AS "local_net_address", NULL AS "local_tcp_port""#;
+#[allow(dead_code)]
+const ORACLE_PRESENCE: &str = r#", CASE
+ WHEN SYS_CONTEXT('USERENV','SESSION_USER') = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')
+ THEN CASE WHEN EXISTS (SELECT 1 FROM SYS.USER_OBJECTS WHERE OBJECT_NAME = 'SYS_APP_LNS')
+             OR EXISTS (SELECT 1 FROM SYS.ALL_SYNONYMS
+                        WHERE OWNER = 'PUBLIC' AND SYNONYM_NAME = 'SYS_APP_LNS')
+           THEN 'PRESENT' ELSE 'ABSENT' END
+ ELSE 'UNKNOWN' END AS "license_state" FROM DUAL"#;
 
 fn probe_sql(database_type: &str, count: bool) -> Result<String, TestEnvError> {
     if database_type.eq_ignore_ascii_case("Oracle") {
@@ -248,20 +256,19 @@ impl Session {
         Ok(rows)
     }
 
-    async fn query_once(
+    async fn query_payload(
         &self,
         project: &str,
         environment: &str,
         database_type: &str,
-        count: bool,
-    ) -> Result<Option<DatabaseReading>, TestEnvError> {
+        sql: String,
+    ) -> Result<Option<serde_json::Value>, TestEnvError> {
         let tool = self.tool("query_sql")?;
         let fields = tool
             .input_schema
             .get("properties")
             .and_then(serde_json::Value::as_object)
             .ok_or_else(unavailable)?;
-        let sql = probe_sql(database_type, count)?;
         let mut args = JsonObject::from_iter([
             ("project".into(), project.into()),
             ("environment".into(), environment.into()),
@@ -274,7 +281,21 @@ impl Session {
         }
         self.call_result("query_sql", args)
             .await?
-            .map(|reply| DatabaseReading::parse_for(Self::payload(reply)?, count, database_type))
+            .map(Self::payload)
+            .transpose()
+    }
+
+    async fn query_once(
+        &self,
+        project: &str,
+        environment: &str,
+        database_type: &str,
+        count: bool,
+    ) -> Result<Option<DatabaseReading>, TestEnvError> {
+        let sql = probe_sql(database_type, count)?;
+        self.query_payload(project, environment, database_type, sql)
+            .await?
+            .map(|v| DatabaseReading::parse_for(v, count, database_type))
             .transpose()
     }
 
@@ -282,7 +303,7 @@ impl Session {
     // error propagates directly. A missing transport reply gets one fresh session.
     pub async fn query(
         &mut self,
-        snapshot: &super::run::SnapshotConnector,
+        retry: &mut Option<&super::run::SnapshotConnector>,
         project: &str,
         environment: &str,
         database_type: &str,
@@ -295,7 +316,7 @@ impl Session {
         {
             return Ok(reading);
         }
-        let next = Self::open(snapshot).await?;
+        let next = Self::open(retry.take().ok_or_else(unavailable)?).await?;
         let identity = next
             .query_once(project, environment, database_type, false)
             .await?
@@ -315,6 +336,30 @@ impl Session {
             return Err(super::run::error("DatabaseIdentityUnverified"));
         }
         Ok(reading)
+    }
+
+    #[allow(dead_code)]
+    pub(super) async fn license_present(
+        &mut self,
+        retry: &mut Option<&super::run::SnapshotConnector>,
+        project: &str,
+        expected: &DatabaseIdentity,
+    ) -> Result<bool, TestEnvError> {
+        let sql = format!("{ORACLE_IDENTITY}{ORACLE_PRESENCE}");
+        if let Some(payload) = self
+            .query_payload(project, "测试", "Oracle", sql.clone())
+            .await?
+        {
+            return parse_presence(payload, expected);
+        }
+        let next = Self::open(retry.take().ok_or_else(unavailable)?).await?;
+        let payload = next
+            .query_payload(project, "测试", "Oracle", sql)
+            .await?
+            .ok_or_else(unavailable)?;
+        let present = parse_presence(payload, expected)?;
+        *self = next;
+        Ok(present)
     }
 }
 
@@ -477,6 +522,39 @@ impl DatabaseReading {
     }
 }
 
+fn parse_presence(
+    mut v: serde_json::Value,
+    expected: &DatabaseIdentity,
+) -> Result<bool, TestEnvError> {
+    let unknown = || TestEnvError::new("LicenseMetadataUnverified", "无法确认许可对象是否存在");
+    let cols = v
+        .get_mut("columns")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(unknown)?;
+    if cols.len() != 5 || cols[4] != "license_state" {
+        return Err(unknown());
+    }
+    cols.pop();
+    let row = v
+        .get_mut("rows")
+        .and_then(|r| r.get_mut(0))
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(unknown)?;
+    if row.len() != 5 {
+        return Err(unknown());
+    }
+    let state = row.pop().ok_or_else(unknown)?;
+    let reading = DatabaseReading::parse_for(v, false, "Oracle")?;
+    if &reading.identity != expected {
+        return Err(super::run::error("DatabaseIdentityUnverified"));
+    }
+    match state.as_str() {
+        Some("PRESENT") => Ok(true),
+        Some("ABSENT") => Ok(false),
+        _ => Err(unknown()),
+    }
+}
+
 fn unavailable() -> TestEnvError {
     TestEnvError::new("ConnectorUnavailable", "连接器未返回符合协议的只读结果")
 }
@@ -504,6 +582,41 @@ mod phase3_tests {
         assert_eq!(read(&response).unwrap().count, Some(2));
         response["oracleSourceHash"] = json!(null);
         assert!(read(&response).is_err());
+    }
+
+    #[test]
+    fn oracle_license_presence() {
+        let mut v = json!({"columns":["instance_name","database_name","local_net_address",
+            "local_tcp_port","license_state"], "rows":[["db/i/d/s","JOBS",null,null,"ABSENT"]],
+            "rowCount":1,"truncated":false,"oracleSourceHash":"A".repeat(64)});
+        let mut id = DatabaseIdentity {
+            instance: "db/i/d/s".into(),
+            database: "JOBS".into(),
+            address: None,
+            port: None,
+            oracle_source_hash: Some("A".repeat(64)),
+        };
+        assert!(!parse_presence(v.clone(), &id).unwrap());
+        v["rows"][0][4] = json!("PRESENT");
+        assert!(parse_presence(v.clone(), &id).unwrap());
+        id.database = "OTHER".into();
+        assert!(parse_presence(v.clone(), &id).is_err());
+        id.database = "JOBS".into();
+        for state in [json!("UNKNOWN"), json!(null), json!(0)] {
+            v["rows"][0][4] = state;
+            assert!(parse_presence(v.clone(), &id).is_err());
+        }
+        v["rows"][0][4] = json!("ABSENT");
+        for field in ["columns", "rows", "oracleSourceHash", "rowCount"] {
+            let mut damaged = v.clone();
+            damaged.as_object_mut().unwrap().remove(field);
+            assert!(parse_presence(damaged, &id).is_err());
+        }
+        let mut changed = v.clone();
+        changed["oracleSourceHash"] = json!("B".repeat(64));
+        assert!(parse_presence(changed, &id).is_err());
+        v["truncated"] = json!(true);
+        assert!(parse_presence(v, &id).is_err());
     }
 
     #[tokio::test]
@@ -661,13 +774,13 @@ mod phase3_tests {
             port: Some(1433),
         };
         let result = reader
-            .query(&snap, "fixture", "测试", "SqlServer", true, Some(&expected))
+            .query(&mut Some(&snap), "fixture", "测试", "SqlServer", true, Some(&expected))
             .await
             .unwrap();
         assert_eq!(result.count, Some(0));
         assert_eq!(calls.load(Ordering::SeqCst), 7);
         let result = reader
-            .query(&snap, "fixture", "测试", "SqlServer", true, Some(&expected))
+            .query(&mut Some(&snap), "fixture", "测试", "SqlServer", true, Some(&expected))
             .await;
         assert_eq!(result.err().unwrap().code, "DatabaseIdentityUnverified");
         assert_eq!(calls.load(Ordering::SeqCst), 9);
