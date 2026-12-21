@@ -3,7 +3,7 @@ use super::{
         self, Backend, BackendSource, Component, Database, DatabaseEnvironment, EvidenceSource,
         HostChoice, HostProbe, Login, ProfileConfig, WebMode,
     },
-    connector::{DatabaseIdentity, Session},
+    connector::{session_catalog, DatabaseIdentity, Session, SharedSession},
     helper, mutation,
     run::{self, CheckStatus, ResourceIntent, RunCheck, Snapshot, SnapshotConnector},
     scan, TestEnvError,
@@ -186,7 +186,7 @@ pub(super) struct ExternalDebugTarget {
 pub(super) struct VerifiedDatabase {
     target: Database,
     connector: SnapshotConnector,
-    session: Option<Session>,
+    session: SharedSession,
     identity: DatabaseIdentity,
     aliases: BTreeSet<String>,
     oracle_job_candidate: bool,
@@ -2009,6 +2009,7 @@ fn verify_databases(
     }
     let mut databases = Vec::new();
     let mut unconfirmed = Vec::new();
+    let mut cache = BTreeMap::new();
     for ((id, project), group) in groups {
         let connector = connectors
             .iter()
@@ -2019,13 +2020,18 @@ fn verify_databases(
             .map(|(alias, ..)| (*alias).to_owned())
             .collect();
         let (session, identity, database_type) = tauri::async_runtime::block_on(async {
-            let mut session = Session::open(connector)
+            let (shared, projects) = session_catalog(&mut cache, connector)
                 .await
                 .map_err(|e| database_context(e, project, &group_aliases, "身份核验"))?;
-            let projects = session
-                .projects()
-                .await
-                .map_err(|e| database_context(e, project, &group_aliases, "身份核验"))?;
+            let mut guard = shared.lock().await;
+            let session = guard.as_mut().ok_or_else(|| {
+                database_context(
+                    run::error("ConnectorUnavailable"),
+                    project,
+                    &group_aliases,
+                    "身份核验",
+                )
+            })?;
             let actual = projects
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(project))
@@ -2050,7 +2056,8 @@ fn verify_databases(
                 .await
                 .map_err(|e| database_context(e, &actual.name, &group_aliases, "身份核验"))?
                 .identity;
-            Ok::<_, TestEnvError>((session, identity, actual.database_type.clone()))
+            drop(guard);
+            Ok::<_, TestEnvError>((shared, identity, actual.database_type.clone()))
         })?;
         let mut aliases = BTreeSet::new();
         for (alias, binding, _, _) in group {
@@ -2071,7 +2078,7 @@ fn verify_databases(
                 ..target.clone()
             },
             connector: connector.clone(),
-            session: Some(session),
+            session,
             identity,
             aliases,
             oracle_job_candidate: false,
@@ -2250,7 +2257,8 @@ impl VerifiedDatabase {
         };
         let checked = tauri::async_runtime::block_on(async {
             let mut retry = Some(&self.connector);
-            if self.session.is_none() {
+            let mut slot = self.session.lock().await;
+            if slot.is_none() {
                 let mut session = Session::open(&self.connector).await.map_err(|e| {
                     database_context(e, &self.target.project, &self.aliases, "身份核验")
                 })?;
@@ -2275,48 +2283,59 @@ impl VerifiedDatabase {
                         "身份核验",
                     ));
                 }
-                self.session = Some(session);
+                *slot = Some(session);
             }
-            let session = self.session.as_mut().ok_or_else(unverified)?;
-            if self.oracle_job_candidate
-                && !session
-                    .license_present(&mut retry, &self.target.project, &self.identity)
+            let result: Result<Option<super::connector::DatabaseReading>> = async {
+                let session = slot.as_mut().ok_or_else(|| {
+                    database_context(unverified(), &self.target.project, &self.aliases, "身份核验")
+                })?;
+                if self.oracle_job_candidate {
+                    let present = session
+                        .license_present(&mut retry, &self.target.project, &self.identity)
+                        .await
+                        .map_err(|e| {
+                            database_context(
+                                e,
+                                &self.target.project,
+                                &self.aliases,
+                                "许可对象探测",
+                            )
+                        })?;
+                    if !present {
+                        return Ok(None);
+                    }
+                }
+                let reading = session
+                    .query(
+                        &mut retry,
+                        &self.target.project,
+                        "测试",
+                        &self.target.database_type,
+                        count_license,
+                        Some(&self.identity),
+                    )
                     .await
-                    .map_err(|e| {
-                        database_context(e, &self.target.project, &self.aliases, "许可对象探测")
-                    })?
-            {
-                return Ok(None);
+                    .map_err(|e| database_context(e, &self.target.project, &self.aliases, stage))?;
+                if reading.identity != self.identity {
+                    return Err(database_context(
+                        unverified(),
+                        &self.target.project,
+                        &self.aliases,
+                        stage,
+                    ));
+                }
+                Ok(Some(reading))
             }
-            session
-                .query(
-                    &mut retry,
-                    &self.target.project,
-                    "测试",
-                    &self.target.database_type,
-                    count_license,
-                    Some(&self.identity),
-                )
-                .await
-                .map_err(|e| database_context(e, &self.target.project, &self.aliases, stage))
-                .map(Some)
+            .await;
+            if result.is_err() {
+                *slot = None;
+            }
+            result
         });
-        let reading = match checked {
-            Ok(Some(reading)) => reading,
-            Ok(None) => return Ok(self.hangfire_identity_check()),
-            Err(error) => {
-                self.session = None;
-                return Err(error);
-            }
+        let reading = match checked? {
+            Some(reading) => reading,
+            None => return Ok(self.hangfire_identity_check()),
         };
-        if reading.identity != self.identity {
-            return Err(database_context(
-                unverified(),
-                &self.target.project,
-                &self.aliases,
-                stage,
-            ));
-        }
         if !count_license {
             return Ok(self.hangfire_identity_check());
         }
@@ -3007,7 +3026,7 @@ mod tests {
         VerifiedDatabase {
             target: serde_json::from_value(json!({"connectorId":name,"project":name,"environment":"测试","databaseType":"SqlServer"})).unwrap(),
             connector: serde_json::from_value(json!({"id":name,"version":1,"kind":"database","transport":"http","endpoint":"https://example.invalid","hasCredential":false})).unwrap(),
-            session: None,
+            session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             identity: DatabaseIdentity { oracle_source_hash: None, instance: "fixture".into(), database: name.into(), address: None, port: None },
             aliases: BTreeSet::from([alias.to_string()]),
             oracle_job_candidate: false,
@@ -3592,6 +3611,51 @@ mod tests {
             assert_eq!(
                 s.requests,
                 vec!["identity", "metadata", "metadata", "metadata", "metadata"]
+            );
+        }
+        server.abort();
+
+        // Shared session across two VerifiedDatabase groups: reuse healthy session,
+        // keep independent per-sample retry budget, and reopen cleanly after failure clears slot.
+        let mock = std::sync::Arc::new(std::sync::Mutex::new(OracleMockState::new()));
+        {
+            let mut s = mock.lock().unwrap();
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+            s.metadata_queue.push_back(OracleMockReply::Disconnect);
+        }
+        let (endpoint, server) = spawn_oracle_mock(mock.clone());
+        let mut hf1 = oracle_job_fixture(&endpoint);
+        let mut hf2 = oracle_job_fixture(&endpoint);
+        hf2.aliases = BTreeSet::from(["WebApiHost/hangfire".into()]);
+        hf2.session = std::sync::Arc::clone(&hf1.session);
+        assert_eq!(hf1.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf2.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        {
+            let s = mock.lock().unwrap();
+            assert_eq!(s.inits, 3);
+            assert_eq!(
+                s.requests,
+                vec!["identity", "metadata", "metadata", "metadata", "metadata"]
+            );
+        }
+        let err = hf1.sample(false).unwrap_err();
+        assert_eq!(err.code, "ConnectorUnavailable");
+        assert!(err.message.contains("WebClient/hangfire"));
+        assert!(hf1.session.try_lock().unwrap().is_none());
+        assert_eq!(hf2.sample(false).unwrap().code, "HangfireDatabaseIdentity");
+        {
+            let s = mock.lock().unwrap();
+            assert_eq!(s.inits, 5);
+            assert_eq!(
+                s.requests,
+                vec![
+                    "identity", "metadata", "metadata", "metadata", "metadata", "metadata",
+                    "metadata", "identity", "metadata"
+                ]
             );
         }
         server.abort();

@@ -177,6 +177,23 @@ pub(super) async fn list_projects(
     Session::open(snapshot).await?.projects().await
 }
 
+pub(super) type SharedSession = std::sync::Arc<tokio::sync::Mutex<Option<Session>>>;
+pub(super) async fn session_catalog<'a>(
+    cache: &'a mut std::collections::BTreeMap<String, (SharedSession, Vec<DatabaseProject>)>,
+    snapshot: &super::run::SnapshotConnector,
+) -> Result<(SharedSession, &'a [DatabaseProject]), TestEnvError> {
+    use std::collections::btree_map::Entry;
+    let value = match cache.entry(snapshot.item.id.clone()) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => {
+            let session = Session::open(snapshot).await?;
+            let rows = session.projects().await?;
+            e.insert((std::sync::Arc::new(tokio::sync::Mutex::new(Some(session))), rows))
+        }
+    };
+    Ok((value.0.clone(), value.1.as_slice()))
+}
+
 const IDENTITY_COLUMNS: &[&str] = &[
     "instance_name",
     "database_name",
@@ -783,18 +800,25 @@ mod phase3_tests {
         use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let router = Router::new().route("/mcp",post(|Json(body):Json<serde_json::Value>| async move {
-            let result = match body["method"].as_str() {
-                Some("initialize")=>json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
-                Some("tools/list")=>json!({"tools":[{"name":"list_projects","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}),
-                Some("tools/call")=>{
-                    assert_eq!(body["params"]["name"], "list_projects");
-                    let data = json!({"projects":[{"name":"Demo","environment":"测试","databaseType":"Oracle"},{"name":"Prod","environment":"正式","databaseType":"SqlServer"}]});
-                    json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
-                }
-                _=>return StatusCode::ACCEPTED.into_response()
-            };
-            Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let capture = seen.clone();
+        let router = Router::new().route("/mcp", post(move |Json(body): Json<serde_json::Value>| {
+            let capture = capture.clone();
+            async move {
+                let key = body["params"]["name"].as_str().or(body["method"].as_str()).unwrap();
+                capture.lock().unwrap().push(key.to_owned());
+                let result = match body["method"].as_str() {
+                    Some("initialize")=>json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
+                    Some("tools/list")=>json!({"tools":[{"name":"list_projects","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}),
+                    Some("tools/call")=>{
+                        assert_eq!(body["params"]["name"], "list_projects");
+                        let data = json!({"projects":[{"name":"Demo","environment":"测试","databaseType":"Oracle"},{"name":"Prod","environment":"正式","databaseType":"SqlServer"}]});
+                        json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
+                    }
+                    _=>return StatusCode::ACCEPTED.into_response()
+                };
+                Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+            }
         }));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let snap = super::super::run::SnapshotConnector {
@@ -812,6 +836,22 @@ mod phase3_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "Demo");
         assert_eq!(rows[0].database_type, "Oracle");
+        seen.lock().unwrap().clear();
+        let mut cache = std::collections::BTreeMap::new();
+        for _ in 0..3 {
+            let (_, rows) = session_catalog(&mut cache, &snap).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Demo");
+        }
+        for key in ["initialize", "tools/list", "list_projects"] {
+            assert_eq!(seen.lock().unwrap().iter().filter(|v| v.as_str() == key).count(), 1);
+        }
+        let mut second = snap.clone();
+        second.item.id = Uuid::new_v4().to_string();
+        session_catalog(&mut cache, &second).await.unwrap();
+        cache.clear();
+        session_catalog(&mut cache, &snap).await.unwrap();
+        assert_eq!(seen.lock().unwrap().iter().filter(|v| v.as_str() == "initialize").count(), 3);
         server.abort();
     }
 
