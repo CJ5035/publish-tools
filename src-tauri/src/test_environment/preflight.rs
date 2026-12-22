@@ -189,7 +189,7 @@ pub(super) struct VerifiedDatabase {
     session: SharedSession,
     identity: DatabaseIdentity,
     aliases: BTreeSet<String>,
-    oracle_job_candidate: bool,
+    probe_license: bool,
 }
 
 fn failure(code: &str, message: &str) -> TestEnvError {
@@ -2081,7 +2081,7 @@ fn verify_databases(
             session,
             identity,
             aliases,
-            oracle_job_candidate: false,
+            probe_license: false,
         });
     }
     if !unconfirmed.is_empty() {
@@ -2090,7 +2090,7 @@ fn verify_databases(
             &format!("尚未核实数据库别名 {}", unconfirmed.join("、")),
         ));
     }
-    mark_oracle_jobs(target, &mut databases);
+    mark_auxiliary_databases(target, &mut databases);
     Ok(databases)
 }
 
@@ -2175,60 +2175,47 @@ fn binding_matches(binding: &SqlBinding, identity: &DatabaseIdentity) -> bool {
     matches_host && matches_instance && port.is_none_or(|port| identity.port == Some(port))
 }
 
-fn is_hangfire_store(database: &str, aliases: &BTreeSet<String>) -> bool {
-    database.eq_ignore_ascii_case("MES_HANGFIRE")
-        && !aliases.is_empty()
-        && aliases.iter().all(|alias| {
-            alias
-                .rsplit_once('/')
-                .is_some_and(|(_, name)| name.eq_ignore_ascii_case("hangfire"))
+fn mark_auxiliary_databases(target: &Database, groups: &mut [VerifiedDatabase]) {
+    let primary = groups
+        .iter()
+        .find(|d| {
+            d.target.connector_id == target.connector_id
+                && d.target
+                    .project
+                    .trim()
+                    .eq_ignore_ascii_case(target.project.trim())
         })
-}
+        .map(|d| d.identity.clone());
 
-fn job_aliases(aliases: &BTreeSet<String>) -> bool {
-    !aliases.is_empty()
-        && aliases.iter().all(|a| {
-            a.split_once('/').is_some_and(|(component, name)| {
-                !component.is_empty() && name.eq_ignore_ascii_case("hangfire")
-            })
-        })
-}
-
-fn mark_oracle_jobs(target: &Database, groups: &mut [VerifiedDatabase]) {
-    let primary = |d: &VerifiedDatabase| {
-        d.target.connector_id == target.connector_id
-            && d.target
-                .project
-                .trim()
-                .eq_ignore_ascii_case(target.project.trim())
-    };
-    let has_primary = groups.iter().any(primary);
-    for i in 0..groups.len() {
-        let d = &groups[i];
-        let eligible = has_primary
-            && d.identity.oracle_source_hash.is_some()
-            && job_aliases(&d.aliases)
-            && !groups.iter().any(|other| {
-                (primary(other) || !job_aliases(&other.aliases))
-                    && other
-                        .identity
-                        .database
-                        .eq_ignore_ascii_case(&d.identity.database)
-            });
-        groups[i].oracle_job_candidate = eligible;
+    for group in groups {
+        group.probe_license = primary.as_ref().is_some_and(|main| {
+            let other = &group.identity;
+            if main.oracle_source_hash.is_some() != other.oracle_source_hash.is_some()
+                || !main.database.eq_ignore_ascii_case(&other.database)
+            {
+                return true;
+            }
+            if main.oracle_source_hash.is_none() {
+                return !main.instance.eq_ignore_ascii_case(&other.instance);
+            }
+            // Oracle 实例名、服务名和连接串可不同。同名 schema 仅在 DB_UNIQUE_NAME 明确不同时视为独立。
+            match (
+                main.instance.split('/').nth(2),
+                other.instance.split('/').nth(2),
+            ) {
+                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => !a.eq_ignore_ascii_case(b),
+                _ => false,
+            }
+        });
     }
 }
 
 impl VerifiedDatabase {
-    fn hangfire_identity_check(&self) -> RunCheck {
-        let reason = if self.oracle_job_candidate {
-            "独立调度库身份已核验，未发现许可对象"
-        } else {
-            "调度库身份已核验 · 授权计数不适用"
-        };
+    fn auxiliary_identity_check(&self) -> RunCheck {
+        let reason = "非主库身份已核验，未发现许可对象";
         result_check(
             None,
-            "HangfireDatabaseIdentity",
+            "AuxiliaryDatabaseIdentity",
             Some("database"),
             Ok(format!(
                 "{} / {} · {} · 别名 {}",
@@ -2245,16 +2232,7 @@ impl VerifiedDatabase {
     }
 
     pub fn sample(&mut self, baseline: bool) -> Result<RunCheck> {
-        let count_license = self.identity.oracle_source_hash.is_some()
-            || !is_hangfire_store(&self.identity.database, &self.aliases);
-        if baseline && !count_license {
-            return Ok(self.hangfire_identity_check());
-        }
-        let stage = if count_license {
-            "许可检查"
-        } else {
-            "身份核验"
-        };
+        let stage = "许可检查";
         let checked = tauri::async_runtime::block_on(async {
             let mut retry = Some(&self.connector);
             let mut slot = self.session.lock().await;
@@ -2289,7 +2267,7 @@ impl VerifiedDatabase {
                 let session = slot.as_mut().ok_or_else(|| {
                     database_context(unverified(), &self.target.project, &self.aliases, "身份核验")
                 })?;
-                if self.oracle_job_candidate {
+                if self.probe_license {
                     let present = session
                         .license_present(&mut retry, &self.target.project, &self.identity)
                         .await
@@ -2311,7 +2289,7 @@ impl VerifiedDatabase {
                         &self.target.project,
                         "测试",
                         &self.target.database_type,
-                        count_license,
+                        true,
                         Some(&self.identity),
                     )
                     .await
@@ -2334,11 +2312,8 @@ impl VerifiedDatabase {
         });
         let reading = match checked? {
             Some(reading) => reading,
-            None => return Ok(self.hangfire_identity_check()),
+            None => return Ok(self.auxiliary_identity_check()),
         };
-        if !count_license {
-            return Ok(self.hangfire_identity_check());
-        }
         if reading.count != Some(0) {
             let code = if baseline {
                 "LicenseBaselineNotClean"
@@ -3029,47 +3004,42 @@ mod tests {
             session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             identity: DatabaseIdentity { oracle_source_hash: None, instance: "fixture".into(), database: name.into(), address: None, port: None },
             aliases: BTreeSet::from([alias.to_string()]),
-            oracle_job_candidate: false,
+            probe_license: false,
         }
     }
 
     #[test]
-    fn dedicated_oracle_job_uses_verified_groups() {
+    fn oracle_license_roles_follow_verified_identity() {
         let db = |name: &str, alias: &str| {
             let mut d = fixture_database(name, alias);
             d.target.database_type = "Oracle".into();
+            d.identity.instance = "host/inst/db1/service".into();
             d.identity.oracle_source_hash = Some("A".repeat(64));
             d
         };
-        let mut groups = vec![db("MAIN", "WebClient/MES"), db("HF", "WebClient/hangfire")];
+        let mut groups = [
+            db("MAIN", "WebClient/MES"),
+            db("MGREBS", "WebClient/MGREBS"),
+            db("HF", "WebClient/hangfire"),
+        ];
         let target = groups[0].target.clone();
-        let check = |rows: &mut [VerifiedDatabase]| {
-            mark_oracle_jobs(&target, rows);
-            rows.last().unwrap().oracle_job_candidate
-        };
-        assert!(check(&mut groups));
-        assert!(!groups[0].oracle_job_candidate);
-        assert!(!check(&mut groups[1..]));
-        groups[1].identity.database = "main".into();
-        assert!(!check(&mut groups));
-        groups[1].identity.database = "HF".into();
-        groups[1].aliases.insert("WebApiHost/Hangfire".into());
-        assert!(check(&mut groups));
-        groups[1].aliases.insert("WebApiHost/MES".into());
-        assert!(!check(&mut groups));
-        groups[1].aliases = BTreeSet::from(["WebClient/MES/hangfire".into()]);
-        assert!(!check(&mut groups));
-        groups[1].aliases.clear();
-        assert!(!check(&mut groups));
-        groups[1].aliases.insert("WebClient/hangfire".into());
-        let mut with_aux = vec![db("MAIN", "WebClient/MES"), db("HF", "WebClient/MGREBS"), db("HF", "WebClient/hangfire")];
-        assert!(!check(&mut with_aux));
-        let mut primary_job = vec![db("MAIN", "WebClient/hangfire")];
-        let primary_target = primary_job[0].target.clone();
-        mark_oracle_jobs(&primary_target, &mut primary_job);
-        assert!(!primary_job[0].oracle_job_candidate);
-        groups[1].identity.oracle_source_hash = None;
-        assert!(!check(&mut groups));
+        groups[1].aliases.insert("WebApiHost/ERP".into());
+        mark_auxiliary_databases(&target, &mut groups);
+        assert!(!groups[0].probe_license);
+        assert!(groups[1].probe_license);
+        assert!(groups[2].probe_license);
+
+        // Different connector, service and source hash can still reference the main schema.
+        groups[2].identity.database = "main".into();
+        groups[2].identity.instance = "host2/inst2/DB1/other".into();
+        groups[2].identity.oracle_source_hash = Some("B".repeat(64));
+        mark_auxiliary_databases(&target, &mut groups);
+        assert!(!groups[2].probe_license);
+        groups[2].identity.instance = "host2/inst2/db2/service".into();
+        mark_auxiliary_databases(&target, &mut groups);
+        assert!(groups[2].probe_license);
+        mark_auxiliary_databases(&target, &mut groups[1..]);
+        assert!(groups[1..].iter().all(|d| !d.probe_license));
     }
 
     #[derive(Clone)]
@@ -3323,9 +3293,9 @@ mod tests {
             make_db("HF", "WebClient/hangfire"),
         ];
         let target = groups[0].target.clone();
-        mark_oracle_jobs(&target, &mut groups);
-        assert!(!groups[0].oracle_job_candidate);
-        assert!(groups[1].oracle_job_candidate);
+        mark_auxiliary_databases(&target, &mut groups);
+        assert!(!groups[0].probe_license);
+        assert!(groups[1].probe_license);
         groups.into_iter().nth(1).unwrap()
     }
 
@@ -3340,8 +3310,22 @@ mod tests {
             (s.inits, std::mem::take(&mut s.requests))
         };
 
-        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf.sample(true).unwrap().code, "AuxiliaryDatabaseIdentity");
         assert_eq!(take_log(), (1, vec!["identity", "metadata"]));
+
+        // 主库即便名为 HF、别名为 hangfire，也必须直接计数。
+        let target = hf.target.clone();
+        mark_auxiliary_databases(&target, std::slice::from_mut(&mut hf));
+        assert_eq!(hf.sample(true).unwrap().code, "LicenseBaseline");
+        assert_eq!(hf.sample(false).unwrap().code, "LicenseObservation");
+        assert_eq!(take_log(), (1, vec!["count", "count"]));
+        let mut primary = fixture_database("MAIN", "WebClient/MES");
+        primary.identity.oracle_source_hash = Some("A".repeat(64));
+        let target = primary.target.clone();
+        hf.aliases = BTreeSet::from(["WebClient/MGREBS".into()]);
+        let mut groups = [primary, hf];
+        mark_auxiliary_databases(&target, &mut groups);
+        let [_, mut hf] = groups;
 
         {
             let mut s = mock.lock().unwrap();
@@ -3364,7 +3348,7 @@ mod tests {
             s.state = "ABSENT";
             s.count = 0;
         }
-        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf.sample(true).unwrap().code, "AuxiliaryDatabaseIdentity");
         assert_eq!(take_log(), (1, vec!["metadata"]));
 
         mock.lock().unwrap().state = "UNKNOWN";
@@ -3386,7 +3370,7 @@ mod tests {
         assert_eq!(take_log(), (2, vec!["identity"]));
 
         mock.lock().unwrap().schema = "HF";
-        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf.sample(true).unwrap().code, "AuxiliaryDatabaseIdentity");
         let _ = take_log();
         mock.lock().unwrap().oracle_hash = "B".repeat(64);
         assert_eq!(
@@ -3444,7 +3428,7 @@ mod tests {
             s.metadata_queue.push_back(OracleMockReply::Disconnect);
             s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
         });
-        assert_eq!(res, Ok("HangfireDatabaseIdentity".into()));
+        assert_eq!(res, Ok("AuxiliaryDatabaseIdentity".into()));
         assert_eq!(inits, 2);
         assert_eq!(reqs, vec!["identity", "metadata", "metadata"]);
 
@@ -3582,7 +3566,7 @@ mod tests {
                     .push_back(OracleMockReply::SleepTimeout(600));
                 s.metadata_queue.push_back(OracleMockReply::State("ABSENT"));
             });
-            assert_eq!(res, Ok("HangfireDatabaseIdentity".into()));
+            assert_eq!(res, Ok("AuxiliaryDatabaseIdentity".into()));
             assert_eq!(inits, 2);
             assert_eq!(reqs, vec!["identity", "metadata", "metadata"]);
         }
@@ -3598,13 +3582,13 @@ mod tests {
         }
         let (endpoint, server) = spawn_oracle_mock(mock.clone());
         let mut hf = oracle_job_fixture(&endpoint);
-        assert_eq!(hf.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf.sample(true).unwrap().code, "AuxiliaryDatabaseIdentity");
         {
             let s = mock.lock().unwrap();
             assert_eq!(s.inits, 2);
             assert_eq!(s.requests, vec!["identity", "metadata", "metadata"]);
         }
-        assert_eq!(hf.sample(false).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf.sample(false).unwrap().code, "AuxiliaryDatabaseIdentity");
         {
             let s = mock.lock().unwrap();
             assert_eq!(s.inits, 3);
@@ -3632,8 +3616,8 @@ mod tests {
         let mut hf2 = oracle_job_fixture(&endpoint);
         hf2.aliases = BTreeSet::from(["WebApiHost/hangfire".into()]);
         hf2.session = std::sync::Arc::clone(&hf1.session);
-        assert_eq!(hf1.sample(true).unwrap().code, "HangfireDatabaseIdentity");
-        assert_eq!(hf2.sample(true).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf1.sample(true).unwrap().code, "AuxiliaryDatabaseIdentity");
+        assert_eq!(hf2.sample(true).unwrap().code, "AuxiliaryDatabaseIdentity");
         {
             let s = mock.lock().unwrap();
             assert_eq!(s.inits, 3);
@@ -3646,7 +3630,7 @@ mod tests {
         assert_eq!(err.code, "ConnectorUnavailable");
         assert!(err.message.contains("WebClient/hangfire"));
         assert!(hf1.session.try_lock().unwrap().is_none());
-        assert_eq!(hf2.sample(false).unwrap().code, "HangfireDatabaseIdentity");
+        assert_eq!(hf2.sample(false).unwrap().code, "AuxiliaryDatabaseIdentity");
         {
             let s = mock.lock().unwrap();
             assert_eq!(s.inits, 5);
@@ -4117,18 +4101,21 @@ mod tests {
     }
 
     #[test]
-    fn phase3_preflight_license_excludes_only_a_verified_dedicated_hangfire_store() {
-        let hangfire = BTreeSet::from([
-            "WebClient/hangfire".into(),
-            "WebClientBackend/Hangfire".into(),
-        ]);
-        assert!(is_hangfire_store("MES_HANGFIRE", &hangfire));
-        assert!(!is_hangfire_store("MES_TEST", &hangfire));
-        assert!(!is_hangfire_store("MES_HANGFIRE", &BTreeSet::new()));
-
-        let mut shared = hangfire;
-        shared.insert("WebClient/MES".into());
-        assert!(!is_hangfire_store("MES_HANGFIRE", &shared));
+    fn sql_server_license_roles_ignore_aliases_and_protect_primary() {
+        let mut groups = [
+            fixture_database("MES_HANGFIRE", "WebClient/hangfire"),
+            fixture_database("ERP", "WebClient/ERP"),
+            fixture_database("ALIAS", "WebApiHost/hangfire"),
+        ];
+        let target = groups[0].target.clone();
+        groups[2].identity.database = "mes_hangfire".into();
+        mark_auxiliary_databases(&target, &mut groups);
+        assert!(!groups[0].probe_license);
+        assert!(groups[1].probe_license);
+        assert!(!groups[2].probe_license);
+        groups[2].identity.instance = "other".into();
+        mark_auxiliary_databases(&target, &mut groups);
+        assert!(groups[2].probe_license);
     }
 
     #[test]

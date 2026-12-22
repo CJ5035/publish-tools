@@ -127,6 +127,11 @@ fn request_timeout() -> Duration {
 }
 const IDENTITY_SQL: &str = "SELECT SERVERPROPERTY('ServerName') AS instance_name, DB_NAME() AS database_name,
  CONNECTIONPROPERTY('local_net_address') AS local_net_address, CONNECTIONPROPERTY('local_tcp_port') AS local_tcp_port";
+// OBJECT_ID 对不可见对象也会返回 NULL。只有 dbo 能据此确认对象不存在。
+const SQL_SERVER_PRESENCE: &str = r#", CASE
+ WHEN OBJECT_ID(N'SYS_APP_LNS') IS NOT NULL OR OBJECT_ID(N'dbo.SYS_APP_LNS') IS NOT NULL THEN 'PRESENT'
+ WHEN USER_ID() = 1 THEN 'ABSENT'
+ ELSE 'UNKNOWN' END AS license_state"#;
 const COUNT_SUFFIX: &str =
     ", COUNT(*) AS unlicensed_count FROM SYS_APP_LNS WHERE ID LIKE 'Unlicensed%'";
 const ORACLE_IDENTITY: &str = r#"SELECT SYS_CONTEXT('USERENV','SERVER_HOST') || '/' || SYS_CONTEXT('USERENV','INSTANCE_NAME') || '/' || SYS_CONTEXT('USERENV','DB_UNIQUE_NAME') || '/' || SYS_CONTEXT('USERENV','SERVICE_NAME') AS "instance_name",
@@ -464,9 +469,13 @@ impl Session {
         project: &str,
         expected: &DatabaseIdentity,
     ) -> Result<bool, TestEnvError> {
-        let sql = format!("{ORACLE_IDENTITY}{ORACLE_PRESENCE}");
+        let (database_type, sql) = if expected.oracle_source_hash.is_some() {
+            ("Oracle", format!("{ORACLE_IDENTITY}{ORACLE_PRESENCE}"))
+        } else {
+            ("SqlServer", format!("{IDENTITY_SQL}{SQL_SERVER_PRESENCE}"))
+        };
         match self
-            .query_payload(project, "测试", "Oracle", sql.clone())
+            .query_payload(project, "测试", database_type, sql.clone())
             .await
         {
             Ok(Some(payload)) => return parse_presence(payload, expected),
@@ -476,7 +485,7 @@ impl Session {
         }
         let next = Self::open(retry.take().ok_or_else(unavailable)?).await?;
         let payload = next
-            .query_payload(project, "测试", "Oracle", sql)
+            .query_payload(project, "测试", database_type, sql)
             .await?
             .ok_or_else(unavailable)?;
         let present = parse_presence(payload, expected)?;
@@ -667,7 +676,12 @@ fn parse_presence(
         return Err(unknown());
     }
     let state = row.pop().ok_or_else(unknown)?;
-    let reading = DatabaseReading::parse_for(v, false, "Oracle")?;
+    let database_type = if expected.oracle_source_hash.is_some() {
+        "Oracle"
+    } else {
+        "SqlServer"
+    };
+    let reading = DatabaseReading::parse_for(v, false, database_type)?;
     if &reading.identity != expected {
         return Err(super::run::error("DatabaseIdentityUnverified"));
     }
@@ -721,6 +735,34 @@ mod phase3_tests {
         assert_eq!(read(&response).unwrap().count, Some(2));
         response["oracleSourceHash"] = json!(null);
         assert!(read(&response).is_err());
+    }
+
+    #[test]
+    fn sql_server_license_presence() {
+        let id = DatabaseIdentity {
+            instance: "server".into(),
+            database: "ERP".into(),
+            address: Some("127.0.0.1".parse().unwrap()),
+            port: Some(1433),
+            oracle_source_hash: None,
+        };
+        let mut v = json!({"columns":["instance_name","database_name","local_net_address",
+            "local_tcp_port","license_state"], "rows":[["server","ERP","127.0.0.1",1433,"ABSENT"]],
+            "rowCount":1,"truncated":false});
+        assert!(!parse_presence(v.clone(), &id).unwrap());
+        v["rows"][0][4] = json!("PRESENT");
+        assert!(parse_presence(v.clone(), &id).unwrap());
+        v["rows"][0][4] = json!("UNKNOWN");
+        assert_eq!(
+            parse_presence(v.clone(), &id).unwrap_err().code,
+            "LicenseMetadataUnverified"
+        );
+        v["rows"][0][4] = json!("ABSENT");
+        v["rows"][0][1] = json!("MAIN");
+        assert_eq!(
+            parse_presence(v, &id).unwrap_err().code,
+            "DatabaseIdentityUnverified"
+        );
     }
 
     #[test]
@@ -903,6 +945,19 @@ mod phase3_tests {
                                 Some("initialize") => json!({"protocolVersion":body["params"]["protocolVersion"],"serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}),
                                 Some("tools/list") => json!({"tools":(["query_sql"].map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{"project":{"type":"string"},"environment":{"type":"string"},"sql":{"type":"string"}}}})))}),
                                 Some("tools/call") => {
+                                    if body["params"]["arguments"]["project"] == "ERP" {
+                                        let sql = body["params"]["arguments"]["sql"].as_str().unwrap();
+                                        assert!(sql.contains("OBJECT_ID") && sql.contains("USER_ID()"));
+                                        assert!(!sql.contains("SYS_CONTEXT"));
+                                        let data = json!({
+                                            "columns":["instance_name","database_name","local_net_address",
+                                                "local_tcp_port","license_state"],
+                                            "rows":[["server","ERP",null,null,"ABSENT"]],
+                                            "rowCount":1,"truncated":false
+                                        });
+                                        return Json(json!({"jsonrpc":"2.0","id":id,
+                                            "result":{"content":[], "structuredContent":data}})).into_response();
+                                    }
                                     if body["params"]["arguments"]["sql"] == "fixture-error" {
                                         return Json(json!({
                                             "jsonrpc": "2.0",
@@ -979,7 +1034,18 @@ mod phase3_tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         snap.item.endpoint = format!("{endpoint}/mcp/normal/id");
-        let probe = Session::open(&snap).await.unwrap();
+        let mut probe = Session::open(&snap).await.unwrap();
+        let erp = DatabaseIdentity {
+            instance: "server".into(),
+            database: "ERP".into(),
+            address: None,
+            port: None,
+            oracle_source_hash: None,
+        };
+        assert!(!probe
+            .license_present(&mut Some(&snap), "ERP", &erp)
+            .await
+            .unwrap());
         let args = JsonObject::from_iter([("sql".to_owned(), json!("fixture-error"))]);
         let err = probe.call_result("query_sql", args).await.err().unwrap();
         assert_eq!(err.code, "DatabaseQueryFailed");
